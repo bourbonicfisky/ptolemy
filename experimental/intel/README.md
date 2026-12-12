@@ -16,14 +16,13 @@ long mode. The same boot sector must reject a single-core configuration.
 This checks advertised capabilities only. It does not start the second
 processor or enter long mode. No existing VM disks or networking are used.
 
-## Next milestones
+## EFI and Snow Leopard diagnostics
 
-1. Boot an x86 EFI test application and verify graphics output and disk access.
-2. Compare the platform and firmware requirements for Snow Leopard with
-   [Virtual Intel Mac](https://github.com/nfzerox/VirtualIntelMacOnAppleSilicon).
-   Establish a TCG baseline before evaluating Hybrid Hypervisor.
-3. Test a user-supplied Snow Leopard installer with a basic framebuffer.
-4. Investigate reusing Optics for the Radeon X1600 and Apple's ATI driver.
+See [EFI-TEST.md](EFI-TEST.md) for the graphics and HFS+ probe and the
+read-only installer test. Both 10.6 Server and retail reach 64-bit Darwin
+under TCG. The current tests check scheduler progress and IOKit catalogue
+allocation. Mounting the root filesystem and displaying the installer
+are still open problems.
 
-The experiment runs separately from the PowerPC launcher. It does not yet
-boot macOS, emulate an X1600 or use Hybrid Hypervisor.
+The Intel experiment runs separately from the PowerPC launcher. No Apple
+installer files or firmware binaries are included.

@@ -1,0 +1,45 @@
+#!/bin/sh
+# Disposable, headless diagnostic for a trusted Snow Leopard installer.
+set -eu
+if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
+    echo "Usage: sh boot-snow.sh /path/to/installer.dmg" >&2
+    exit 2
+fi
+case "$1" in
+    *.dmg) fmt=dmg ;;
+    *.iso|*.cdr) fmt=raw ;;
+    *) exit 2 ;;
+esac
+disc=$(printf '%s' "$1" | sed 's/,/,,/g')
+src=$(dirname "$0")
+contents="${UTM_APP:-/Applications/UTM.app}/Contents"
+f="$contents/Frameworks"
+data="$contents/Resources/qemu"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir "$tmp/esp"
+clang "$src/utm-main.c" "$f/qemu-x86_64-softmmu.framework/qemu-x86_64-softmmu" \
+    -Wl,-rpath,"$f" -o "$tmp/qemu"
+for unit in console hfs; do
+    clang --target=x86_64-pc-windows-msvc -ffreestanding -mno-red-zone -O2 -Wall \
+        -c "$src/$unit.c" -o "$tmp/$unit.obj"
+done
+lld-link /subsystem:efi_boot_service_driver /entry:entry /nodefaultlib \
+    "/out:$tmp/esp/pt.efi" "$tmp/console.obj" "$tmp/hfs.obj"
+cp "$data/edk2-i386-vars.fd" "$tmp/vars.fd"
+code="$data/edk2-x86_64-code.fd"
+if [ "${PT_STOCK_OVMF:-0}" != 1 ]; then
+    python3 "$src/relocate.py" "$code" "$tmp/relocated.fd"
+    code="$tmp/relocated.fd"
+fi
+printf '%s\r\n' 'fs0:' 'load -nc pt.efi' 'map -r' 'memmap' \
+    'fs0:\System\Library\CoreServices\boot.efi -v arch=x86_64 serial=3 debug=0x108 keepsyms=1' \
+    'echo %lasterror%' 'reset -s' > "$tmp/esp/startup.nsh"
+python3 "$src/kernel-probe.py" "$tmp/qemu" -L "$data" -machine q35,accel=tcg -cpu core2duo \
+    -global ICH9-LPC.disable_s3=1 -smbios 'type=1,manufacturer=Apple,product=MacPro3,,1' \
+    -m "${PT_RAM_MB:-4096}" -smp 2 -display none -nic none -no-reboot \
+    -drive "if=pflash,format=raw,readonly=on,file=$code" \
+    -drive "if=pflash,format=qcow2,file=$tmp/vars.fd" \
+    -drive "if=virtio,format=raw,readonly=on,file=fat:$tmp/esp" \
+    -drive "if=ide,media=cdrom,format=$fmt,readonly=on,file=$disc" \
+    -qmp stdio -debugcon "file:$tmp/trace" -serial "file:$tmp/serial"
