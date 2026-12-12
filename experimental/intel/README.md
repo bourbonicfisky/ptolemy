@@ -14,7 +14,9 @@ The probes refuse to create VM state on the macOS startup volume.
 SeaBIOS loads a 512-byte boot sector from a temporary raw image on a Q35
 machine with 2 GiB of RAM. QEMU TCG supplies the Core 2 Duo CPU model.
 The probe checks CPUID for two logical CPUs per package, SSE3, SSSE3 and
-long mode. The same boot sector must reject a single-core configuration.
+long mode. The Snow Leopard target excludes SSE4.1, SSE4.2 and AVX.
+The probe rejects a CPU that advertises any of those three features.
+The same boot sector must reject a single-core configuration.
 This checks advertised capabilities only. It does not start the second
 processor or enter long mode. No existing VM disks or networking are used.
 
@@ -47,13 +49,27 @@ QEMU is a separate reference process. The Snow Leopard launcher still
 uses QEMU for all guest execution.
 
 The input is a single loop of at most 128 bytes. The body accepts
-register forms of ADD, SUB, XOR, AND, OR and MOV (r/m destination)
+register forms of ADD, SUB, XOR, AND, OR, MOV, CMP and TEST
 on RAX, RCX, RDX, RBX, R8 and R9 and their low 32-bit counterparts.
 RCX is read-only except for the required final SUB RCX,1 followed by
 a short JNZ to the beginning. The runner bounds RCX to 1–100,000,000.
-Only the six registers are live at exit. The final SUB overwrites all
-arithmetic flags and only ZF is consumed by the branch. There is no
-general RFLAGS state, guest memory, exception handling or OS support.
+The decoder accepts all 16 short conditional jumps to later instruction
+boundaries in the loop, including the final decrement. A backward pass
+determines whether either successor needs flags. ARM NZCV carries the
+signed comparison state. CFINV on Apple silicon normalizes carry to the
+inverse of x86 CF where needed. Parity uses the low byte of the last
+result. The harness rejects branches that need incoming flags. Only
+registers are live at exit.
+
+The first SSE2 operations on XMM0 through XMM2 are packed integer ADD
+and SUB at 8, 16, 32 and 64 bits per lane, PXOR, PAND and POR. SSSE3
+PSHUFB uses NEON TBL with each index masked by 0x8f. This preserves
+high-bit zeroing while ignoring bits 4 through 6. The test covers all
+256 possible control bytes. SSE4.1 and later are outside this target.
+
+This is a subset of the Core 2 instruction set. Guest memory, full RFLAGS,
+floating point, 32-bit execution mode and OS support are still missing.
+Using 32-bit operands in long mode tests zero extension only.
 
 ### How to read the measurements
 
@@ -61,8 +77,9 @@ NASM assembles each loop once. The runner translates the resulting bytes
 and a bare-metal guest includes the same bytes verbatim in long mode.
 The harness compares all six final registers against a Python reference
 for 64 reproducible programs, including eight also run in QEMU. It checks
-seven invalid inputs and compares each benchmark with QEMU at 1, 31
-and 20 million iterations.
+15 invalid inputs. QEMU comparisons cover 48 flag and branch cases,
+31 vector cases and each benchmark at 1, 31 and 20 million iterations.
+The guest returns six GPRs and three XMM registers for comparison.
 
 Only the long runs are timed. Each process warms up once and reports
 five samples. Translation, VM startup and final result transfer are
@@ -77,6 +94,8 @@ the following medians of the three per-run medians, in milliseconds.
 
 | Loop | ARM64 JIT | QEMU TCG |
 | --- | ---: | ---: |
-| Dependent arithmetic | 53.44 | 53.80 |
-| Independent arithmetic chains | 19.10 | 33.00 |
-| Mixed 32/64-bit operations | 45.83 | 66.05 |
+| Packed integer shuffle and arithmetic | 79.58 | 424.55 |
+| Conditional branches | 12.50 | 55.16 |
+| Dependent arithmetic | 53.13 | 53.66 |
+| Independent arithmetic chains | 18.90 | 32.42 |
+| Mixed 32/64-bit operations | 45.62 | 66.45 |

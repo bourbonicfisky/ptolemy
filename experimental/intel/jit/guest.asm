@@ -13,7 +13,7 @@ org 0x7c00
     mov word [0x2000], 0x3003
     mov word [0x3000], 0x83
     lgdt [gdtr]
-    mov eax, 0x20
+    mov eax, 0x620 ; PAE, OSFXSR, OSXMMEXCPT
     mov cr4, eax
     mov eax, 0x1000
     mov cr3, eax
@@ -22,6 +22,7 @@ org 0x7c00
     or eax, 0x100
     wrmsr
     mov eax, cr0
+    and eax, ~12 ; clear EM and TS
     or eax, 0x80000001
     mov cr0, eax
     jmp 8:long_mode
@@ -47,9 +48,16 @@ again:
     mov rbx, [rsi+24]
     mov r8, [rsi+32]
     mov r9, [rsi+40]
+    movdqu xmm0, [rsi+48]
+    movdqu xmm1, [rsi+64]
+    movdqu xmm2, [rsi+80]
     incbin "loop.bin"
     dec edi
     jnz again
+    sub rsp, 48
+    movdqu [rsp], xmm0
+    movdqu [rsp+16], xmm1
+    movdqu [rsp+32], xmm2
     push r9
     push r8
     push rbx
@@ -59,7 +67,7 @@ again:
     mov al, 'T'
     out 0xe9, al
     mov rsi, rsp
-    mov ecx, 48
+    mov ecx, 96
 report:
     lodsb
     out 0xe9, al

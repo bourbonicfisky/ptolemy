@@ -1,60 +1,207 @@
-// One bounded x86-64 register loop -> an ARM64 function void(uint64_t *gpr).
+// Bounded x86-64 register loop -> ARM64 function void(uint64_t *gpr).
 // Guest register i lives in Xi+1. X0 holds the state pointer throughout.
-// Arithmetic flags are dead before the final SUB, whose ZF feeds JNZ.
+// W11 saves the last result for parity. W12 is scratch. Apple silicon has FlagM.
 #include <stdint.h>
 #include <stddef.h>
 
-static int host_reg(unsigned r) {
+enum { NZCV = 1, CARRY = 2, PARITY = 4 };
+typedef struct {
+    unsigned next, target, op, dst, src, wide;
+    unsigned live, needed, offset, vector;
+} Insn;
+
+static int supported(unsigned r) {
     return r == 0 || r == 1 || r == 2 || r == 3 || r == 8 || r == 9;
 }
 
-// Accept only a straight-line body followed by SUB RCX,1 and JNZ to byte 0.
-// Caller supplies RCX > 0. Only GPRs are live out. Return zero on rejection.
+// SSE2 packed integer instructions and SSSE3 PSHUFB. Only XMM0..2.
+// These instructions leave integer flags unchanged.
+static unsigned vector_opcode(unsigned op) {
+    switch (op) {
+    case 0xfc: return 0x4e208400; // PADDB
+    case 0xfd: return 0x4e608400; // PADDW
+    case 0xfe: return 0x4ea08400; // PADDD
+    case 0xd4: return 0x4ee08400; // PADDQ
+    case 0xf8: return 0x6e208400; // PSUBB
+    case 0xf9: return 0x6e608400; // PSUBW
+    case 0xfa: return 0x6ea08400; // PSUBD
+    case 0xfb: return 0x6ee08400; // PSUBQ
+    case 0xef: return 0x6e201c00; // PXOR
+    case 0xdb: return 0x4e201c00; // PAND
+    case 0xeb: return 0x4ea01c00; // POR
+    case 0x3800: return 0x4e030000; // TBL using masked indices in V3
+    default: return 0;
+    }
+}
+
+// Index by guest byte offset. Interior bytes have next == 0.
+static int decode(const uint8_t *p, unsigned end, Insn *block, unsigned *vectors) {
+    for (unsigned i = 0; i < end;) {
+        Insn *ins = &block[i];
+        if ((p[i] & 0xf0) == 0x70) {
+            if (end - i < 2)
+                return 0;
+            ins->op = p[i];
+            ins->target = i + 2 + p[i+1]; // Negative rel8 also exceeds end.
+            if (ins->target > end)
+                return 0;
+            i += 2;
+        } else if (p[i] == 0x66) {
+            if (end - i < 4 || p[i+1] != 0x0f)
+                return 0;
+            i += 2;
+            ins->op = p[i++];
+            if (ins->op == 0x38) {
+                if (end - i < 2)
+                    return 0;
+                ins->op = 0x3800 | p[i++];
+            }
+            unsigned modrm = p[i++];
+            ins->src = modrm & 7;
+            ins->dst = (modrm >> 3) & 7;
+            ins->vector = vector_opcode(ins->op);
+            if (!ins->vector || modrm < 0xc0 || ins->src > 2 || ins->dst > 2)
+                return 0;
+            *vectors |= (1u << ins->src) | (1u << ins->dst);
+            if (ins->op == 0x3800)
+                *vectors |= 1u << 4;
+        } else {
+            unsigned rex = 0;
+            if ((p[i] & 0xf0) == 0x40)
+                rex = p[i++];
+            if (end - i < 2 || (rex & 2))
+                return 0;
+            ins->wide = rex & 8 ? 0x80000000u : 0;
+            ins->op = p[i++];
+            unsigned modrm = p[i++];
+            if ((modrm & 0xc0) != 0xc0)
+                return 0;
+            unsigned dst = (modrm & 7) | ((rex & 1) << 3);
+            unsigned src = ((modrm >> 3) & 7) | ((rex & 4) << 1);
+            int compare = ins->op == 0x39 || ins->op == 0x85;
+            if (!supported(dst) || !supported(src) || (dst == 1 && !compare))
+                return 0;
+            ins->dst = dst + 1;
+            ins->src = src + 1;
+        }
+        ins->next = i;
+    }
+    // Forward edges only. Merge both successors before deciding which
+    // flags must survive. MOV preserves all flags, even across a join.
+    for (unsigned i = end; i-- > 0;) {
+        Insn *ins = &block[i];
+        if (!ins->next)
+            continue;
+        ins->needed = block[ins->next].live;
+        if (ins->target) {
+            if (ins->target != end && !block[ins->target].next)
+                return 0;
+            unsigned pair = ins->op & 14;
+            unsigned use = pair == 10 ? PARITY : NZCV;
+            if (pair == 2 || pair == 6)
+                use |= CARRY;
+            ins->live = use | ins->needed | block[ins->target].live;
+        } else if (ins->vector || ins->op == 0x89) {
+            ins->live = ins->needed;
+        }
+    }
+    return !block[0].live; // The harness supplies no incoming flags.
+}
+
+// Caller bounds RCX. The only back edge is SUB RCX,1 followed by JNZ to 0.
+// All body instructions consume >=2 bytes and emit at most four words.
 size_t translate(const uint8_t *p, size_t len, uint32_t *out, size_t capacity) {
-    if (len < 8 || len > 128 || capacity < len + 15)
+    if (len < 8 || len > 128 || capacity < 2 * len + 22)
         return 0;
-    size_t end = len - 6;
+    unsigned end = (unsigned)len - 6;
     if (p[end] != 0x48 || p[end+1] != 0x83 || p[end+2] != 0xe9 ||
         p[end+3] != 1 || p[end+4] != 0x75 || p[end+5] != 256 - len)
         return 0;
-    size_t n = 0;
+    Insn block[128] = {0};
+    unsigned vectors = 0;
+    if (!decode(p, end, block, &vectors))
+        return 0;
+    unsigned n = 0;
     for (unsigned r = 0; r < 16; r++)
-        if (host_reg(r))
+        if (supported(r))
             out[n++] = 0xf9400000 | (r << 10) | (r + 1); // LDR
-    size_t loop = n;
-    for (size_t i = 0; i < end;) {
-        unsigned rex = 0;
-        if ((p[i] & 0xf0) == 0x40)
-            rex = p[i++];
-        if (end - i < 2 || (rex & 2))
-            return 0;
-        unsigned op = p[i++], modrm = p[i++];
-        if ((modrm & 0xc0) != 0xc0)
-            return 0;
-        unsigned dst = (modrm & 7) | ((rex & 1) << 3);
-        unsigned src = ((modrm >> 3) & 7) | ((rex & 4) << 1);
-        if (!host_reg(dst) || !host_reg(src) || dst == 1)
-            return 0;
-        unsigned base, lhs = dst + 1;
-        switch (op) {
-        case 0x01: base = 0x0b000000; break; // ADD
-        case 0x29: base = 0x4b000000; break; // SUB
-        case 0x31: base = 0x4a000000; break; // EOR
-        case 0x21: base = 0x0a000000; break; // AND
-        case 0x09: base = 0x2a000000; break; // ORR
-        case 0x89: base = 0x2a000000; lhs = 31; break; // MOV via ORR zero
+    for (unsigned v = 0; v < 3; v++)
+        if (vectors & (1u << v))
+            out[n++] = 0x3dc02000 | (v << 10) | v; // LDR Qv,[X0,#128+16*v]
+    if (vectors & (1u << 4))
+        out[n++] = 0x4f04e5e4; // MOVI V4.16B,#0x8f
+    unsigned loop = n;
+    for (unsigned i = 0; i < end; i = block[i].next) {
+        Insn *ins = &block[i];
+        ins->offset = n;
+        if (ins->target) {
+            if ((ins->op & 14) == 10) {
+                // XOR fold the low byte into bit 0 without disturbing NZCV.
+                out[n++] = 0x4a4b116c; // EOR W12,W11,W11,LSR #4
+                out[n++] = 0x4a4c098c; // EOR W12,W12,W12,LSR #2
+                out[n++] = 0x4a4c058c; // EOR W12,W12,W12,LSR #1
+                out[n++] = (ins->op & 1) ? 0x3700000c : 0x3600000c; // TBNZ/TBZ
+            } else {
+                // ARM C is always !CF, so LS/HI implement JBE/JA.
+                static const unsigned cc[16] = {6,7,3,2,0,1,9,8,4,5,0,0,11,10,13,12};
+                out[n++] = 0x54000000 | cc[ins->op & 15];
+            }
+            continue;
+        }
+        if (ins->vector) {
+            unsigned op = ins->vector;
+            if (ins->op == 0x3800) {
+                // Keep bit 7 to force TBL out-of-range zeroing. Ignore bits 4..6.
+                out[n++] = 0x4e241c03 | (ins->src << 5); // AND V3,Vsrc,V4
+            } else {
+                op |= ins->src << 16;
+            }
+            out[n++] = op | (ins->dst << 5) | ins->dst;
+            continue;
+        }
+        unsigned lhs = ins->dst, dst = lhs, base;
+        int flags = ins->needed & NZCV;
+        int parity = ins->needed & PARITY;
+        int subtract = ins->op == 0x29 || ins->op == 0x39;
+        switch (ins->op) {
+        case 0x01: base = flags ? 0x2b000000 : 0x0b000000; break;
+        case 0x39: // CMP
+        case 0x29: base = flags ? 0x6b000000 : 0x4b000000; break;
+        case 0x85: // TEST
+        case 0x21: base = flags ? 0x6a000000 : 0x0a000000; break;
+        case 0x31: base = 0x4a000000; break;
+        case 0x09: base = 0x2a000000; break;
+        case 0x89: base = 0x2a000000; lhs = 31; break;
         default: return 0;
         }
-        // W-register writes zero the upper half on both architectures.
-        out[n++] = base | ((rex & 8) ? 0x80000000u : 0) |
-                   ((src + 1) << 16) | (lhs << 5) | (dst + 1);
+        if (ins->op == 0x39 || ins->op == 0x85)
+            dst = parity ? 11 : 31;
+        out[n++] = base | ins->wide | (ins->src << 16) | (lhs << 5) | dst;
+        if (ins->op == 0x89)
+            continue;
+        if (flags && (ins->op == 0x09 || ins->op == 0x31))
+            out[n++] = 0x6a00001f | ins->wide | (dst << 16) | (dst << 5); // TST
+        if ((ins->needed & CARRY) && !subtract)
+            out[n++] = 0xd500401f; // CFINV. SUBS already produces !borrow.
+        if (parity && dst != 11)
+            out[n++] = 0x2a0003eb | (dst << 16); // MOV W11,Wdst
+    }
+    block[end].offset = n;
+    for (unsigned i = 0; i < end; i = block[i].next) {
+        if (block[i].target) {
+            unsigned branch = block[block[i].next].offset - 1;
+            out[branch] |= (block[block[i].target].offset - branch) << 5;
+        }
     }
     out[n++] = 0xf1000442; // SUBS X2,X2,#1
-    unsigned delta = (unsigned)(loop - n) & 0x7ffff;
+    unsigned delta = (loop - n) & 0x7ffff;
     out[n++] = 0x54000001 | (delta << 5); // B.NE
     for (unsigned r = 0; r < 16; r++)
-        if (host_reg(r))
+        if (supported(r))
             out[n++] = 0xf9000000 | (r << 10) | (r + 1); // STR
+    for (unsigned v = 0; v < 3; v++)
+        if (vectors & (1u << v))
+            out[n++] = 0x3d802000 | (v << 10) | v; // STR Qv
     out[n++] = 0xd65f03c0; // RET
     return n;
 }

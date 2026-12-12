@@ -12,6 +12,8 @@ org 0x7c00
     shr ebx, 16
     cmp bl, 2                       ; two logical CPUs in one package
     jne failed
+    test ecx, (1 << 19) | (1 << 20) | (1 << 28) ; exclude SSE4.1, SSE4.2 and AVX
+    jnz failed
     and ecx, (1 << 0) | (1 << 9)    ; SSE3 and SSSE3
     cmp ecx, (1 << 0) | (1 << 9)
     jne failed
@@ -35,7 +37,7 @@ done:
     mov al, bl
     out 0xf4, al
     hlt
-success db 'PASS: 2 logical CPUs, SSE3, SSSE3, long mode', 10, 0
+success db 'PASS: 2 logical CPUs, SSE3, SSSE3, long mode, no SSE4.1/SSE4.2/AVX', 10, 0
 failure db 'FAIL: unexpected CPUID', 10, 0
 times 510-($-$$) db 0
 dw 0xaa55

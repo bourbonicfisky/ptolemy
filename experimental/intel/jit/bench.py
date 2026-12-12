@@ -13,7 +13,17 @@ MASK = (1 << 64) - 1
 REGS = ['rax', 'rcx', 'rdx', 'rbx', 'r8', 'r9']
 LOW = ['eax', 'ecx', 'edx', 'ebx', 'r8d', 'r9d']
 SEED = [MASK, 1, 0x123456789abcdef0, 0x8000000000000001, 17, 0xffffffff]
+XMM = bytes(range(16)) + bytes.fromhex('8f007f40500f0e0d0102030405060708') + bytes(range(240, 256))
+
+
+def pack(regs):
+    return struct.pack('<6Q', *regs) + XMM
+
+
 CASES = {
+    'packed': ['paddd xmm0, xmm2', 'pshufb xmm0, xmm1', 'pxor xmm2, xmm0'] * 3,
+    'branch': ['test rcx, r8', 'jz short skip', 'add rax, rdx', 'skip:',
+               'cmp rax, rbx', 'jb short done', 'xor rax, rbx', 'done:'],
     'dependent': ['add rax, rbx', 'xor rax, rdx', 'sub rax, r8', 'add rax, rcx'] * 3,
     'parallel': ['add rax, rdx', 'sub rbx, r9', 'xor r8, rcx'] * 4,
     'mixed': ['mov r9d, eax', 'add rax, r8', 'or r9, rbx', 'xor edx, r9d',
@@ -30,7 +40,7 @@ def assemble(body):
 def native(state, code):
     result = subprocess.run(['./jit'], input=state + code, stdout=subprocess.PIPE,
                             timeout=15, check=True).stdout
-    return result[-48:], list(map(int, result[:-48].splitlines()))
+    return result[-96:], list(map(int, result[:-96].splitlines()))
 
 
 def oracle(state):
@@ -51,7 +61,7 @@ def oracle(state):
                     raise RuntimeError('missing QEMU timing marker')
                 stamps.append(time.perf_counter_ns())
             result, _ = guest.communicate(timeout=5)
-            if guest.returncode != 33 or len(result) != 48:
+            if guest.returncode != 33 or len(result) != 96:
                 raise RuntimeError((guest.returncode, result))
         finally:
             if guest.poll() is None:
@@ -68,7 +78,7 @@ def check():
                 rng.choice([0, 2, 3, 4, 5]), rng.randrange(6), rng.choice([REGS, LOW]))
                for _ in range(16)]
         code = assemble([f'{op} {names[d]}, {names[s]}' for op, d, s, names in ops])
-        state = struct.pack('<6Q', *regs)
+        state = pack(regs)
         actual, _ = native(state, code)
         if i % 8 == 0 and oracle(state)[0] != actual:
             raise RuntimeError(f'QEMU mismatch in random case {i}')
@@ -78,36 +88,124 @@ def check():
                 regs[d] = {'add': a+b, 'sub': a-b, 'xor': a^b, 'or': a|b, 'and': a&b,
                            'mov': b}[op] & (MASK if names is REGS else 0xffffffff)
             regs[1] -= 1
-        if actual != struct.pack('<6Q', *regs):
+        if actual != pack(regs):
             raise RuntimeError(f'random case {i} failed')
     # Truncation, memory operand, counter overwrite, invalid opcode, bad branch.
     for bad in ('48', '4801034883e90175f7', '4889c14883e90175f7',
                 '48ffd84883e90175f7', '4801d84883e90175f8'):
-        if subprocess.run(['./jit'], input=struct.pack('<6Q', *SEED) + bytes.fromhex(bad),
+        if subprocess.run(['./jit'], input=pack(SEED) + bytes.fromhex(bad),
                           timeout=2).returncode != 2:
             raise RuntimeError(f'accepted invalid loop {bad}')
     for invalid_count in (0, 100_000_001):
         invalid = SEED.copy()
         invalid[1] = invalid_count
-        if subprocess.run(['./jit'], input=struct.pack('<6Q', *invalid) + code,
+        if subprocess.run(['./jit'], input=pack(invalid) + code,
                           timeout=2).returncode != 2:
             raise RuntimeError('invalid counter accepted')
     print('PASS: 64 reference cases, 8 also checked in QEMU, 7 rejections', flush=True)
 
 
+def check_branches():
+    # Each pair sets the even-numbered condition true, then false.
+    # Use a MOV between producer and branch to exercise flag preservation.
+    sign = 1 << 63
+    cases = [
+        ('jo', 'jno', 'add rax, rbx', (sign-1, 1), (MASK, 1)),
+        ('jb', 'jae', 'add eax, ebx', (0xffffffff, 1), (0x7fffffff, 1)),
+        ('je', 'jne', 'xor eax, ebx', (MASK, 0xffffffff), (1, 3)),
+        ('jbe', 'ja', 'cmp rax, rbx', (1, MASK), (MASK, 1)),
+        ('js', 'jns', 'or eax, ebx', (0, 1 << 31), (0, 3)),
+        ('jp', 'jnp', 'test rax, rbx', (0x103, MASK), (0x101, MASK)),
+        ('jl', 'jge', 'sub rax, rbx', (sign, 1), (sign-1, MASK)),
+        ('jle', 'jg', 'cmp eax, ebx', (MASK, 0xffffffff), (1, 0xffffffff)),
+    ]
+    checks = 0
+    for yes, no, op, positive, negative in cases:
+        for branch in (yes, no):
+            code = assemble([op, 'mov rax, rcx', f'{branch} short done', 'mov r8, r9', 'done:'])
+            for pair in (positive, negative):
+                state = struct.pack('<6Q', pair[0], 1, 0, pair[1], 17, 39) + XMM
+                actual, _ = native(state, code)
+                taken = (branch == yes) == (pair == positive)
+                if actual != oracle(state)[0] or struct.unpack_from('<6Q', actual)[4] != (17 if taken else 39):
+                    raise RuntimeError((op, branch, pair, actual.hex()))
+                checks += 1
+
+    # A forward edge can preserve flags from an earlier producer at a join.
+    # Test parity followed by carry, and carry clearing after logical ops.
+    for body in [
+        ['cmp rax, rbx', 'jb short join', 'add rax, rbx', 'join:',
+         'jp short next', 'mov r9d, eax', 'next:', 'ja short end', 'mov r8, rbx', 'end:'],
+        ['and rax, rbx', 'jc short end', 'xor r8, rdx', 'end:'],
+        ['test rcx, rbx', 'jbe short end', 'mov rdx, rax', 'end:'],
+        ['sub eax, ebx', 'jbe short end', 'mov r9, r8', 'end:'],
+    ]:
+        code = assemble(body)
+        for a, b in [(0, 3), (3, 3), (MASK, 1), (7, 2)]:
+            state = struct.pack('<6Q', a, 1, 55, b, 17, 39) + XMM
+            if native(state, code)[0] != oracle(state)[0]:
+                raise RuntimeError((body, a, b))
+            checks += 1
+
+    # No incoming flags, backward edge, jump into an instruction, past
+    # the counter decrement, and a branch with an incomplete displacement.
+    for body in ('7400', '31c075fc', '31c074014889d8', '31c07401', '31c075'):
+        code = bytes.fromhex(body + '4883e90175')
+        code += bytes([255 - len(code)])
+        if subprocess.run(['./jit'], input=pack(SEED) + code,
+                          timeout=2).returncode != 2:
+            raise RuntimeError(f'invalid control flow accepted: {body}')
+    print(f'PASS: {checks} branch comparisons against QEMU and 5 rejections', flush=True)
+
+
+def check_vectors():
+    rng = random.Random(1062)
+    ops = ['paddb', 'paddw', 'paddd', 'paddq', 'psubb', 'psubw', 'psubd', 'psubq',
+           'pxor', 'por', 'pand', 'pshufb']
+    for op in ops:
+        code = assemble([f'{op} xmm2, xmm1'])
+        state = struct.pack('<6Q', *SEED) + rng.randbytes(48)
+        if native(state, code)[0] != oracle(state)[0]:
+            raise RuntimeError(f'{op} mismatch')
+    # Check every control byte, including ignored bits and high-bit zeroing.
+    code = assemble(['pshufb xmm0, xmm1'])
+    for base in range(0, 256, 16):
+        indices = bytes(range(base, base + 16))
+        table = bytes(range(1, 17))
+        state = struct.pack('<6Q', *SEED) + table + indices + bytes(16)
+        expected = bytes(0 if i & 128 else table[i & 15] for i in indices)
+        actual, _ = native(state, code)
+        if actual[48:64] != expected or actual != oracle(state)[0]:
+            raise RuntimeError(f'PSHUFB mismatch at {base}')
+    for body in (['pshufb xmm2, xmm2'],
+                 ['cmp rax, rbx', 'pshufb xmm1, xmm2', 'ja short end', 'pand xmm0, xmm1', 'end:'],
+                 ['test rcx, r8', 'jp short end', 'paddb xmm0, xmm2', 'end:']):
+        code = assemble(body)
+        state = pack(SEED)
+        if native(state, code)[0] != oracle(state)[0]:
+            raise RuntimeError(f'vector alias or flag mismatch: {body}')
+    for op in ('pblendw xmm0, xmm1, 1', 'pxor xmm3, xmm0', 'paddd xmm0, [rax]'):
+        code = assemble([op])
+        if subprocess.run(['./jit'], input=pack(SEED) + code, timeout=2).returncode != 2:
+            raise RuntimeError(f'unsupported vector operand accepted: {op}')
+    print('PASS: 31 vector comparisons against QEMU and 3 rejections', flush=True)
+
+
 def main():
     check()
+    check_branches()
+    check_vectors()
     for name, body in CASES.items():
         code = assemble(body)
         for iterations in (1, 31, 20_000_000):
             regs = SEED.copy()
             regs[1] = iterations
-            state = struct.pack('<6Q', *regs)
+            state = pack(regs)
             actual, jit = native(state, code)
             expected, tcg = oracle(state)
             if expected != actual:
                 raise RuntimeError((name, iterations, actual.hex(), expected.hex()))
-        print(f'{name}: PASS x3, {len(body)+2} instructions/loop, {iterations} iterations')
+        print(f'{name}: PASS x3, {iterations} iterations')
         j, q = statistics.median(jit), statistics.median(tcg)
         print(f'  JIT {j/1e6:.2f} ms, TCG {q/1e6:.2f} ms, TCG/JIT {q/j:.2f}x', flush=True)
         print('  samples (ns)', jit, tcg, flush=True)
