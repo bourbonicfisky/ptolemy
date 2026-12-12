@@ -1,7 +1,9 @@
 # Intel Mac experiment
 
 The first milestone is a repeatable x86 guest boot test on Apple silicon.
-Run from this directory with Python 3 and NASM installed.
+Run from this directory with Python 3 and NASM installed. Keep the checkout
+on a non-boot volume or set PT_VM_ROOT to an existing directory on one.
+The probes refuse to create VM state on the macOS startup volume.
 
 - With standalone QEMU on PATH, run `python3 probe.py`.
 - With UTM in Applications, run `sh test-utm.sh`. This compiles a temporary
@@ -20,9 +22,11 @@ processor or enter long mode. No existing VM disks or networking are used.
 
 See [EFI-TEST.md](EFI-TEST.md) for the graphics and HFS+ probe and the
 read-only installer test. Both 10.6 Server and retail reach 64-bit Darwin
-under TCG. The current tests check scheduler progress and IOKit catalogue
-allocation. Mounting the root filesystem and displaying the installer
-are still open problems.
+under TCG. The probe checks scheduler progress, root filesystem mount
+and launchd startup, plus the framebuffer passed to Darwin. With a compatible
+SMC configuration, both editions reached their graphical installer windows.
+Set PT_WINDOW=1 for a local preview with basic input. No installation
+target is attached.
 
 The Intel experiment runs separately from the PowerPC launcher. No Apple
 installer files or firmware binaries are included.

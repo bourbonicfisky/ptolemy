@@ -1,7 +1,7 @@
 # Intel EFI smoke test
 
 Run from experimental/intel on Apple silicon with UTM 10.0.2 QEMU frameworks,
-Clang, lld-link and Python 3. UTM_APP can override /Applications/UTM.app.
+Clang, lld-link and Python 3.9 or later. UTM_APP can override /Applications/UTM.app.
 
 ```sh
 sh test-efi.sh "/path/to/OSX Server 10.6.dmg"
@@ -18,6 +18,19 @@ bare HFS+ volume and an Apple partition map with 2048-byte blocks and
 an Apple_HFS entry in the first 32 slots. The test does not mount HFS+,
 validate the full image, launch Apple code or install an OS.
 
+## VM storage
+
+All Intel launchers default to a VM-Tests directory beside the checkout.
+To select a different destination, set PT_VM_ROOT to an existing directory
+on a non-boot volume. The launchers resolve aliases and reject the startup
+and Data volumes before creating the guest. A missing destination fails
+without falling back to the system temporary directory.
+
+Each run uses a unique temporary workspace for firmware copies, variable
+storage, boot files, serial output and preview frames. The shell removes
+it on exit. Place PT_SCREENSHOT and any shell log redirection on a non-boot
+volume too. macOS manages its own swap and system caches separately.
+
 ## Booting Apple's loader from HFS+
 
 ```sh
@@ -28,13 +41,60 @@ Use trusted media only. This diagnostic runs code from the disc in a
 networkless guest without a writable target disk. It prints the EFI memory
 map, file-open trace and kernel serial log. The default is 4096 MiB, two emulated Core 2 Duo CPUs
 and a 90-second deadline to reach RTCLOCK. The probe then samples CPU 0's
-kernel address space over a local QMP pipe for 12 seconds. Change the interval
+kernel address space over a local QMP pipe for 90 seconds. Change the interval
 with PT_OBSERVE_SECONDS (3 through 600). PT_RAM_MB overrides guest RAM.
+Set PT_SCREENSHOT to a new file path to save the final guest display in PPM
+format. The probe refuses to overwrite an existing capture.
+
+```sh
+PT_OBSERVE_SECONDS=180 PT_POINTER_TEST=1 PT_SCREENSHOT="$PWD/snow.ppm" sh boot-snow.sh "/path/to/OSX Server 10.6.dmg"
+```
 
 A pass requires a matching kernel banner, a nonzero context switch time,
-an advancing scheduler tick and an allocated IOCatalogue. The root vnode
-is reported separately. Kernel symbol addresses apply only to the supplied
+an advancing scheduler tick, an allocated IOCatalogue, a nonzero root
+vnode, a BSD root device, the launchd startup banner and a 32-bit framebuffer
+with valid dimensions and row stride in PE_state. A short observation can
+expire before the virtual DVD appears. The probe does not test WindowServer
+or the installer UI. Kernel symbol addresses apply only to the tested
 64-bit XNU 1456.1.25 release. Resolve symbols again before trying another build.
+
+## Interactive preview
+
+With swiftc installed, use a local Mac window for the disposable guest.
+
+```sh
+PT_WINDOW=1 PT_OSK_FILE="/path/to/local-file" sh boot-snow.sh "/path/to/installer.dmg"
+```
+
+The preview uses local QMP frame captures. No network listener is opened.
+Mouse motion, left-click, arrow keys, Return, Escape, Tab and Space are
+forwarded. Wait for the language chooser before pressing Return. Closing the
+window stops the test. Windowed mode defaults to a 600-second observation
+period. PT_OBSERVE_SECONDS can shorten it. No writable OS disk is attached.
+
+## Input and startup diagnostics
+
+The guest has an OHCI controller, USB keyboard and absolute pointing device.
+PT_POINTER_TEST=1 sends a single motion event after AppleDisplay starts.
+It does not click. A capture taken before the display switch may still show
+text. Compare the final cursor location with the top left starting position.
+
+After BSD root, the probe samples selected process names about every 15
+seconds. The live list can change during the read. Seeing WindowServer and
+LCA (the language chooser) establishes that those processes started. A
+visible, responsive language dialog requires separate verification. The
+kernel-specific offsets for this sample are _allproc and the proc name
+field read by _proc_name.
+
+The default guest omits AppleSMC. If you already have an OSK file for
+your VM, set PT_OSK_FILE to its local path outside the checkout. The
+reader accepts 64 printable ASCII bytes excluding double quotes and
+backslashes, with an optional LF or CRLF. It sends the configuration to
+QEMU through an anonymous pipe. No key is included. The test checks
+format only. A DSMOS arrival message does not verify the supplied value.
+
+Run host-only tests from this directory with
+`python3 -B -m unittest test_kernel_probe`.
 
 ## Firmware and guest changes
 
@@ -50,20 +110,46 @@ is reported separately. Kernel symbol addresses apply only to the supplied
 - The temporary FAT disk contains only the EFI driver and startup script.
   After map -r, FS0 is the virtual SATA DVD. The driver provides console
   mode tracking and exposes the x64 PE slice of boot.efi on read.
+- The driver attaches OVMF's Graphics Output Protocol to ConsoleOutHandle
+  when it is missing there. It requests a 1024x768 BGR mode and leaves the
+  existing mode in place if the requested mode is unavailable.
 - The HFS+ adapter supports ASCII paths and data fork overflow extents.
   It limits the catalog to 64 MiB and the overflow tree to 32 MiB. The
   overflow tree itself must fit in its inline extents. There is no directory
   enumeration or symlink resolution. The DVD has no separate partition
   handle and the loader reports no root UUID.
-- The Data Hub advertises a 250,001,000 Hz FSB for the four-times
-  multiplier. This 4 ppm offset keeps the time conversion in range. At
-  exactly 1 GHz the conversion factor is 0x100000000 and XNU uses only
-  its low 32 bits. Its context switch calibration then returns zero.
+- In this firmware layout, two different kernel allocations shared guest
+  physical page 0x86. The EFI driver reserves that single page at 0x86000
+  before starting the loader. This workaround is specific to this VM.
+- The Data Hub advertises a 250,025,000 Hz FSB with a 4x multiplier.
+  Exactly 1 GHz overflows the low 32 bits of the ticks-to-ns conversion.
+  The 100 ppm offset also clears the 1,000,067,800 Hz threshold for the
+  fast commpage clock routine.
+- idlehalt=0 avoids an MWAIT general protection fault in the power management
+  driver under TCG. This can keep the host CPUs busy during the probe.
+  io=0x4 logs driver starts.
 
 ## Observed results
 
-Both Server 10A433 and retail 10.6 reached the scheduler and allocated
-the I/O Kit catalogue. The root vnode remained null. A 2 GiB run panicked
-during driver archive parsing. The 4 GiB runs had advancing scheduler ticks
-but did not reach the installer. The kernel reported no video and used
-serial output.
+Server 10A433 (2 and 4 GiB) and retail 10.6 (4 GiB) mounted disk0s3
+and started launchd. Server used AppleAHCI and the ATAPI DVD driver,
+then initialized RAM disks. The missing root UUID did not prevent automatic
+root discovery.
+
+The 90-second probe verified a 1024x768 framebuffer with a 4096-byte stride
+and 32-bit depth on Server (2 GiB) and retail (4 GiB). Both registered USB
+input. Allow several minutes for the display switch.
+
+With the AppleSMC configuration from the public
+[OSX-KVM example](https://github.com/kholia/OSX-KVM/blob/master/OpenCore-Boot.sh),
+retail (4 GiB) and Server (2 GiB) reached the language chooser. Selecting
+English with Return opened Install Mac OS X and Install Mac OS X Server,
+respectively. Server (4 GiB) also displayed the language chooser. No OS
+installation was attempted. The launcher does not download configuration
+or bundle a key.
+
+Without AppleSMC, the screen remained gray and serial output showed
+"Waiting for DSMOS...". A control run with QEMU's default invalid key
+showed "DSMOS has arrived" but did not reach the chooser. ReportCrash
+appeared in both successful and unsuccessful runs. Its presence alone
+does not identify a failing component.

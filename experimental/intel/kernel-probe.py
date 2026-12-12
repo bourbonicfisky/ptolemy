@@ -7,6 +7,7 @@ import select
 import subprocess
 import sys
 import time
+from vm_storage import require_nonboot
 
 BANNER = "Darwin Kernel Version 10.0.0: Fri Jul 31 22:46:25 PDT 2009; root:xnu-1456.1.25~1/RELEASE_X86_64"
 # nm -arch x86_64 mach_kernel. This XNU build uses fixed virtual addresses.
@@ -14,18 +15,44 @@ CSWTIME = 0xffffff8000679b54
 TICK = 0xffffff8000679b58
 CATALOGUE = 0xffffff8000697c40
 ROOTVNODE = 0xffffff8000687910
+PE_STATE = 0xffffff8000698b80
+ALLPROC = 0xffffff80006955b0
+PROC_NAME = 0x2bc  # _proc_name in the same x86_64 kernel
+STARTUP_TASKS = {b'WindowServer', b'LCA', b'fontd', b'ReportCrash', b'Mac OS X Install'}
+
+
+def start_guest(args):
+    options = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    source = os.environ.get('PT_OSK_FILE')
+    if not source:
+        return subprocess.Popen(args, **options)
+    # Keep the value out of the command line, environment and temporary files.
+    with open(source, 'rb') as stream:
+        key = stream.read(67)
+    if key.endswith(b'\n'):
+        key = key[:-1].removesuffix(b'\r')
+    if len(key) != 64 or any(c < 32 or c > 126 or c in (34, 92) for c in key):
+        raise SystemExit("Invalid PT_OSK_FILE format")
+    reader, writer = os.pipe()
+    try:
+        with os.fdopen(writer, 'wb') as config:
+            config.write(b'[device]\n  driver = "isa-applesmc"\n  osk = "' + key + b'"\n')
+        return subprocess.Popen([*args, '-readconfig', f'/dev/fd/{reader}'],
+                                pass_fds=(reader,), **options)
+    finally:
+        os.close(reader)
 
 
 class Monitor:
     def __init__(self, guest):
         self.guest = guest
         self.buffer = b""
-        if 'QMP' not in self.receive():
+        if 'QMP' not in self.receive(timeout=30):
             raise ValueError("Missing QMP greeting")
         self.command('qmp_capabilities')
 
-    def receive(self):
-        deadline = time.monotonic() + 6
+    def receive(self, timeout=6):
+        deadline = time.monotonic() + timeout
         while b'\n' not in self.buffer:
             if not select.select([self.guest.stdout], [], [], max(0, deadline-time.monotonic()))[0]:
                 raise TimeoutError("QMP did not respond")
@@ -51,24 +78,108 @@ class Monitor:
         value = re.search(r':\s+(0x[0-9a-fA-F]+)', text)
         return int(value[1], 16) if value else None
 
+    def startup_tasks(self):
+        # A live list may change while sampled. Only report observed names.
+        address = self.read(ALLPROC, 'g')
+        seen, names = set(), set()
+        while address and address not in seen and len(seen) < 128:
+            if not 0xffffff8000000000 <= address < 0xffffff8100000000:
+                break
+            seen.add(address)
+            text = self.command('human-monitor-command', **{
+                'command-line': f'x /2gx {address + PROC_NAME:#x}', 'cpu-index': 0})
+            words = re.findall(r'0x[0-9a-fA-F]{16}\b', text)
+            name = b''.join(int(w, 16).to_bytes(8, 'little') for w in words).split(b'\0')[0]
+            if name in STARTUP_TASKS:
+                names.add(name.decode('ascii'))
+            address = self.read(address, 'g')
+        return sorted(names)
+
+
+def send_input(monitor, line):
+    fields = line.split()
+    if len(fields) == 2 and fields[0] == b'key':
+        if fields[1] in b'ret tab spc esc left right up down'.split():
+            monitor.command('send-key', keys=[dict(type='qcode', data=fields[1].decode())])
+    elif len(fields) == 3 and fields[0] in (b'move', b'down', b'up'):
+        if not all(v.isdigit() and len(v) <= 5 and int(v) <= 32767 for v in fields[1:]):
+            return
+        events = [dict(type='abs', data=dict(axis=axis, value=int(v)))
+                  for axis, v in zip(('x', 'y'), fields[1:])]
+        if fields[0] != b'move':
+            events.append(dict(type='btn', data=dict(button='left', down=fields[0] == b'down')))
+        monitor.command('input-send-event', events=events)
+
+
+class Display:
+    def __init__(self, work):
+        self.stage = work / 'update.ppm'
+        self.frame = work / 'preview.ppm'
+        self.pending = b''
+        self.proc = subprocess.Popen([work / 'display', self.frame], stdout=subprocess.PIPE)
+        os.set_blocking(self.proc.stdout.fileno(), False)
+
+    def update(self, monitor):
+        if self.proc.poll() is not None:
+            raise SystemExit('Preview closed before observation finished')
+        self.pending += self.proc.stdout.read(65536) or b''
+        *lines, self.pending = self.pending.split(b'\n')
+        for i, line in enumerate(lines):
+            # Coalesce motion, but preserve the order of button and key events.
+            if line.startswith(b'move ') and i + 1 < len(lines) and lines[i+1].startswith(b'move '):
+                continue
+            send_input(monitor, line)
+        if not self.frame.exists():
+            monitor.command('screendump', filename=str(self.stage.absolute()))
+            self.stage.replace(self.frame)
+
+    def close(self):
+        self.proc.terminate()
+        try:
+            self.proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+        self.proc.stdout.close()
+
 
 def main(args):
-    work = Path(args[0]).parent
+    work = require_nonboot(Path(args[0]).parent)
     serial = work / 'serial'
     trace = work / 'trace'
     def read(path):
         return path.read_bytes().decode(errors='replace').replace('\r', '') if path.exists() else ''
 
     samples = []
-    duration = int(os.environ.get('PT_OBSERVE_SECONDS', '12'))
+    framebuffer = None
+    screenshot = os.environ.get('PT_SCREENSHOT')
+    if screenshot:
+        require_nonboot(Path(screenshot).parent)
+    if screenshot and Path(screenshot).exists():
+        raise SystemExit("PT_SCREENSHOT must name a new file")
+    preview = os.environ.get('PT_WINDOW') == '1'
+    duration = int(os.environ.get('PT_OBSERVE_SECONDS', '600' if preview else '90'))
     if not 3 <= duration <= 600:
         raise SystemExit("PT_OBSERVE_SECONDS must be 3 through 600")
-    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as guest:
+    pointer_test = os.environ.get('PT_POINTER_TEST') == '1'
+    moved = False
+    next_sample = 0
+    display = None
+    next_probe = 0
+    with start_guest(args) as guest:
         try:
             monitor = Monitor(guest)
+            if preview:
+                display = Display(work)
             deadline = time.monotonic() + 90
             started = None
             while time.monotonic() < deadline:
+                if display and guest.poll() is None:
+                    display.update(monitor)
+                    if time.monotonic() < next_probe:
+                        time.sleep(0.2)
+                        continue
+                    next_probe = time.monotonic() + (1 if started else 0.25)
                 log = read(serial)
                 if guest.poll() is not None or 'echo %lasterror%' in log or 'panic(cpu' in log:
                     break
@@ -76,12 +187,36 @@ def main(args):
                     if started is None:
                         started = time.monotonic()
                         deadline = started + duration
+                    if framebuffer is None:
+                        # PE_state.video on the matching 64-bit release kernel.
+                        fields = [monitor.read(PE_STATE + offset, 'g')
+                                  for offset in (8, 16, 24, 32, 40)]
+                        if None not in fields:
+                            framebuffer = tuple(fields)
+                            print('Framebuffer base=%#x stride=%d size=%dx%d depth=%d'
+                                  % framebuffer, flush=True)
+                    if 'BSD root:' in log and time.monotonic() >= next_sample:
+                        tasks = monitor.startup_tasks()
+                        print('Startup processes observed:', ', '.join(tasks) or 'none', flush=True)
+                        next_sample = time.monotonic() + 15
+                    if pointer_test and not moved and 'AppleDisplay::start' in log:
+                        monitor.command('input-send-event', events=[
+                            dict(type='abs', data=dict(axis=axis, value=value))
+                            for axis, value in [('x', 16000), ('y', 11000)]])
+                        print('Sent tablet motion without clicking.', flush=True)
+                        moved = True
                     values = [monitor.read(addr, size) for addr, size in
                               [(CSWTIME,'w'), (TICK,'w'), (CATALOGUE,'g'), (ROOTVNODE,'g')]]
                     if None not in values:
                         samples.append(tuple(values))
                         print('csw=%d tick=%d IOCatalogue=%#x rootvnode=%#x' % tuple(values), flush=True)
-                time.sleep(1 if started else 0.25)
+                if not display:
+                    time.sleep(1 if started else 0.25)
+            if screenshot and guest.poll() is None:
+                capture = work / 'screen.ppm'
+                monitor.command('screendump', filename=str(capture.absolute()))
+                with open(screenshot, 'xb') as output:
+                    output.write(capture.read_bytes())
         finally:
             if guest.poll() is None:
                 guest.terminate()
@@ -90,6 +225,8 @@ def main(args):
                 except subprocess.TimeoutExpired:
                     guest.kill()
                     guest.wait()
+            if display:
+                display.close()
             print(read(trace))
             log = read(serial)
             print(re.sub(r'\x1b\[[0-9;=]*[A-Za-z]', '', log))
@@ -100,8 +237,23 @@ def main(args):
     csw, tick, catalogue, root = samples[-1]
     if not csw or tick <= samples[-2][1] or not catalogue:
         raise SystemExit("Scheduler or IOKit catalogue check failed")
-    print('PASS: XNU scheduler advances and IOCatalogue exists.')
-    print('Root vnode observed.' if root else 'No root vnode observed. Installer startup unconfirmed.')
+    # IOCatalogue is allocated before the driver archive is parsed.
+    # A blocked startup thread can coexist with a healthy scheduler.
+    device = re.search(r'BSD root: ([^,\s]+)', log)
+    if not root or not device:
+        raise SystemExit("Root filesystem mount not confirmed")
+    if 'launchd[1] has started up' not in log:
+        raise SystemExit("Root observed but launchd startup not confirmed")
+    if framebuffer is None:
+        raise SystemExit("Unable to sample Darwin framebuffer")
+    base, stride, width, height, depth = framebuffer
+    if not base or not width or not height or depth != 32 or stride < width * 4:
+        raise SystemExit("No usable 32-bit framebuffer in Darwin")
+    if 'DSMOS has arrived' in log:
+        print('DSMOS arrival observed.')
+    elif 'Waiting for DSMOS' in log:
+        print('DSMOS wait observed without a completion message.')
+    print(f'PASS: Darwin mounted {device[1]} and started launchd. GUI unverified.')
 
 
 if __name__ == '__main__':

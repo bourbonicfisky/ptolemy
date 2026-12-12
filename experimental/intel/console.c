@@ -29,11 +29,56 @@ static struct {
   typeof(set) *setMode;
   typeof(lock) *lockInput;
 } api = {get, set, lock};
+// Snow Leopard looks up GOP on ConsoleOutHandle. OVMF also exposes it
+// on separate handles, even when its console has only text protocols.
+static void attach_display(Services *bs, void *out) {
+  Graphics *g = 0;
+  if (!out || !bs->handle(out, &graphics, (void **)&g))
+    return;
+  if (bs->locate(&graphics, 0, (void **)&g) || !g || !g->mode ||
+      !g->mode->base || !g->mode->info || g->mode->info->format > 1) {
+    logline("No direct GOP framebuffer\n");
+    return;
+  }
+  U (*install)(void **, Guid *, I, void *) = *(void **)((B *)bs + 128);
+  if (install(&out, &graphics, 0, g)) {
+    logline("Console GOP install failed\n");
+    return;
+  }
+  logline("Console GOP attached\n");
+  // Prefer a larger desktop where available. Keep the firmware mode otherwise.
+  U (*release)(void *) = *(void **)((B *)bs + 72);
+  for (I i = 0; i < g->mode->count; ++i) {
+    ModeInfo *info = 0;
+    U size = 0;
+    if (g->query(g, i, &size, &info))
+      continue;
+    I match = size >= sizeof(*info) && info->width == 1024 &&
+              info->height == 768 && info->format == 1;
+    release(info);
+    if (match) {
+      if (g->mode->current == i || !g->set(g, i))
+        logline("GOP 1024x768\n");
+      break;
+    }
+  }
+}
 U mount_disc(Services *bs);
 U entry(void *image, void *table) {
   B *bs = *(B **)((B *)table + 96);
   U (*install)(void **, Guid *, I, void *) = *(void **)(bs + 128);
   U (*locate)(Guid *, void *, void **) = *(void **)(bs + 320);
+  // With this OVMF map, XNU assigned physical page 0x86 to both a VM
+  // map and a driver dictionary. Reserve it before boot.efi takes the map.
+  U (*allocate)(I, I, U, U *) = *(void **)(bs + 40);
+  U guard = 0x86000;
+  U status = allocate(2, 0, 1, &guard); // AllocateAddress, EfiReservedMemoryType
+  if (status) {
+    logline("Low memory guard failed\n");
+    return status;
+  }
+  logline("Low memory guard active\n");
+  attach_display((Services *)bs, *(void **)((B *)table + 56));
   void *found = 0;
   if (locate(&control, 0, &found) && install(&image, &control, 0, &api))
     return (1ULL << 63) | 3;

@@ -14,8 +14,10 @@ src=$(dirname "$0")
 contents="${UTM_APP:-/Applications/UTM.app}/Contents"
 f="$contents/Frameworks"
 data="$contents/Resources/qemu"
-tmp=$(mktemp -d)
+tmp=$(python3 -B "$src/vm_storage.py")
 trap 'rm -rf "$tmp"' EXIT
+export TMPDIR="$tmp/" TMP="$tmp" TEMP="$tmp" PT_VM_ROOT="$tmp"
+echo "VM workspace $tmp" >&2
 mkdir -p "$tmp/esp/EFI/BOOT"
 clang "$src/utm-main.c" "$f/qemu-x86_64-softmmu.framework/qemu-x86_64-softmmu" \
     -Wl,-rpath,"$f" -o "$tmp/qemu"

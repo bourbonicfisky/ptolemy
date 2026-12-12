@@ -4,8 +4,10 @@ set -eu
 cd "$(dirname "$0")"
 contents="${UTM_APP:-/Applications/UTM.app}/Contents"
 frameworks="$contents/Frameworks"
-tmp=$(mktemp -d)
+tmp=$(python3 -B "./vm_storage.py")
 trap 'rm -rf "$tmp"' EXIT
+export TMPDIR="$tmp/" TMP="$tmp" TEMP="$tmp" PT_VM_ROOT="$tmp"
+echo "VM workspace $tmp" >&2
 export QEMU="$tmp/qemu-system-x86_64"
 export QEMU_DATA="$contents/Resources/qemu"
 clang utm-main.c "$frameworks/qemu-x86_64-softmmu.framework/qemu-x86_64-softmmu" \

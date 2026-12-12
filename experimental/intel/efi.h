@@ -23,8 +23,18 @@ typedef struct {
   U (*locate)(Guid *, void *, void **);
 } Services;
 typedef struct {
-  void *query, *set;
+  I version, width, height, format, masks[4], stride;
+} ModeInfo;
+typedef struct {
+  I count, current;
+  ModeInfo *info;
+  U infoSize, base, size;
+} GraphicsMode;
+typedef struct {
+  U (*query)(void *, I, U *, ModeInfo **);
+  U (*set)(void *, I);
   U (*blt)(void *, I *, I, U, U, U, U, U, U, U);
+  GraphicsMode *mode;
 } Graphics;
 typedef struct {
   U rev;

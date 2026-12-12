@@ -3,11 +3,14 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+from vm_storage import vm_root
 
 
 def main():
     qemu = os.environ.get("QEMU", "qemu-system-x86_64")
-    with tempfile.TemporaryDirectory() as work:
+    with tempfile.TemporaryDirectory(dir=vm_root()) as work:
+        os.environ.update(TMPDIR=work + os.sep, TMP=work, TEMP=work)
+        print(f"CPU probe workspace {work}", flush=True)
         disk = Path(work) / "probe.img"
         subprocess.run(["nasm", "-f", "bin", Path(__file__).with_name("probe.asm"),
                         "-o", disk], check=True)

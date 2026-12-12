@@ -5,7 +5,8 @@ static Guid hubGuid = {
     0xae80d021, 0x618e, 0x11d4, {0xbc, 0xd7, 0, 0x80, 0xc7, 0x3c, 0x88, 0x81}};
 #pragma pack(push, 1)
 // QEMU TCG reports a 4x ratio. At exactly 1 GHz XNU 1456.1.25 computes
-// 0x100000000 ticks-to-ns and uses only its low 32 bits. Add 4 ppm.
+// 0x100000000 ticks-to-ns and uses only its low 32 bits. The x64 commpage
+// also needs a TSC above SLOW_TSC_THRESHOLD (1000067800 Hz). Use +100 ppm.
 static struct ClockRecord {
   unsigned short version, header;
   I size;
@@ -33,7 +34,7 @@ static struct ClockRecord {
     sizeof(L"FSBFrequency"),
     8,
     L"FSBFrequency",
-    250001000};
+    250025000};
 #pragma pack(pop)
 static U nextRecord(void *self, U *cursor, void *filter, void **record) {
   if (!cursor || !record || *cursor > 1 || filter)
