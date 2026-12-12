@@ -25,8 +25,10 @@ read-only installer test. Both 10.6 Server and retail reach 64-bit Darwin
 under TCG. The probe checks scheduler progress, root filesystem mount
 and launchd startup, plus the framebuffer passed to Darwin. With a compatible
 SMC configuration, both editions reached their graphical installer windows.
+Retail also reached Setup Assistant from its installed virtual disk.
 Set PT_WINDOW=1 for a local preview with basic input. Installation targets are
-opt-in through PT_NEW_DISK_GIB or PT_TARGET.
+opt-in through PT_NEW_DISK_GIB or PT_TARGET. Boot a previously installed
+PT_TARGET with `sh boot-snow.sh --installed` after the installer exits.
 
 The Intel experiment runs separately from the PowerPC launcher. No Apple
 installer files or firmware binaries are included.

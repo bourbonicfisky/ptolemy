@@ -97,11 +97,17 @@ class Monitor:
         return sorted(names)
 
 
+KEYS = set(b"""ret tab spc esc left right up down backspace delete
+    equal minus bracket_right bracket_left apostrophe semicolon backslash
+    comma slash dot grave_accent""".split())
+KEYS.update(bytes([c]) for c in b'abcdefghijklmnopqrstuvwxyz0123456789')
+
+
 def send_input(monitor, line):
     fields = line.split()
-    if len(fields) == 2 and fields[0] == b'key':
-        if fields[1] in b'ret tab spc esc left right up down'.split():
-            monitor.command('send-key', keys=[dict(type='qcode', data=fields[1].decode())])
+    if fields[:1] == [b'key']:
+        if (len(fields) == 2 or (len(fields) == 3 and fields[1] == b'shift')) and fields[-1] in KEYS:
+            monitor.command('send-key', keys=[dict(type='qcode', data=k.decode()) for k in fields[1:]])
     elif len(fields) == 3 and fields[0] in (b'move', b'down', b'up'):
         if not all(v.isdigit() and len(v) <= 5 and int(v) <= 32767 for v in fields[1:]):
             return

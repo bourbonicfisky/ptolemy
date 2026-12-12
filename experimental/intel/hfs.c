@@ -1,11 +1,11 @@
-// Read-only EFI adapter for trusted Snow Leopard optical media.
+// Read-only EFI adapter for trusted Snow Leopard media.
 // Lookup by ASCII path in the catalog leaves. Data forks only.
 #include "efi.h"
 typedef unsigned short W;
 #define ERR(n) ((1ULL << 63) | (n))
 static Guid fs = {
     0x964e5b22, 0x6459, 0x11d2, {0x8e, 0x39, 0, 0xa0, 0xc9, 0x69, 0x72, 0x3b}};
-static Disk *dvd;
+static Disk *device;
 static B volumeHeader[512];
 static I blockBytes, nodeBytes;
 static B *catalog;
@@ -65,14 +65,16 @@ static U readFork(B *fork, U pos, U len, B *out, I id) {
       U base = (U)volumeStart * 2048 + (U)big32(extents + i) * blockBytes;
       while (pos < span && len) {
         U offset = (base + pos) % 2048, n = 2048 - offset;
+        // The scratch sector is 2 KiB even on a 512-byte logical disk.
+        U lba = (base + pos - offset) / device->media->size;
         if (!offset && len >= 2048 && span - pos >= 2048) {
           n = len < span - pos ? len : span - pos;
           if (n > 65536)
             n = 65536;
           n &= ~2047ULL;
           B *target = ((U)out & 4095) ? bounce : out;
-          if (dvd->read(dvd, dvd->media->id, (base + pos) / 2048, n, target)) {
-            logline("DVD batch read failure\n");
+          if (device->read(device, device->media->id, lba, n, target)) {
+            logline("HFS+ batch read failure\n");
             return ERR(7);
           }
           if (target != out) copy(out, target, n);
@@ -85,8 +87,8 @@ static U readFork(B *fork, U pos, U len, B *out, I id) {
           n = len;
         if (n > span - pos)
           n = span - pos;
-        if (dvd->read(dvd, dvd->media->id, (base + pos) / 2048, 2048, sector)) {
-          logline("DVD sector read failure\n");
+        if (device->read(device, device->media->id, lba, 2048, sector)) {
+          logline("HFS+ sector read failure\n");
           return ERR(7);
         }
         copy(out, sector + offset, n);
@@ -293,6 +295,24 @@ static struct {
   U version;
   void *open;
 } protocol = {0x10000, root};
+static int check_volume(Disk *disk) {
+#ifdef PT_INSTALLED
+  // OVMF exposes a GPT partition as a separate block device. Offsets
+  // are relative to that partition. Never interpret the whole disk as HFS+.
+  if (!disk->media->present || !disk->media->logical ||
+      disk->media->size != 512 || disk->media->readonly)
+    return 0;
+  if (disk->read(disk, disk->media->id, 0, sizeof(sector), sector) ||
+      big32(sector + 1024) != 0x482b0004)
+    return 0;
+  volumeStart = 0;
+  logline("Media: HFS+ disk partition\n");
+  return 1;
+#else
+  return check_disc(disk);
+#endif
+}
+
 U mount_disc(Services *bs) {
   U (*alloc)(I, U, void **) = *(void **)((B *)bs + 64);
   U (*install)(void **, Guid *, I, void *) = *(void **)((B *)bs + 128);
@@ -301,7 +321,7 @@ U mount_disc(Services *bs) {
   if (bs->handles(2, &block, 0, &n, &handles))
     return ERR(14);
   for (U i = 0; i < n; i++) {
-    if (bs->handle(handles[i], &block, (void **)&dvd) || !check_disc(dvd))
+    if (bs->handle(handles[i], &block, (void **)&device) || !check_volume(device))
       continue;
     copy(volumeHeader, sector + 1024, 512);
     blockBytes = big32(sector + 1024 + 40);
@@ -309,7 +329,7 @@ U mount_disc(Services *bs) {
     copy(fork, sector + 1024 + 272, 80);
     catalogBytes = be64(fork);
     if (blockBytes < 2048 || blockBytes > 1048576 || catalogBytes < 512 ||
-        catalogBytes > 67108864)
+        catalogBytes > 128ULL * 1024 * 1024)
       return ERR(3);
     overflowBytes = be64(volumeHeader + 192);
     if (overflowBytes) {

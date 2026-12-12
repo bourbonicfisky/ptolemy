@@ -47,10 +47,14 @@ typedef struct {
   U (*read)(void *, I, U, U, void *);
 } Disk;
 static B sector[2048] __attribute__((aligned(4096)));
+#ifdef PT_HOST_TEST
+static void logline(const char *s) { (void)s; }
+#else
 static void logline(const char *s) {
   while (*s)
     __asm__ volatile("outb %0,$0xe9" ::"a"(*s++));
 }
+#endif
 static I big32(B *p) {
   return ((I)p[0] << 24) | ((I)p[1] << 16) | ((I)p[2] << 8) | p[3];
 }

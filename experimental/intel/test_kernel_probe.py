@@ -64,6 +64,11 @@ class BootProbeTests(unittest.TestCase):
         send = probe['send_input']
         send(monitor, b'key ret')
         monitor.command.assert_called_once_with('send-key', keys=[dict(type='qcode', data='ret')])
+        for key in (b'a', b'9', b'backspace', b'grave_accent'):
+            monitor.reset_mock()
+            send(monitor, b'key shift ' + key)
+            monitor.command.assert_called_once_with('send-key', keys=[
+                dict(type='qcode', data='shift'), dict(type='qcode', data=key.decode())])
         for action, pressed in ((b'down', True), (b'up', False)):
             monitor.reset_mock()
             send(monitor, action + b' 0 32767')
@@ -74,7 +79,7 @@ class BootProbeTests(unittest.TestCase):
 
     def test_invalid_display_input(self):
         monitor = Mock()
-        for line in (b'', b'key reset', b'key ret extra', b'move -1 0',
+        for line in (b'', b'key reset', b'key shift', b'key ctrl a', b'key shift reset', b'key ret extra', b'move -1 0',
                      b'down 1 32768', b'up 1', b'click 10 20'):
             probe['send_input'](monitor, line)
         monitor.command.assert_not_called()

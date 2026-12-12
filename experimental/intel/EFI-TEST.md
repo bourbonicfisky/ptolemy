@@ -67,8 +67,9 @@ PT_WINDOW=1 PT_OSK_FILE="/path/to/local-file" sh boot-snow.sh "/path/to/installe
 ```
 
 The preview uses local QMP frame captures. No network listener is opened.
-Mouse motion, left-click, arrow keys, Return, Escape, Tab and Space are
-forwarded. Wait for the language chooser before pressing Return. Without a writable
+The preview forwards mouse motion, left-click, navigation keys and ANSI
+typing keys including Shift and Backspace. Command, Control and Option
+shortcuts stay on the host. Wait for the language chooser before pressing Return. Without a writable
 target the window closes after 600 seconds of observation by default.
 
 When PT_WINDOW=1 and a writable target is attached, there is no observation
@@ -94,8 +95,36 @@ SATA port. Only use a dedicated test image. The launcher rejects devices,
 symlinks, backing chains, external data files and images on the startup
 volume. The DVD remains read-only. With the target present the DVD may
 become disk1s3. Identify devices by capacity and model before formatting.
-The launcher always boots the DVD. Use a window for installation work.
-Headless tests still stop at their deadline.
+Passing an installer path always boots the DVD. Use a window for installation
+work. Headless tests still stop at their deadline.
+
+## Boot an installed disk
+
+After a clean guest restart, wait for QEMU to exit. Keep a backup of the
+offline image. To boot without the DVD, use an existing target only.
+
+```sh
+PT_WINDOW=1 PT_TARGET="/path/to/Snow.qcow2" PT_OSK_FILE="/path/to/local-file" sh boot-snow.sh --installed
+```
+
+This mode expects the GUID layout created by Disk Utility with an EFI
+partition and one journaled HFS+ partition. The EFI adapter reads the
+512-byte logical partition while the guest retains write access to the
+virtual disk. Do not attach the same image to multiple VMs.
+
+By default the helper rebuilds its EFI driver every time. To avoid a
+runtime dependency on lld-link, set PT_INSTALLED_EFI to a trusted copy
+of esp/pt.efi from the printed workspace of an active --installed boot.
+Rebuild after changing the EFI sources. The driver runs in the x86 guest.
+Use native ARM64 Python, Clang, Swift and QEMU on the host.
+
+Run the host regression test for partial reads and fragmented forks on
+512-byte and 2048-byte media with the following commands.
+
+```sh
+clang -Wall -Werror -fshort-wchar -O2 test_hfs.c -o ./test-hfs && ./test-hfs
+rm -f ./test-hfs
+```
 
 
 ## Input and startup diagnostics
@@ -136,13 +165,14 @@ Run host-only tests from this directory with
 - The temporary FAT disk contains only the EFI driver and startup script.
   The launcher looks for pt.efi on FS0 then FS1 because the target EFI
   partition can take FS0. After map -r, FS0 is the SATA DVD on the tested
-  configurations. The driver provides console
+  DVD configurations. Installed mode uses FS1 after remapping.
+  The driver provides console
   mode tracking and exposes the x64 PE slice of boot.efi on read.
 - The driver attaches OVMF's Graphics Output Protocol to ConsoleOutHandle
   when it is missing there. It requests a 1024x768 BGR mode and leaves the
   existing mode in place if the requested mode is unavailable.
 - The HFS+ adapter supports ASCII paths and data fork overflow extents.
-  It limits the catalog to 64 MiB and the overflow tree to 32 MiB. The
+  It limits the catalog to 128 MiB and the overflow tree to 32 MiB. The
   overflow tree itself must fit in its inline extents. There is no directory
   enumeration or symlink resolution. The DVD has no separate partition
   handle and the loader reports no root UUID.
@@ -186,5 +216,12 @@ does not identify a failing component.
 A separate retail test used Disk Utility to partition a new 32 GiB
 QCOW2 disk with GUID and Mac OS Extended (Journaled). First Aid verified
 the volume. A second boot using PT_TARGET found the saved GUID partition
-and HFS+ volume and mounted the installer DVD as disk1s3. The test ended
-before accepting the software license or selecting the installation target.
+and HFS+ volume and mounted the installer DVD as disk1s3.
+
+The retail default installation reported success and requested a restart.
+An offline qemu-img check passed. The installed catalog occupied 128 MiB,
+exceeding the original 64 MiB limit. With the increased limit, --installed
+loaded boot.efi, mach_kernel and Extensions.mkext from the HFS+ partition,
+mounted disk0s2 and reached the Setup Assistant country selector with 4 GiB
+RAM and compatible AppleSMC configuration. No desktop login was tested.
+Server has only been tested through the installer UI.

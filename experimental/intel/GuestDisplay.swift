@@ -40,10 +40,23 @@ final class GuestView: NSView {
     override func mouseDragged(with event: NSEvent) { point(event, "move") }
     override func mouseDown(with event: NSEvent) { point(event, "down") }
     override func mouseUp(with event: NSEvent) { point(event, "up") }
+    // Physical ANSI key positions. The guest keyboard layout selects characters.
+    static let codes: [UInt16:String] = [
+        0:"a", 1:"s", 2:"d", 3:"f", 4:"h", 5:"g", 6:"z", 7:"x", 8:"c", 9:"v",
+        11:"b", 12:"q", 13:"w", 14:"e", 15:"r", 16:"y", 17:"t",
+        18:"1", 19:"2", 20:"3", 21:"4", 22:"6", 23:"5", 24:"equal", 25:"9",
+        26:"7", 27:"minus", 28:"8", 29:"0", 30:"bracket_right", 31:"o", 32:"u",
+        33:"bracket_left", 34:"i", 35:"p", 36:"ret", 37:"l", 38:"j", 39:"apostrophe",
+        40:"k", 41:"semicolon", 42:"backslash", 43:"comma", 44:"slash", 45:"n",
+        46:"m", 47:"dot", 48:"tab", 49:"spc", 50:"grave_accent", 51:"backspace",
+        53:"esc", 76:"ret", 117:"delete", 123:"left", 124:"right", 125:"down", 126:"up"
+    ]
     override func keyDown(with event: NSEvent) {
-        let codes: [UInt16:String] = [36:"ret", 76:"ret", 48:"tab", 49:"spc", 53:"esc",
-                                      123:"left", 124:"right", 125:"down", 126:"up"]
-        if let code = codes[event.keyCode] { send("key " + code) }
+        guard event.modifierFlags.intersection([.control, .option, .command]).isEmpty,
+              let code = Self.codes[event.keyCode] else { return }
+        let caps = event.modifierFlags.contains(.capsLock) && code.count == 1 && code.first!.isLetter
+        let shifted = event.modifierFlags.contains(.shift) != caps
+        send(shifted ? "key shift \(code)" : "key \(code)")
     }
 }
 
