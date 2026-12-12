@@ -29,7 +29,11 @@ final class GuestView: NSView {
     }
     func point(_ event: NSEvent, _ action: String) {
         let p = convert(event.locationInWindow, from: nil)
-        func scale(_ v: CGFloat) -> Int { Int(max(0, min(1, v)) * 32767) }
+        // The 10.6 USB tablet maps the central ~85% of its range onto
+        // the desktop. Calibrated against the 1024x768 installer controls.
+        func scale(_ v: CGFloat) -> Int {
+            Int((0.075 + max(0, min(1, v)) * 0.85) * 32767)
+        }
         send("\(action) \(scale(p.x/bounds.width)) \(scale(1-p.y/bounds.height))")
     }
     override func mouseMoved(with event: NSEvent) { point(event, "move") }
@@ -40,6 +44,17 @@ final class GuestView: NSView {
         let codes: [UInt16:String] = [36:"ret", 76:"ret", 48:"tab", 49:"spc", 53:"esc",
                                       123:"left", 124:"right", 125:"down", 126:"up"]
         if let code = codes[event.keyCode] { send("key " + code) }
+    }
+}
+
+final class CloseGuard: NSObject, NSWindowDelegate {
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        let prompt = NSAlert()
+        prompt.messageText = "Power off the virtual Mac?"
+        prompt.informativeText = "Closing now interrupts disk writes. Shut down from the guest first if possible."
+        prompt.addButton(withTitle: "Keep Running")
+        prompt.addButton(withTitle: "Power Off")
+        return prompt.runModal() == .alertSecondButtonReturn
     }
 }
 
@@ -57,6 +72,10 @@ let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
                       backing: .buffered, defer: false)
 window.title = "Ptolemy • Snow Leopard"
 window.isReleasedWhenClosed = false
+let closeGuard = CloseGuard()
+if ["PT_TARGET", "PT_NEW_DISK_GIB"].contains(where: { !(ProcessInfo.processInfo.environment[$0] ?? "").isEmpty }) {
+    window.delegate = closeGuard
+}
 window.contentAspectRatio = NSSize(width: 4, height: 3)
 let view = GuestView()
 window.contentView = view

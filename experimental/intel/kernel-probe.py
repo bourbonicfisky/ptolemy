@@ -1,4 +1,5 @@
-"""Bounded QMP diagnostics for Snow Leopard 10A433 under UTM QEMU."""
+"""QMP diagnostics for Snow Leopard 10A433 under UTM QEMU."""
+from collections import deque
 import json
 import os
 from pathlib import Path
@@ -7,7 +8,7 @@ import select
 import subprocess
 import sys
 import time
-from vm_storage import require_nonboot
+from vm_storage import require_nonboot, target_args
 
 BANNER = "Darwin Kernel Version 10.0.0: Fri Jul 31 22:46:25 PDT 2009; root:xnu-1456.1.25~1/RELEASE_X86_64"
 # nm -arch x86_64 mach_kernel. This XNU build uses fixed virtual addresses.
@@ -143,6 +144,17 @@ class Display:
         self.proc.stdout.close()
 
 
+def observation_seconds(preview):
+    value = os.environ.get('PT_OBSERVE_SECONDS')
+    if value is None:
+        if preview and (os.environ.get('PT_TARGET') or os.environ.get('PT_NEW_DISK_GIB')):
+            return None
+        return 600 if preview else 90
+    if not value.isdecimal() or not 3 <= int(value) <= 600:
+        raise SystemExit("PT_OBSERVE_SECONDS must be 3 through 600")
+    return int(value)
+
+
 def main(args):
     work = require_nonboot(Path(args[0]).parent)
     serial = work / 'serial'
@@ -150,7 +162,7 @@ def main(args):
     def read(path):
         return path.read_bytes().decode(errors='replace').replace('\r', '') if path.exists() else ''
 
-    samples = []
+    samples = deque(maxlen=2)
     framebuffer = None
     screenshot = os.environ.get('PT_SCREENSHOT')
     if screenshot:
@@ -158,15 +170,15 @@ def main(args):
     if screenshot and Path(screenshot).exists():
         raise SystemExit("PT_SCREENSHOT must name a new file")
     preview = os.environ.get('PT_WINDOW') == '1'
-    duration = int(os.environ.get('PT_OBSERVE_SECONDS', '600' if preview else '90'))
-    if not 3 <= duration <= 600:
-        raise SystemExit("PT_OBSERVE_SECONDS must be 3 through 600")
+    duration = observation_seconds(preview)
+    if duration is None:
+        print('Interactive target session. Shut down the guest before closing the window.', flush=True)
     pointer_test = os.environ.get('PT_POINTER_TEST') == '1'
     moved = False
     next_sample = 0
     display = None
     next_probe = 0
-    with start_guest(args) as guest:
+    with start_guest(args + target_args(work)) as guest:
         try:
             monitor = Monitor(guest)
             if preview:
@@ -186,7 +198,7 @@ def main(args):
                 if '[RTCLOCK]' in log and BANNER in log:
                     if started is None:
                         started = time.monotonic()
-                        deadline = started + duration
+                        deadline = float('inf') if duration is None else started + duration
                     if framebuffer is None:
                         # PE_state.video on the matching 64-bit release kernel.
                         fields = [monitor.read(PE_STATE + offset, 'g')
@@ -217,6 +229,10 @@ def main(args):
                 monitor.command('screendump', filename=str(capture.absolute()))
                 with open(screenshot, 'xb') as output:
                     output.write(capture.read_bytes())
+        except (EOFError, BrokenPipeError):
+            # The monitor can close during the QMP request at guest shutdown.
+            if duration is not None or guest.wait(timeout=4) != 0:
+                raise
         finally:
             if guest.poll() is None:
                 guest.terminate()
@@ -232,7 +248,10 @@ def main(args):
             print(re.sub(r'\x1b\[[0-9;=]*[A-Za-z]', '', log))
     if 'panic(cpu' in log or 'echo %lasterror%' in log or guest.returncode not in (0, -15, -9):
         raise SystemExit("Boot failure or guest panic")
-    if not samples or len(samples)<2 or not started or time.monotonic() < deadline:
+    if duration is None and started and guest.returncode == 0:
+        print('Guest exited or restarted. Installation outcome unverified.')
+        return
+    if len(samples) < 2 or not started or time.monotonic() < deadline:
         raise SystemExit("Incomplete observation or unsupported kernel build")
     csw, tick, catalogue, root = samples[-1]
     if not csw or tick <= samples[-2][1] or not catalogue:

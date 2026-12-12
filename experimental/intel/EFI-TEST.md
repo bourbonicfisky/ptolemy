@@ -38,7 +38,7 @@ sh boot-snow.sh "/path/to/OSX Server 10.6.dmg"
 ```
 
 Use trusted media only. This diagnostic runs code from the disc in a
-networkless guest without a writable target disk. It prints the EFI memory
+networkless guest. By default no installation target is attached. It prints the EFI memory
 map, file-open trace and kernel serial log. The default is 4096 MiB, two emulated Core 2 Duo CPUs
 and a 90-second deadline to reach RTCLOCK. The probe then samples CPU 0's
 kernel address space over a local QMP pipe for 90 seconds. Change the interval
@@ -68,9 +68,35 @@ PT_WINDOW=1 PT_OSK_FILE="/path/to/local-file" sh boot-snow.sh "/path/to/installe
 
 The preview uses local QMP frame captures. No network listener is opened.
 Mouse motion, left-click, arrow keys, Return, Escape, Tab and Space are
-forwarded. Wait for the language chooser before pressing Return. Closing the
-window stops the test. Windowed mode defaults to a 600-second observation
-period. PT_OBSERVE_SECONDS can shorten it. No writable OS disk is attached.
+forwarded. Wait for the language chooser before pressing Return. Without a writable
+target the window closes after 600 seconds of observation by default.
+
+When PT_WINDOW=1 and a writable target is attached, there is no observation
+cutoff after RTCLOCK unless PT_OBSERVE_SECONDS is explicitly set. The window
+asks for confirmation before powering off. Use guest shutdown to finish
+disk writes. The launcher exits on a guest restart. It does not boot the
+installed system automatically.
+
+## Optional installation target
+
+Set PT_NEW_DISK_GIB to create a blank, persistent QCOW2 disk on the VM
+volume. The size is the virtual capacity in GiB. The file grows as data
+is written. The launcher prints its path and preserves it when the guest
+exits. The creation helper uses UTM's qemu-img framework.
+
+```sh
+PT_WINDOW=1 PT_NEW_DISK_GIB=32 PT_OSK_FILE="/path/to/local-file" sh boot-snow.sh "/path/to/installer.dmg"
+```
+
+To reopen a test disk, use PT_TARGET with its full path instead of
+PT_NEW_DISK_GIB. This attaches the image **writable** on the second
+SATA port. Only use a dedicated test image. The launcher rejects devices,
+symlinks, backing chains, external data files and images on the startup
+volume. The DVD remains read-only. With the target present the DVD may
+become disk1s3. Identify devices by capacity and model before formatting.
+The launcher always boots the DVD. Use a window for installation work.
+Headless tests still stop at their deadline.
+
 
 ## Input and startup diagnostics
 
@@ -108,7 +134,9 @@ Run host-only tests from this directory with
   Stock OVMF reserves pages at 0x806000 and 0x820000 that overlap the
   driver cache and runtime requests in Snow Leopard.
 - The temporary FAT disk contains only the EFI driver and startup script.
-  After map -r, FS0 is the virtual SATA DVD. The driver provides console
+  The launcher looks for pt.efi on FS0 then FS1 because the target EFI
+  partition can take FS0. After map -r, FS0 is the SATA DVD on the tested
+  configurations. The driver provides console
   mode tracking and exposes the x64 PE slice of boot.efi on read.
 - The driver attaches OVMF's Graphics Output Protocol to ConsoleOutHandle
   when it is missing there. It requests a 1024x768 BGR mode and leaves the
@@ -153,3 +181,10 @@ Without AppleSMC, the screen remained gray and serial output showed
 showed "DSMOS has arrived" but did not reach the chooser. ReportCrash
 appeared in both successful and unsuccessful runs. Its presence alone
 does not identify a failing component.
+
+
+A separate retail test used Disk Utility to partition a new 32 GiB
+QCOW2 disk with GUID and Mac OS Extended (Journaled). First Aid verified
+the volume. A second boot using PT_TARGET found the saved GUID partition
+and HFS+ volume and mounted the installer DVD as disk1s3. The test ended
+before accepting the software license or selecting the installation target.

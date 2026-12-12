@@ -7,7 +7,7 @@ import unittest
 
 from unittest.mock import Mock, patch
 
-from vm_storage import require_nonboot, vm_root
+from vm_storage import require_nonboot, target_args, vm_root
 
 probe = runpy.run_path(str(Path(__file__).with_name('kernel-probe.py')))
 
@@ -97,3 +97,61 @@ class StorageTests(unittest.TestCase):
         with patch.dict(os.environ, PT_VM_ROOT='/System/../' if Path('/System').exists() else '/'):
             with self.assertRaisesRegex(SystemExit, 'boot volume'):
                 vm_root()
+
+
+class TargetTests(unittest.TestCase):
+    def test_opt_in_and_conflicts(self):
+        with patch.dict(os.environ, PT_TARGET='', PT_NEW_DISK_GIB=''):
+            self.assertEqual(target_args(None), [])
+            for size in ('0', '-1', '1G', '2049', '1.5'):
+                os.environ['PT_NEW_DISK_GIB'] = size
+                with self.assertRaisesRegex(SystemExit, 'integer'):
+                    target_args(None)
+            os.environ.update(PT_TARGET='old.qcow2', PT_NEW_DISK_GIB='32')
+            with self.assertRaisesRegex(SystemExit, 'not both'):
+                target_args(None)
+
+    def test_reject_devices_and_missing_files(self):
+        for path in ('/dev/null', '/missing/target.qcow2'):
+            with patch.dict(os.environ, PT_TARGET=path, PT_NEW_DISK_GIB=''):
+                with self.assertRaisesRegex(SystemExit, 'regular'):
+                    target_args(None)
+
+    def test_target_headers(self):
+        import struct
+        with tempfile.TemporaryDirectory() as folder:
+            image = Path(folder) / 'blank,one.qcow2'
+            with patch.dict(os.environ, PT_TARGET=str(image), PT_NEW_DISK_GIB=''), \
+                    patch('vm_storage.require_nonboot', side_effect=lambda p: p):
+                image.write_bytes(b'not qcow2')
+                with self.assertRaisesRegex(SystemExit, 'header'):
+                    target_args(None)
+                for version, backing, features in ((3, 0, 4), (2, 104, 0), (1, 0, 0)):
+                    header = bytearray(104)
+                    struct.pack_into('>4sIQ', header, 0, b'QFI\xfb', version, backing)
+                    struct.pack_into('>Q', header, 72, features)
+                    image.write_bytes(header)
+                    with self.assertRaisesRegex(SystemExit, 'standalone'):
+                        target_args(None)
+                struct.pack_into('>I', header, 4, 3)
+                image.write_bytes(header)
+                args = target_args(None)
+                self.assertIn('blank,,one.qcow2', args[1])
+                self.assertIn('bus=ide.1', args[3])
+
+
+class SessionTests(unittest.TestCase):
+    def test_writable_window_has_no_automatic_cutoff(self):
+        seconds = probe['observation_seconds']
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(seconds(True), 600)
+            self.assertEqual(seconds(False), 90)
+            for option in ('PT_TARGET', 'PT_NEW_DISK_GIB'):
+                with patch.dict(os.environ, {option: '32'}):
+                    self.assertIsNone(seconds(True))
+                    self.assertEqual(seconds(False), 90)
+                    os.environ['PT_OBSERVE_SECONDS'] = '45'
+                    self.assertEqual(seconds(True), 45)
+                    os.environ['PT_OBSERVE_SECONDS'] = '0'
+                    with self.assertRaises(SystemExit):
+                        seconds(True)

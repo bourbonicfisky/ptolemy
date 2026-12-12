@@ -20,6 +20,9 @@ trap 'rm -rf "$tmp"' EXIT
 export TMPDIR="$tmp/" TMP="$tmp" TEMP="$tmp" PT_VM_ROOT="$tmp"
 echo "VM workspace $tmp" >&2
 mkdir "$tmp/esp"
+if [ -n "${PT_NEW_DISK_GIB:-}" ]; then
+    clang "$src/utm-img.c" -Wl,-rpath,"$f" -o "$tmp/qemu-img"
+fi
 if [ "${PT_WINDOW:-0}" = 1 ]; then
     swiftc -O -module-cache-path "$tmp/swift-cache" "$src/GuestDisplay.swift" -o "$tmp/display"
 fi
@@ -37,7 +40,8 @@ if [ "${PT_STOCK_OVMF:-0}" != 1 ]; then
     python3 "$src/relocate.py" "$code" "$tmp/relocated.fd"
     code="$tmp/relocated.fd"
 fi
-printf '%s\r\n' 'fs0:' 'load -nc pt.efi' 'map -r' 'memmap' \
+printf '%s\r\n' 'if exist fs0:\pt.efi then' 'load -nc fs0:\pt.efi' \
+    'else' 'load -nc fs1:\pt.efi' 'endif' 'map -r' 'memmap' \
     'fs0:\System\Library\CoreServices\boot.efi -v arch=x86_64 serial=3 debug=0x108 keepsyms=1 idlehalt=0 io=0x4' \
     'echo %lasterror%' 'reset -s' > "$tmp/esp/startup.nsh"
 python3 "$src/kernel-probe.py" "$tmp/qemu" -L "$data" -machine q35,accel=tcg -cpu core2duo \
