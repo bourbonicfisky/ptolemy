@@ -32,3 +32,51 @@ PT_TARGET with `sh boot-snow.sh --installed` after the installer exits.
 
 The Intel experiment runs separately from the PowerPC launcher. No Apple
 installer files or firmware binaries are included.
+
+## x86-64 to ARM64 translator experiment
+
+Run `sh test-jit.sh` on Apple silicon with native Python 3, NASM, Clang
+and UTM installed. If both Homebrew architectures are installed, put
+`/opt/homebrew/bin` ahead of `/usr/local/bin` on PATH. The harness uses
+the same non-boot workspace check as the installer tests. It creates its
+own disposable boot sector and never opens an existing VM disk.
+
+`jit/translate.c` decodes actual x86 machine code and emits AArch64
+instructions. `jit/run.c` executes the resulting function via MAP_JIT.
+QEMU is a separate reference process. The Snow Leopard launcher still
+uses QEMU for all guest execution.
+
+The input is a single loop of at most 128 bytes. The body accepts
+register forms of ADD, SUB, XOR, AND, OR and MOV (r/m destination)
+on RAX, RCX, RDX, RBX, R8 and R9 and their low 32-bit counterparts.
+RCX is read-only except for the required final SUB RCX,1 followed by
+a short JNZ to the beginning. The runner bounds RCX to 1–100,000,000.
+Only the six registers are live at exit. The final SUB overwrites all
+arithmetic flags and only ZF is consumed by the branch. There is no
+general RFLAGS state, guest memory, exception handling or OS support.
+
+### How to read the measurements
+
+NASM assembles each loop once. The runner translates the resulting bytes
+and a bare-metal guest includes the same bytes verbatim in long mode.
+The harness compares all six final registers against a Python reference
+for 64 reproducible programs, including eight also run in QEMU. It checks
+seven invalid inputs and compares each benchmark with QEMU at 1, 31
+and 20 million iterations.
+
+Only the long runs are timed. Each process warms up once and reports
+five samples. Translation, VM startup and final result transfer are
+excluded. The native runner times a function call. QEMU time is measured
+on the host between debug port markers, including register reloads,
+port I/O and host scheduling noise. The specialized translator can keep
+all state in registers and skip unused flags. TCG also handles full
+system execution. These ratios apply only to these loops.
+
+Three runs on an Apple silicon Mac Studio with UTM QEMU 10.0.2 gave
+the following medians of the three per-run medians, in milliseconds.
+
+| Loop | ARM64 JIT | QEMU TCG |
+| --- | ---: | ---: |
+| Dependent arithmetic | 53.44 | 53.80 |
+| Independent arithmetic chains | 19.10 | 33.00 |
+| Mixed 32/64-bit operations | 45.83 | 66.05 |

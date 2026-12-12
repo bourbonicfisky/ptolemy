@@ -1,0 +1,72 @@
+; Bare-metal QEMU oracle. Identity map the first 2 MiB and enter long mode.
+bits 16
+org 0x7c00
+    cli
+    cld
+    xor ax, ax
+    mov ds, ax
+    mov es, ax
+    mov di, 0x1000
+    mov cx, 0x1800
+    rep stosw
+    mov word [0x1000], 0x2003
+    mov word [0x2000], 0x3003
+    mov word [0x3000], 0x83
+    lgdt [gdtr]
+    mov eax, 0x20
+    mov cr4, eax
+    mov eax, 0x1000
+    mov cr3, eax
+    mov ecx, 0xc0000080
+    rdmsr
+    or eax, 0x100
+    wrmsr
+    mov eax, cr0
+    or eax, 0x80000001
+    mov cr0, eax
+    jmp 8:long_mode
+gdt:
+    dq 0, 0x00af9a000000ffff, 0x00cf92000000ffff
+gdtr:
+    dw 23
+    dd gdt
+
+bits 64
+long_mode:
+    mov ax, 16
+    mov ss, ax
+    mov rsp, 0x7000
+    mov edi, 6
+again:
+    mov al, 'T'
+    out 0xe9, al
+    mov esi, initial
+    mov rax, [rsi]
+    mov rcx, [rsi+8]
+    mov rdx, [rsi+16]
+    mov rbx, [rsi+24]
+    mov r8, [rsi+32]
+    mov r9, [rsi+40]
+    incbin "loop.bin"
+    dec edi
+    jnz again
+    push r9
+    push r8
+    push rbx
+    push rdx
+    push rcx
+    push rax
+    mov al, 'T'
+    out 0xe9, al
+    mov rsi, rsp
+    mov ecx, 48
+report:
+    lodsb
+    out 0xe9, al
+    loop report
+    mov al, 0x10
+    out 0xf4, al
+    hlt
+initial: incbin "initial.bin"
+times 510-($-$$) db 0
+dw 0xaa55
