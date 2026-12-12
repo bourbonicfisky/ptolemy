@@ -1,13 +1,14 @@
-// Bounded x86-64 register loop -> ARM64 function void(uint64_t *gpr).
+// Bounded x86-64 loop -> ARM64 function unsigned(State *).
 // Guest register i lives in Xi+1. X0 holds the state pointer throughout.
 // W11 saves the last result for parity. W12 is scratch. Apple silicon has FlagM.
-#include <stdint.h>
-#include <stddef.h>
+#include "jit.h"
 
 enum { NZCV = 1, CARRY = 2, PARITY = 4 };
 typedef struct {
     unsigned next, target, op, dst, src, wide;
     unsigned live, needed, offset, vector;
+    unsigned base, index, scale;
+    int32_t displacement;
 } Insn;
 
 static int supported(unsigned r) {
@@ -32,6 +33,73 @@ static unsigned vector_opcode(unsigned op) {
     case 0x3800: return 0x4e030000; // TBL using masked indices in V3
     default: return 0;
     }
+}
+
+// MOV with a 64-bit effective address. Require a base, optionally a
+// scaled index and signed displacement. No RIP-relative or absolute form.
+static unsigned address(Insn *ins, unsigned rex, unsigned modrm,
+                        const uint8_t *p, unsigned i, unsigned end) {
+    unsigned mode = modrm >> 6, base = modrm & 7;
+    if (base == 4) {
+        if (i == end)
+            return 0;
+        unsigned sib = p[i++];
+        base = sib & 7;
+        unsigned index = ((sib >> 3) & 7) | ((rex & 2) << 2);
+        if (index != 4) {
+            if (!supported(index))
+                return 0;
+            ins->index = index + 1;
+            ins->scale = sib >> 6;
+        }
+    }
+    base |= (rex & 1) << 3;
+    if (!supported(base))
+        return 0;
+    ins->base = base + 1;
+    if (mode == 1) {
+        if (i == end)
+            return 0;
+        ins->displacement = (int8_t)p[i++];
+    } else if (mode == 2) {
+        if (end - i < 4)
+            return 0;
+        uint32_t raw = 0;
+        for (unsigned j = 0; j < 4; j++)
+            raw |= (uint32_t)p[i++] << (8 * j);
+        ins->displacement = (int32_t)raw;
+    }
+    return i;
+}
+
+// X13 = effective address minus 0x6000, modulo 2^64. An unsigned
+// comparison rejects underflow and any transfer straddling the upper end.
+// X15 points at the RAM array. On fault return the guest byte offset + 1.
+static unsigned memory(const Insn *ins, unsigned pc, uint32_t *out) {
+    unsigned n = 0;
+    if (ins->needed & NZCV)
+        out[n++] = 0xd53b420e; // MRS X14,NZCV
+    out[n++] = 0xd140180d | (ins->base << 5); // SUB X13,Xbase,#6,LSL #12
+    if (ins->index)
+        out[n++] = 0x8b0001ad | (ins->index << 16) | (ins->scale << 10);
+    int32_t d = ins->displacement;
+    if (d && d > -4096 && d < 4096) {
+        out[n++] = (d < 0 ? 0xd10001ad : 0x910001ad) | ((unsigned)(d < 0 ? -d : d) << 10);
+    } else if (d) {
+        out[n++] = 0x5280000c | (((uint32_t)d & 65535) << 5);
+        out[n++] = 0x72a0000c | (((uint32_t)d >> 16) << 5);
+        out[n++] = 0x8b2cc1ad; // ADD X13,X13,W12,SXTW
+    }
+    unsigned limit = RAM_SIZE - (ins->wide ? 8 : 4);
+    out[n++] = 0xf10001bf | (limit << 10); // CMP X13,#limit
+    out[n++] = 0x54000069; // B.LS past fault return
+    out[n++] = 0x52800000 | ((pc + 1) << 5);
+    out[n++] = 0xd65f03c0;
+    if (ins->needed & NZCV)
+        out[n++] = 0xd51b420e; // MSR NZCV,X14
+    unsigned op = ins->op == 0x8b ? 0xb86d69e0 : 0xb82d69e0; // LDR/STR
+    out[n++] = op | (ins->wide ? 0x40000000 : 0) | ins->src;
+    return n;
 }
 
 // Index by guest byte offset. Interior bytes have next == 0.
@@ -69,15 +137,24 @@ static int decode(const uint8_t *p, unsigned end, Insn *block, unsigned *vectors
             unsigned rex = 0;
             if ((p[i] & 0xf0) == 0x40)
                 rex = p[i++];
-            if (end - i < 2 || (rex & 2))
+            if (end - i < 2)
                 return 0;
             ins->wide = rex & 8 ? 0x80000000u : 0;
             ins->op = p[i++];
             unsigned modrm = p[i++];
-            if ((modrm & 0xc0) != 0xc0)
-                return 0;
-            unsigned dst = (modrm & 7) | ((rex & 1) << 3);
             unsigned src = ((modrm >> 3) & 7) | ((rex & 4) << 1);
+            if ((modrm & 0xc0) != 0xc0) {
+                if ((ins->op != 0x89 && ins->op != 0x8b) || !supported(src) ||
+                    (ins->op == 0x8b && src == 1))
+                    return 0;
+                ins->src = src + 1;
+                i = address(ins, rex, modrm, p, i, end);
+                if (!i)
+                    return 0;
+                ins->next = i;
+                continue;
+            }
+            unsigned dst = (modrm & 7) | ((rex & 1) << 3);
             int compare = ins->op == 0x39 || ins->op == 0x85;
             if (!supported(dst) || !supported(src) || (dst == 1 && !compare))
                 return 0;
@@ -101,7 +178,7 @@ static int decode(const uint8_t *p, unsigned end, Insn *block, unsigned *vectors
             if (pair == 2 || pair == 6)
                 use |= CARRY;
             ins->live = use | ins->needed | block[ins->target].live;
-        } else if (ins->vector || ins->op == 0x89) {
+        } else if (ins->base || ins->vector || ins->op == 0x89) {
             ins->live = ins->needed;
         }
     }
@@ -109,15 +186,15 @@ static int decode(const uint8_t *p, unsigned end, Insn *block, unsigned *vectors
 }
 
 // Caller bounds RCX. The only back edge is SUB RCX,1 followed by JNZ to 0.
-// All body instructions consume >=2 bytes and emit at most four words.
+// All body instructions consume >=2 bytes and emit at most 12 words.
 size_t translate(const uint8_t *p, size_t len, uint32_t *out, size_t capacity) {
-    if (len < 8 || len > 128 || capacity < 2 * len + 22)
+    if (len < 8 || len > MAX_CODE || capacity < 7 * len + 24)
         return 0;
     unsigned end = (unsigned)len - 6;
     if (p[end] != 0x48 || p[end+1] != 0x83 || p[end+2] != 0xe9 ||
         p[end+3] != 1 || p[end+4] != 0x75 || p[end+5] != 256 - len)
         return 0;
-    Insn block[128] = {0};
+    Insn block[MAX_CODE] = {0};
     unsigned vectors = 0;
     if (!decode(p, end, block, &vectors))
         return 0;
@@ -130,6 +207,7 @@ size_t translate(const uint8_t *p, size_t len, uint32_t *out, size_t capacity) {
             out[n++] = 0x3dc02000 | (v << 10) | v; // LDR Qv,[X0,#128+16*v]
     if (vectors & (1u << 4))
         out[n++] = 0x4f04e5e4; // MOVI V4.16B,#0x8f
+    out[n++] = 0x9100000f | (offsetof(State, ram) << 10); // ADD X15,X0,#ram
     unsigned loop = n;
     for (unsigned i = 0; i < end; i = block[i].next) {
         Insn *ins = &block[i];
@@ -146,6 +224,10 @@ size_t translate(const uint8_t *p, size_t len, uint32_t *out, size_t capacity) {
                 static const unsigned cc[16] = {6,7,3,2,0,1,9,8,4,5,0,0,11,10,13,12};
                 out[n++] = 0x54000000 | cc[ins->op & 15];
             }
+            continue;
+        }
+        if (ins->base) {
+            n += memory(ins, i, out + n);
             continue;
         }
         if (ins->vector) {
@@ -202,6 +284,7 @@ size_t translate(const uint8_t *p, size_t len, uint32_t *out, size_t capacity) {
     for (unsigned v = 0; v < 3; v++)
         if (vectors & (1u << v))
             out[n++] = 0x3d802000 | (v << 10) | v; // STR Qv
+    out[n++] = 0x52800000; // success
     out[n++] = 0xd65f03c0; // RET
     return n;
 }

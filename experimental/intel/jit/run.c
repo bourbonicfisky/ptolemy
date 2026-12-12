@@ -7,15 +7,17 @@
 #include <sys/mman.h>
 #include <time.h>
 
-size_t translate(const uint8_t *, size_t, uint32_t *, size_t);
+#include "jit.h"
 
 int main(void) {
-    uint64_t initial[22] = {0}, state[22];
-    uint8_t code[129];
-    uint32_t words[288];
-    if (fread(initial, 8, 4, stdin) != 4 || fread(initial + 8, 8, 2, stdin) != 2 ||
-        fread(initial + 16, 8, 6, stdin) != 6 || !initial[1] || initial[1] > 100000000)
+    State initial = {0}, state;
+    uint8_t code[MAX_CODE + 1];
+    uint32_t words[MAX_WORDS];
+    if (fread(initial.gpr, 8, 4, stdin) != 4 || fread(initial.gpr + 8, 8, 2, stdin) != 2 ||
+        fread(initial.xmm, 8, 6, stdin) != 6 || !initial.gpr[1] || initial.gpr[1] > 100000000)
         return 2;
+    for (unsigned i = 0; i < RAM_SIZE; i++)
+        initial.ram[i] = (uint8_t)i;
     size_t len = fread(code, 1, sizeof code, stdin);
     size_t count = translate(code, len, words, sizeof words / sizeof *words);
     if (!count || ferror(stdin))
@@ -31,17 +33,23 @@ int main(void) {
     memcpy(mem, words, size);
     pthread_jit_write_protect_np(1);
     sys_icache_invalidate(mem, size);
-    void (*run)(uint64_t *) = mem;
+    unsigned (*run)(State *) = mem;
     for (int i = 0; i < 6; i++) {
-        memcpy(state, initial, sizeof state);
+        state = initial;
         uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-        run(state);
+        unsigned fault = run(&state);
         uint64_t elapsed = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - start;
+        if (fault) {
+            fprintf(stderr, "Guest memory fault at byte %u\n", fault - 1);
+            munmap(mem, size);
+            return 3;
+        }
         if (i)
             printf("%" PRIu64 "\n", elapsed);
     }
-    fwrite(state, 8, 4, stdout);
-    fwrite(state + 8, 8, 2, stdout);
-    fwrite(state + 16, 8, 6, stdout);
+    fwrite(state.gpr, 8, 4, stdout);
+    fwrite(state.gpr + 8, 8, 2, stdout);
+    fwrite(state.xmm, 8, 6, stdout);
+    fwrite(state.ram, 1, RAM_SIZE, stdout);
     return munmap(mem, size) != 0;
 }

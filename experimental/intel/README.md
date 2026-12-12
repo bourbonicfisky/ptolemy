@@ -58,8 +58,8 @@ boundaries in the loop, including the final decrement. A backward pass
 determines whether either successor needs flags. ARM NZCV carries the
 signed comparison state. CFINV on Apple silicon normalizes carry to the
 inverse of x86 CF where needed. Parity uses the low byte of the last
-result. The harness rejects branches that need incoming flags. Only
-registers are live at exit.
+result. The harness rejects branches that need incoming flags. Registers
+and the memory window are live at exit.
 
 The first SSE2 operations on XMM0 through XMM2 are packed integer ADD
 and SUB at 8, 16, 32 and 64 bits per lane, PXOR, PAND and POR. SSSE3
@@ -67,7 +67,23 @@ PSHUFB uses NEON TBL with each index masked by 0x8f. This preserves
 high-bit zeroing while ignoring bits 4 through 6. The test covers all
 256 possible control bytes. SSE4.1 and later are outside this target.
 
-This is a subset of the Core 2 instruction set. Guest memory, full RFLAGS,
+### Guest memory window
+
+The harness maps guest bytes 0x6000 through 0x60ff to a 256-byte array
+initialized to 0 through 255 before every run. The translator accepts
+32-bit and 64-bit MOV loads and stores using a supported base GPR, an
+optional scaled index (1, 2, 4 or 8) and a signed 8-bit or 32-bit
+displacement. It allows unaligned transfers. RIP-relative and absolute
+addresses, narrower operands and vector memory operations are unsupported.
+
+The generated code subtracts 0x6000 from the effective address and checks
+the unsigned offset against 256 minus the transfer width. This checks both
+bounds before accessing host memory. It saves and restores NZCV if a later
+branch needs those flags. Invalid transfers stop the runner with status 3
+and the instruction byte offset. The harness discards the failed run.
+This does not model x86 page faults, paging or MMIO.
+
+This is a subset of the Core 2 instruction set. Full RFLAGS,
 floating point, 32-bit execution mode and OS support are still missing.
 Using 32-bit operands in long mode tests zero extension only.
 
@@ -77,25 +93,31 @@ NASM assembles each loop once. The runner translates the resulting bytes
 and a bare-metal guest includes the same bytes verbatim in long mode.
 The harness compares all six final registers against a Python reference
 for 64 reproducible programs, including eight also run in QEMU. It checks
-15 invalid inputs. QEMU comparisons cover 48 flag and branch cases,
-31 vector cases and each benchmark at 1, 31 and 20 million iterations.
-The guest returns six GPRs and three XMM registers for comparison.
+20 invalid inputs and 25 out-of-window accesses. QEMU comparisons cover
+48 flag and branch cases, 31 vector cases, 29 memory cases and each of
+seven benchmarks at 1, 31 and 20 million iterations. The guest returns
+six GPRs, three XMM registers and all 256 memory bytes for comparison.
 
 Only the long runs are timed. Each process warms up once and reports
 five samples. Translation, VM startup and final result transfer are
 excluded. The native runner times a function call. QEMU time is measured
 on the host between debug port markers, including register reloads,
-port I/O and host scheduling noise. The specialized translator can keep
-all state in registers and skip unused flags. TCG also handles full
-system execution. These ratios apply only to these loops.
+RAM initialization between samples, port I/O and host scheduling noise.
+The specialized translator keeps guest registers in ARM registers and
+skips unused flags. The indexed loop cycles through 32 aligned slots.
+The fixed-address loop updates an unaligned 64-bit value and an aligned
+32-bit value. Both fit in L1 cache. TCG also handles full system execution.
+These ratios apply only to these loops.
 
 Three runs on an Apple silicon Mac Studio with UTM QEMU 10.0.2 gave
 the following medians of the three per-run medians, in milliseconds.
 
 | Loop | ARM64 JIT | QEMU TCG |
 | --- | ---: | ---: |
-| Packed integer shuffle and arithmetic | 79.58 | 424.55 |
-| Conditional branches | 12.50 | 55.16 |
-| Dependent arithmetic | 53.13 | 53.66 |
-| Independent arithmetic chains | 18.90 | 32.42 |
-| Mixed 32/64-bit operations | 45.62 | 66.45 |
+| Indexed memory | 13.32 | 85.58 |
+| Fixed-address memory | 14.66 | 133.27 |
+| Packed integer shuffle and arithmetic | 80.52 | 428.72 |
+| Conditional branches | 13.25 | 55.59 |
+| Dependent arithmetic | 53.81 | 54.29 |
+| Independent arithmetic chains | 19.10 | 31.94 |
+| Mixed 32/64-bit operations | 45.98 | 67.36 |

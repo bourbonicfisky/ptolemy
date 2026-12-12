@@ -1,4 +1,4 @@
-"""Compare the same register-only x86 loop under ARM64 translation and QEMU TCG."""
+"""Compare the same bounded x86 loop under ARM64 translation and QEMU TCG."""
 import os
 from pathlib import Path
 import random
@@ -20,7 +20,13 @@ def pack(regs):
     return struct.pack('<6Q', *regs) + XMM
 
 
+RAM = bytes(range(256))
+OUTPUT = 96 + len(RAM)
 CASES = {
+    'indexed': ['mov rdx, rcx', 'and edx, r9d', 'mov rax, [rbx+rdx*8]',
+                'add rax, r8', 'mov [rbx+rdx*8], rax'],
+    'memory': ['mov rdx, [rbx+1]', 'add rdx, rcx', 'mov [rbx+1], rdx',
+               'mov r9d, [rbx+r8*4]', 'xor r9d, edx', 'mov [rbx+r8*4], r9d'],
     'packed': ['paddd xmm0, xmm2', 'pshufb xmm0, xmm1', 'pxor xmm2, xmm0'] * 3,
     'branch': ['test rcx, r8', 'jz short skip', 'add rax, rdx', 'skip:',
                'cmp rax, rbx', 'jb short done', 'xor rax, rbx', 'done:'],
@@ -40,7 +46,7 @@ def assemble(body):
 def native(state, code):
     result = subprocess.run(['./jit'], input=state + code, stdout=subprocess.PIPE,
                             timeout=15, check=True).stdout
-    return result[-96:], list(map(int, result[:-96].splitlines()))
+    return result[-OUTPUT:], list(map(int, result[:-OUTPUT].splitlines()))
 
 
 def oracle(state):
@@ -61,7 +67,7 @@ def oracle(state):
                     raise RuntimeError('missing QEMU timing marker')
                 stamps.append(time.perf_counter_ns())
             result, _ = guest.communicate(timeout=5)
-            if guest.returncode != 33 or len(result) != 96:
+            if guest.returncode != 33 or len(result) != OUTPUT:
                 raise RuntimeError((guest.returncode, result))
         finally:
             if guest.poll() is None:
@@ -88,7 +94,7 @@ def check():
                 regs[d] = {'add': a+b, 'sub': a-b, 'xor': a^b, 'or': a|b, 'and': a&b,
                            'mov': b}[op] & (MASK if names is REGS else 0xffffffff)
             regs[1] -= 1
-        if actual != pack(regs):
+        if actual != pack(regs) + RAM:
             raise RuntimeError(f'random case {i} failed')
     # Truncation, memory operand, counter overwrite, invalid opcode, bad branch.
     for bad in ('48', '4801034883e90175f7', '4889c14883e90175f7',
@@ -191,7 +197,85 @@ def check_vectors():
     print('PASS: 31 vector comparisons against QEMU and 3 rejections', flush=True)
 
 
+def check_memory():
+    base = 0x6000
+    comparisons = 0
+    # Compare to both a byte-level reference and the same program in QEMU.
+    for width, dst, src in [(4, 'eax', 'r9d'), (8, 'rax', 'r9')]:
+        for offset in (0, 1, 3, 7, 63, 127, 128, 256 - width):
+            regs = SEED.copy()
+            regs[3] = base + offset
+            regs[5] = 0xdeadbeef12345678
+            state = pack(regs)
+            code = assemble([f'mov {dst}, [rbx]', f'mov [rbx], {src}'])
+            actual, _ = native(state, code)
+            ram = bytearray(RAM)
+            regs[0] = int.from_bytes(ram[offset:offset+width], 'little')
+            regs[1] = 0  # Counted loop exhausted.
+            ram[offset:offset+width] = regs[5].to_bytes(8, 'little')[:width]
+            if actual != pack(regs) + ram or actual != oracle(state)[0]:
+                raise RuntimeError((width, offset, actual.hex()))
+            comparisons += 1
+
+    cases = [
+        # Stores may read RCX. A load may overwrite its own base.
+        (base, ['mov [rbx+8], rcx', 'mov rbx, [rbx+8]']),
+        (base+128, ['mov [rbx-128], rdx', 'mov r9d, [rbx-125]']),
+        (base-8192, ['mov [rbx+8192], rax', 'mov eax, [rbx+8195]']),
+        (base+8192, ['mov [rbx-8192], r9d', 'mov rax, [rbx-8192]']),
+        (base+0x80000000, ['mov eax, [rbx-2147483648]']),
+        (base, ['mov [rbx+r8*8-8], r9', 'mov r8, [rbx+r8*8-8]']),
+        (base, ['mov [rbx+rax*2+2], edx', 'mov r9d, [rbx]']),
+        (base, ['mov [rbx], rbx', 'mov r9, [rbx]', 'mov [r9+13], r8d']),
+        (base, ['cmp rbx, rax', 'mov rdx, [rbx]', 'jb short skip', 'mov [rbx], rax', 'skip:']),
+        (base, ['test r8, r8', 'mov [rbx], rax', 'jp short skip', 'mov [rbx], rdx', 'skip:']),
+        (base, ['cmp rbx, rbx', 'je short skip', 'mov [rbx-1], rax', 'skip:']),
+        (base, ['add rax, rcx', 'mov [rbx+5], edx', 'jnc short skip', 'mov [rbx], r9', 'skip:']),
+    ]
+    for address, body in cases:
+        regs = SEED.copy()
+        regs[3] = address
+        state = pack(regs)
+        code = assemble(body)
+        if native(state, code)[0] != oracle(state)[0]:
+            raise RuntimeError((address, body))
+        comparisons += 1
+
+    # The RAM window is a translator contract. Never send invalid accesses
+    # to QEMU, whose address space extends beyond this test buffer.
+    faults = 0
+    for width, reg in ((4, 'eax'), (8, 'rax')):
+        for op in (f'mov {reg}, [rbx]', f'mov [rbx], {reg}'):
+            code = assemble(['xor edx, edx', op])
+            for address in (0, base-1, base+257-width, base+256, MASK, base+(1 << 32)):
+                regs = SEED.copy()
+                regs[3] = address
+                result = subprocess.run(['./jit'], input=pack(regs) + code,
+                                        capture_output=True, timeout=2)
+                if result.returncode != 3 or result.stderr != b'Guest memory fault at byte 2\n':
+                    raise RuntimeError((op, address, result))
+                faults += 1
+    # The first three stores fit. The fourth begins at the end of RAM.
+    regs = SEED.copy()
+    regs[1], regs[3], regs[5] = 4, base+232, 8
+    code = assemble(['mov [rbx], rax', 'add rbx, r9'])
+    result = subprocess.run(['./jit'], input=pack(regs) + code, capture_output=True, timeout=2)
+    if result.returncode != 3 or result.stderr != b'Guest memory fault at byte 0\n':
+        raise RuntimeError('missed late store fault')
+    regs[1] = 3
+    if native(pack(regs), code)[0] != oracle(pack(regs))[0]:
+        raise RuntimeError('last valid stores differ')
+    faults += 1
+    comparisons += 1
+    for op in ('mov rcx, [rbx]', 'mov ecx, [rbx]', 'mov [rsp], rax',
+               'mov eax, [rel start]', 'mov [rbx+r10*4], eax'):
+        if subprocess.run(['./jit'], input=pack(SEED) + assemble([op]), timeout=2).returncode != 2:
+            raise RuntimeError(f'accepted unsupported memory operation: {op}')
+    print(f'PASS: {comparisons} RAM comparisons, {faults} faults and 5 rejections', flush=True)
+
+
 def main():
+    check_memory()
     check()
     check_branches()
     check_vectors()
@@ -199,6 +283,10 @@ def main():
         code = assemble(body)
         for iterations in (1, 31, 20_000_000):
             regs = SEED.copy()
+            if name in ('memory', 'indexed'):
+                regs[3] = 0x6000
+            if name == 'indexed':
+                regs[5] = 31
             regs[1] = iterations
             state = pack(regs)
             actual, jit = native(state, code)

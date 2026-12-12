@@ -36,9 +36,14 @@ bits 64
 long_mode:
     mov ax, 16
     mov ss, ax
-    mov rsp, 0x7000
+    mov rsp, 0x6000 ; save registers immediately below test RAM
     mov edi, 6
 again:
+    mov ecx, 256
+.fill:
+    dec ecx
+    mov [rcx+0x6000], cl
+    jnz .fill
     mov al, 'T'
     out 0xe9, al
     mov esi, initial
@@ -67,7 +72,7 @@ again:
     mov al, 'T'
     out 0xe9, al
     mov rsi, rsp
-    mov ecx, 96
+    mov ecx, 96+256
 report:
     lodsb
     out 0xe9, al
