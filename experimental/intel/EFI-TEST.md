@@ -38,7 +38,7 @@ sh boot-snow.sh "/path/to/OSX Server 10.6.dmg"
 ```
 
 Use trusted media only. This diagnostic runs code from the disc in a
-networkless guest. By default no installation target is attached. It prints the EFI memory
+guest. By default networking is disabled and no installation target is attached. It prints the EFI memory
 map, file-open trace and kernel serial log. The default is 4096 MiB, two emulated Core 2 Duo CPUs
 and a 90-second deadline to reach RTCLOCK. The probe then samples CPU 0's
 kernel address space over a local QMP pipe for 90 seconds. Change the interval
@@ -86,6 +86,54 @@ The seven EFI mode checks covered both media across the tests.
 These checks did not exercise an installed disk, accelerated graphics
 or network traffic.
 
+## Intel Ethernet
+
+`PT_NETWORK` defaults to `none`. Choose `offline` for the legacy disconnected
+card, `isolated` for QEMU's restricted IPv4 user network and private DHCP,
+or `nat` to allow outbound connections including access to the local network.
+No mode configures a bridge or forwards a host port. Keep old guests isolated
+unless you specifically need outbound access. NAT has no live internet test.
+
+```sh
+PT_NETWORK=isolated PT_NET_TEST=1 PT_OBSERVE_SECONDS=180 sh boot-snow.sh "/path/to/installer.dmg"
+```
+
+The optional test requires a finite observation period and isolated mode.
+A local socket pair connects a private Ethernet peer to a QEMU hub. It
+matches DHCP Discover, Offer, Request and ACK by MAC and transaction ID,
+checks the guest uses the assigned address in ARP, then sends an ICMP
+echo request from 10.0.2.99. Passing requires a reply from the guest with
+the same random payload and a valid ICMP checksum. No packet capture is saved.
+This checks the guest IP stack through the emulated 82545EM. It does not
+exercise DNS, TCP, TLS or the public internet.
+
+## Direct display and Metal
+
+```sh
+PT_VIDEO=ramfb sh test-efi.sh "/path/to/installer.dmg"
+PT_VIDEO=ramfb PT_WINDOW=1 PT_NETWORK=isolated sh boot-snow.sh "/path/to/installer.dmg"
+PT_REQUIRE_METAL=1 sh test-utm.sh
+```
+
+`PT_VIDEO=ramfb` uses 2048 MiB of file-backed guest RAM in the temporary
+non-boot workspace and requires 1024x768. Allow at least 2 GiB free and
+use a private volume because this file contains all guest memory until
+cleanup. The probe briefly pauses the VM to compare the 32-bit BGRX
+framebuffer in low RAM against a QMP reference. Once every pixel matches,
+the Swift window samples that region directly at a target of 30 Hz.
+The guest may write during a frame read, so tearing is possible.
+The default `std` display retains widescreen modes and QMP snapshots.
+
+The direct preview attempts host Metal scaling and presentation. Set
+`PT_METAL=0` for AppKit or `PT_METAL=1` to try Metal with the standard VGA
+preview. A failed offscreen texture readback or missing device selects
+AppKit. The test suite skips unavailable devices unless `PT_REQUIRE_METAL=1`
+is set. The Metal check renders to a texture and reads back a BGRA pixel.
+It does not test a visible window. Guest drawing is still software-based.
+Snow Leopard has no accelerated graphics driver for this framebuffer.
+Quartz Extreme, guest Core Image acceleration and guest OpenGL acceleration
+remain unsupported.
+
 ## Interactive preview
 
 With swiftc installed, use a local Mac window for the disposable guest.
@@ -94,7 +142,7 @@ With swiftc installed, use a local Mac window for the disposable guest.
 PT_WINDOW=1 PT_OSK_FILE="/path/to/local-file" sh boot-snow.sh "/path/to/installer.dmg"
 ```
 
-The preview uses local QMP frame captures. No network listener is opened.
+The default preview uses local QMP frame captures. No network listener is opened.
 The preview fits the guest aspect ratio inside the window and uses the
 same rectangle for tablet coordinates. Letterbox margins ignore new
 clicks. QMP selects the absolute tablet when the PS/2 mouse is current.

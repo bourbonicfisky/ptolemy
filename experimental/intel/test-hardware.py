@@ -5,15 +5,44 @@ import runpy
 import shutil
 import subprocess
 import time
+from unittest.mock import patch
+
+from network import network_args
 
 from vm_storage import require_nonboot
 
 probe = runpy.run_path(str(Path(__file__).with_name('kernel-probe.py')))
 
 
+def check_networks(work, data):
+    # Hold CPUs in reset throughout, even when checking unrestricted NAT.
+    for mode, expected in [('none', ''), ('offline', 'offline-nic:'),
+                           ('isolated', 'restrict=on'), ('nat', 'restrict=off')]:
+        with patch.dict(os.environ, PT_NETWORK=mode, PT_NET_TEST='0', PT_OFFLINE_NIC='0'):
+            args = [os.environ['QEMU'], '-L', str(data), '-machine', 'q35,accel=tcg',
+                    '-display', 'none', '-nic', 'none', '-S', '-qmp', 'stdio', *network_args()]
+        with subprocess.Popen(args, cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as guest:
+            try:
+                monitor = probe['Monitor'](guest)
+                if monitor.command('query-status')['running']:
+                    raise RuntimeError('Expected paused guest')
+                info = monitor.command('human-monitor-command', **{'command-line': 'info network'})
+                if ((mode == 'none' and info.strip()) or expected not in info
+                        or ('type=user' in info) != (mode in ('isolated', 'nat'))):
+                    raise RuntimeError(f'Unexpected {mode} configuration {info}')
+                monitor.command('quit')
+                if guest.wait(timeout=5):
+                    raise RuntimeError('QEMU shutdown failed')
+            finally:
+                if guest.poll() is None:
+                    guest.kill()
+    print('PASS: paused QEMU network configurations')
+
+
 def main():
     work = require_nonboot(Path(os.environ['QEMU']).parent)
     data = Path(os.environ['QEMU_DATA'])
+    check_networks(work, data)
     shutil.copyfile(data / 'edk2-i386-vars.fd', work / 'vars.fd')
     args = [os.environ['QEMU'], '-L', os.environ['QEMU_DATA'],
             '-machine', 'q35,accel=tcg', '-cpu', 'core2duo', '-smp', '2',

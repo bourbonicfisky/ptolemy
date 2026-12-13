@@ -71,11 +71,6 @@ printf '%s\r\n' 'if exist fs0:\pt.efi then' 'load -nc fs0:\pt.efi' \
     'else' 'load -nc fs1:\pt.efi' 'endif' 'map -r' 'memmap' \
     "$bootfs"':\System\Library\CoreServices\boot.efi -v arch=x86_64 serial=3 debug=0x108 keepsyms=1 idlehalt=0 io=0x4' \
     'echo %lasterror%' 'reset -s' > "$tmp/esp/startup.nsh"
-case "${PT_OFFLINE_NIC:-0}" in
-    0) ;;
-    1) set -- "$@" -device e1000-82545em,id=offline-nic,romfile= ;;
-    *) echo 'PT_OFFLINE_NIC must be 0 or 1' >&2; exit 2 ;;
-esac
 python3 "$src/kernel-probe.py" "$tmp/qemu" -L "$data" -machine q35,accel=tcg -cpu core2duo \
     -global ICH9-LPC.disable_s3=1 -smbios 'type=1,manufacturer=Apple,product=MacPro3,,1' \
     -m "${PT_RAM_MB:-4096}" -smp 2 -display none -nic none -no-reboot \

@@ -19,3 +19,19 @@ clang -O2 -Wall -Werror test_display.c -o "$tmp/test-display"
 "$tmp/test-display"
 swiftc -O -module-cache-path "$tmp/swift-cache" GuestDisplay.swift -o "$tmp/display"
 "$tmp/display" --geometry-test
+python3 -B -m unittest test_kernel_probe test_devices
+python3 - "$tmp" <<'PY'
+from pathlib import Path
+import sys
+directory = Path(sys.argv[1])
+(directory / 'offset').write_text('4096')
+(directory / 'guest.ram').write_bytes(bytes(4096) + b'\x00\x00\xff\x00' * (1024 * 768))
+PY
+PT_SHARED_TEST=1 PT_CHECK_RED=1 "$tmp/display" "$tmp"
+if "$tmp/display" --metal-test; then
+    echo "Host GPU check passed"
+else
+    result=$?
+    if [ "$result" -ne 77 ] || [ "${PT_REQUIRE_METAL:-0}" = 1 ]; then exit "$result"; fi
+    echo "SKIP: no host Metal device"
+fi

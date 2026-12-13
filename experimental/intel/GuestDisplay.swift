@@ -1,5 +1,96 @@
 // Local preview for the disposable QEMU guest. No network listener.
 import AppKit
+import Metal
+import CoreImage
+import QuartzCore
+
+// Only the verified 1024x768 XRGB8888 low-memory GOP mode is published.
+final class SharedFrame {
+    private let ram: FileHandle
+    private let offset: UInt64
+    private static let length = 4096 * 768
+
+    init?(_ directory: URL) {
+        guard let text = try? String(contentsOf: directory.appendingPathComponent("offset"), encoding: .utf8),
+              let base = UInt64(text), base > 0, base <= UInt64(1 << 31) - UInt64(Self.length),
+              let file = try? FileHandle(forReadingFrom: directory.appendingPathComponent("guest.ram"))
+        else { return nil }
+        ram = file
+        offset = base
+    }
+
+    func snapshot() -> CGImage? {
+        do {
+            try ram.seek(toOffset: offset)
+            guard let data = try ram.read(upToCount: Self.length), data.count == Self.length,
+                  let provider = CGDataProvider(data: data as CFData) else { return nil }
+            let info = CGBitmapInfo.byteOrder32Little.union(CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue))
+            return CGImage(width: 1024, height: 768, bitsPerComponent: 8, bitsPerPixel: 32,
+                           bytesPerRow: 4096, space: CGColorSpaceCreateDeviceRGB(),
+                           bitmapInfo: info, provider: provider, decode: nil,
+                           shouldInterpolate: true, intent: .defaultIntent)
+        } catch { return nil }
+    }
+}
+
+final class MetalDisplay {
+    let surface = CAMetalLayer()
+    private let queue: MTLCommandQueue
+    private let context: CIContext
+    private let color = CGColorSpace(name: CGColorSpace.sRGB)!
+
+    init?() {
+        guard let device = MTLCreateSystemDefaultDevice(), let commands = device.makeCommandQueue() else { return nil }
+        queue = commands
+        context = CIContext(mtlCommandQueue: commands, options: [.cacheIntermediates: false])
+        surface.device = device
+        surface.colorspace = color
+        surface.pixelFormat = .bgra8Unorm
+        surface.framebufferOnly = false
+        surface.isOpaque = true
+        fputs("Host Metal display on \(device.name)\n", stderr)
+    }
+
+    func render(_ image: CIImage, to texture: MTLTexture, using command: MTLCommandBuffer) {
+        let size = CGSize(width: texture.width, height: texture.height)
+        let scaled = image.clampedToExtent().transformed(by: CGAffineTransform(scaleX: size.width / image.extent.width,
+                                                            y: size.height / image.extent.height))
+        context.render(scaled, to: texture, commandBuffer: command,
+                       bounds: CGRect(origin: .zero, size: size), colorSpace: color)
+    }
+
+    func present(_ image: CGImage, in rect: CGRect, scale: CGFloat) -> Bool {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        surface.isHidden = false
+        surface.frame = rect
+        surface.drawableSize = CGSize(width: max(1, (rect.width * scale).rounded()),
+                                      height: max(1, (rect.height * scale).rounded()))
+        CATransaction.commit()
+        guard let drawable = surface.nextDrawable(), let command = queue.makeCommandBuffer() else { return false }
+        render(CIImage(cgImage: image), to: drawable.texture, using: command)
+        command.present(drawable)
+        command.commit()
+        return true
+    }
+
+    func check() -> Bool {
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 8, height: 8, mipmapped: false)
+        desc.storageMode = .shared
+        desc.usage = [.shaderRead, .shaderWrite, .renderTarget]
+        guard let texture = queue.device.makeTexture(descriptor: desc),
+              let command = queue.makeCommandBuffer() else { return false }
+        let image = CIImage(color: .red).cropped(to: CGRect(x: 0, y: 0, width: 2, height: 2))
+        render(image, to: texture, using: command)
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else { return false }
+        var pixel = [UInt8](repeating: 0, count: 4)
+        texture.getBytes(&pixel, bytesPerRow: 4, from: MTLRegionMake2D(4, 4, 1, 1), mipmapLevel: 0)
+        return pixel == [0, 0, 255, 255]
+    }
+}
+
 
 func frame(_ data: Data) -> CGImage? {
     // QMP screendump writes a binary PPM with a three-line header.
@@ -29,12 +120,13 @@ final class GuestView: NSView {
     }
     var pressed = Set<String>()
     var wheelDelta: CGFloat = 0
+    var usingMetal = false
     var image: CGImage?
     override var acceptsFirstResponder: Bool { true }
     override func draw(_ rect: NSRect) {
         NSColor.black.setFill()
         bounds.fill()
-        if let image = image { NSGraphicsContext.current?.cgContext.draw(image, in: screen) }
+        if !usingMetal, let image = image { NSGraphicsContext.current?.cgContext.draw(image, in: screen) }
     }
     func send(_ line: String) {
         print(line)
@@ -124,6 +216,30 @@ if ProcessInfo.processInfo.environment["PT_FRAME_TEST"] == "1" {
     print("\(image.width)x\(image.height)")
     exit(0)
 }
+if CommandLine.arguments[1] == "--metal-test" {
+    guard let display = MetalDisplay() else { fputs("No Metal device available\n", stderr); exit(77) }
+    guard display.check() else { fputs("Metal readback failed\n", stderr); exit(1) }
+    print("PASS: Metal scaling and BGRA readback")
+    exit(0)
+}
+if ProcessInfo.processInfo.environment["PT_SHARED_TEST"] == "1" {
+    guard let image = SharedFrame(url)?.snapshot() else { exit(1) }
+    if ProcessInfo.processInfo.environment["PT_CHECK_RED"] == "1" {
+        var pixel = [UInt8](repeating: 0, count: 4)
+        let valid = pixel.withUnsafeMutableBytes { bytes -> Bool in
+            guard let ctx = CGContext(data: bytes.baseAddress, width: 1, height: 1,
+                                      bitsPerComponent: 8, bytesPerRow: 4,
+                                      space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            else { return false }
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            return true
+        }
+        guard valid, pixel == [255, 0, 0, 255] else { exit(1) }
+    }
+    print("Shared display \(image.width)x\(image.height)")
+    exit(0)
+}
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)
 let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
@@ -144,15 +260,48 @@ window.makeKeyAndOrderFront(nil)
 window.makeFirstResponder(view)
 app.activate(ignoringOtherApps: true)
 let parent = getppid()
-Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in
-    if getppid() != parent || (!window.isVisible && !window.isMiniaturized) { exit(0) }
-    guard let data = try? Data(contentsOf: url) else { return }
+let direct = ProcessInfo.processInfo.environment["PT_VIDEO"] == "ramfb"
+var shared: SharedFrame?
+let requestMetal = ProcessInfo.processInfo.environment["PT_METAL"].map { $0 == "1" } ?? direct
+var metal = requestMetal ? MetalDisplay() : nil
+if let renderer = metal, !renderer.check() {
+    fputs("Metal readback failed, disabling GPU presentation\n", stderr)
+    metal = nil
+}
+if let renderer = metal {
+    renderer.surface.isHidden = true
+    view.wantsLayer = true
+    view.layer?.addSublayer(renderer.surface)
+} else if requestMetal { fputs("Using AppKit display fallback\n", stderr) }
+func nextFrame() -> CGImage? {
+    if direct {
+        if shared == nil { shared = SharedFrame(url.deletingLastPathComponent()) }
+        if let source = shared { return source.snapshot() }
+    }
+    guard let data = try? Data(contentsOf: url) else { return nil }
     try? FileManager.default.removeItem(at: url)
-    guard let image = frame(data) else { return }
+    return frame(data)
+}
+Timer.scheduledTimer(withTimeInterval: direct ? 1.0/30 : 0.1, repeats: true) { _ in
+    if getppid() != parent || (!window.isVisible && !window.isMiniaturized) { exit(0) }
+    guard !window.isMiniaturized, let image = nextFrame() else { return }
     if view.image?.width != image.width || view.image?.height != image.height {
         window.title = "Ptolemy • Snow Leopard • \(image.width)×\(image.height)"
     }
     view.image = image
+    if let renderer = metal, !direct || shared != nil {
+        if renderer.present(image, in: view.screen, scale: window.backingScaleFactor) {
+            if !view.usingMetal {
+                view.usingMetal = true
+                view.needsDisplay = true
+            }
+            return
+        }
+        view.usingMetal = false
+        renderer.surface.removeFromSuperlayer()
+        metal = nil
+        fputs("Metal drawable unavailable, using AppKit\n", stderr)
+    }
     view.needsDisplay = true
 }
 app.run()

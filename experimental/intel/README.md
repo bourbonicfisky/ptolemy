@@ -35,7 +35,13 @@ SMC configuration, both editions reached their graphical installer windows.
 Retail also reached Setup Assistant from its installed virtual disk.
 Set PT_WINDOW=1 for a local preview with tablet and keyboard input.
 PT_RESOLUTION selects the EFI framebuffer up to 1920x1080.
-PT_OFFLINE_NIC=1 exposes a disconnected Intel Ethernet adapter. Installation targets are
+PT_NETWORK=isolated enables Intel Ethernet with private DHCP. The
+default is no NIC. PT_VIDEO=ramfb enables a verified shared framebuffer
+at 1024x768 and tries Metal for host presentation. Guest drawing remains
+software-rendered. See [EFI-TEST.md](EFI-TEST.md) for the isolated echo test,
+outbound NAT and GPU verification.
+
+Installation targets are
 opt-in through PT_NEW_DISK_GIB or PT_TARGET. Boot a previously installed
 PT_TARGET with `sh boot-snow.sh --installed` after the installer exits.
 

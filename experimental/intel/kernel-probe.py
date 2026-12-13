@@ -1,5 +1,6 @@
 """QMP diagnostics for Snow Leopard 10A433 under UTM QEMU."""
 from collections import deque
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,8 @@ import select
 import subprocess
 import sys
 import time
+import scanout
+from network import NetworkTest, network_args
 from vm_storage import require_nonboot, target_args
 
 BANNER = "Darwin Kernel Version 10.0.0: Fri Jul 31 22:46:25 PDT 2009; root:xnu-1456.1.25~1/RELEASE_X86_64"
@@ -22,11 +25,11 @@ PROC_NAME = 0x2bc  # _proc_name in the same x86_64 kernel
 STARTUP_TASKS = {b'WindowServer', b'LCA', b'fontd', b'ReportCrash', b'Mac OS X Install'}
 
 
-def start_guest(args):
+def start_guest(args, descriptors=()):
     options = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     source = os.environ.get('PT_OSK_FILE')
     if not source:
-        return subprocess.Popen(args, **options)
+        return subprocess.Popen(args, pass_fds=descriptors, **options)
     # Keep the value out of the command line, environment and temporary files.
     with open(source, 'rb') as stream:
         key = stream.read(67)
@@ -39,7 +42,7 @@ def start_guest(args):
         with os.fdopen(writer, 'wb') as config:
             config.write(b'[device]\n  driver = "isa-applesmc"\n  osk = "' + key + b'"\n')
         return subprocess.Popen([*args, '-readconfig', f'/dev/fd/{reader}'],
-                                pass_fds=(reader,), **options)
+                                pass_fds=(reader, *descriptors), **options)
     finally:
         os.close(reader)
 
@@ -155,7 +158,7 @@ class Display:
             if line.startswith(b'move ') and i + 1 < len(lines) and lines[i+1].startswith(b'move '):
                 continue
             send_input(monitor, line)
-        if not self.frame.exists():
+        if not (self.frame.parent / 'offset').exists() and not self.frame.exists():
             monitor.command('screendump', filename=str(self.stage.absolute()))
             self.stage.replace(self.frame)
 
@@ -223,8 +226,21 @@ def main(args):
     next_sample = 0
     display = None
     next_probe = 0
-    with start_guest(args + target_args(work)) as guest:
+    direct = scanout.configure(args, work)
+    verified = False
+    net_test = os.environ.get('PT_NET_TEST') == '1'
+    if net_test and duration is None:
+        raise SystemExit('PT_NET_TEST needs a finite observation period')
+    with ExitStack() as stack:
+        peer = NetworkTest() if net_test else None
+        if peer:
+            stack.callback(peer.close)
+        devices = network_args(peer.child if peer else None)
+        descriptors = (peer.child.fileno(),) if peer else ()
+        guest = stack.enter_context(start_guest(args + devices + target_args(work), descriptors))
         try:
+            if peer:
+                peer.child.close()
             monitor = Monitor(guest)
             if preview:
                 display = Display(work)
@@ -234,9 +250,11 @@ def main(args):
                 if display and guest.poll() is None:
                     display.update(monitor)
                     if time.monotonic() < next_probe:
-                        time.sleep(0.2)
+                        time.sleep(0.03 if verified else 0.2)
                         continue
                     next_probe = time.monotonic() + (1 if started else 0.25)
+                if peer:
+                    peer.poll()
                 log = read(serial)
                 if guest.poll() is not None or 'echo %lasterror%' in log or 'panic(cpu' in log:
                     break
@@ -252,6 +270,17 @@ def main(args):
                             framebuffer = tuple(fields)
                             print('Framebuffer base=%#x stride=%d size=%dx%d depth=%d'
                                   % framebuffer, flush=True)
+                    if direct and not verified and framebuffer and time.monotonic() - started >= 5:
+                        try:
+                            verified = scanout.verify(monitor, work, framebuffer)
+                            if not verified and time.monotonic() - started >= 15:
+                                raise ValueError('Shared framebuffer failed pixel comparison')
+                        except (ValueError, OSError) as error:
+                            if duration is not None:
+                                raise SystemExit(str(error)) from error
+                            # Preserve a running interactive installation on a display mismatch.
+                            print(f'Keeping QMP preview: {error}', flush=True)
+                            direct = False
                     if 'BSD root:' in log and time.monotonic() >= next_sample:
                         tasks = monitor.startup_tasks()
                         print('Startup processes observed:', ', '.join(tasks) or 'none', flush=True)
@@ -295,6 +324,12 @@ def main(args):
             print(re.sub(r'\x1b\[[0-9;=]*[A-Za-z]', '', log))
     if 'panic(cpu' in log or 'echo %lasterror%' in log or guest.returncode not in (0, -15, -9):
         raise SystemExit("Boot failure or guest panic")
+    if peer:
+        if not peer.passed:
+            raise SystemExit('Missing isolated DHCP, ARP or ICMP reply')
+        print('PASS: isolated IPv4 echo reply with matching payload and checksum')
+    if direct and not verified:
+        raise SystemExit('Shared framebuffer unverified')
     if duration is None and started and guest.returncode == 0:
         print('Guest exited or restarted. Installation outcome unverified.')
         return

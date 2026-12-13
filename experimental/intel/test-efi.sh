@@ -28,7 +28,12 @@ clang --target=x86_64-pc-windows-msvc -ffreestanding -mno-red-zone -O2 -Wall "-D
 lld-link /subsystem:efi_application /entry:entry /nodefaultlib \
     "/out:$tmp/esp/EFI/BOOT/BOOTX64.EFI" "$tmp/probe.obj"
 cp "$data/edk2-i386-vars.fd" "$tmp/vars.fd"
-python3 - "$tmp/qemu" -L "$data" -machine q35,accel=tcg -cpu core2duo \
+case "${PT_VIDEO:-std}" in
+    std) set -- ;;
+    ramfb) set -- -vga none -device ramfb ;;
+    *) echo "Unsupported PT_VIDEO" >&2; exit 2 ;;
+esac
+python3 - "$tmp/qemu" "$@" -L "$data" -machine q35,accel=tcg -cpu core2duo \
     -m 2048 -smp sockets=1,cores=2,threads=1 -display none -nic none -no-reboot \
     -drive "if=pflash,format=raw,readonly=on,file=$data/edk2-x86_64-code.fd" \
     -drive "if=pflash,format=qcow2,file=$tmp/vars.fd" \
