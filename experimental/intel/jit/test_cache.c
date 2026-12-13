@@ -434,6 +434,81 @@ static void stack_locals(Cache *c) {
     assert(function_run_at(c, pc, sub, sizeof sub, &s, &flags) < 0);
 }
 
+static void indirect_calls(Cache *c) {
+    uint64_t pc = UINT64_C(0xffffffff00009000), flags = 0xad7;
+    // CALL R8 / RET / MOV RAX,RDX / RET. A target may change on a hit.
+    const uint8_t code[] = {0x41,0xff,0xd0,0xc3,0x48,0x89,0xd0,0xc3};
+    State s = seed;
+    s.gpr[8] = pc+4;
+    assert(!stack_run_at(c, pc, code, sizeof code, &s, &flags));
+    uint64_t saved;
+    memcpy(&saved, s.ram+240, 8);
+    assert(saved == pc+3 && s.gpr[0] == seed.gpr[2] && flags == 0xad7);
+    Stats before = cache_stats(c);
+    uint64_t invalid[] = {0, pc-1, pc+2, pc+5, pc+6, pc+8, 0x9004, UINT64_MAX};
+    for (unsigned j = 0; j < sizeof invalid / sizeof *invalid; j++) {
+        s = seed;
+        s.gpr[8] = invalid[j];
+        State original = s;
+        assert(stack_run_at(c, pc, code, sizeof code, &s, &flags) < 0);
+        assert(flags == 0xad7 && !memcmp(&s, &original, sizeof s));
+    }
+    s = seed;
+    s.gpr[8] = pc+7;
+    assert(!stack_run_at(c, pc, code, sizeof code, &s, &flags));
+    assert(s.gpr[0] == seed.gpr[0] && cache_stats(c).translations == before.translations);
+    assert(function_run_at(c, pc, code, sizeof code, &s, &flags) < 0);
+
+    // The callback pointer lives on the stack before CALL changes RSP.
+    const uint8_t rsp[] = {0x50,0xff,0x14,0x24,0x59,0xc3,0x48,0x89,0xd0,0xc3};
+    s.gpr[0] = pc+6;
+    assert(!stack_run_at(c, pc, rsp, sizeof rsp, &s, &flags));
+    assert(s.gpr[1] == pc+6 && s.gpr[0] == seed.gpr[2] && flags == 0xad7);
+    const uint8_t rbp[] = {0x55,0x48,0x89,0xe5,0x50,0xff,0x55,0xf8,0xc9,0xc3,
+                           0x48,0x89,0xd0,0xc3};
+    s.gpr[0] = pc+10;
+    assert(!stack_run_at(c, pc, rbp, sizeof rbp, &s, &flags));
+    assert(s.gpr[0] == seed.gpr[2] && flags == 0xad7);
+
+    // CALL [RDI+RSI*8] at the last complete pointer, then one byte past it.
+    const uint8_t table[] = {0xff,0x14,0xf7,0xc3,0x48,0x89,0xd0,0xc3};
+    s = seed;
+    s.gpr[7] = 0x6000;
+    s.gpr[6] = 31;
+    uint64_t pointer = pc+4;
+    memcpy(s.ram+248, &pointer, 8);
+    assert(!stack_run_at(c, pc, table, sizeof table, &s, &flags));
+    assert(s.gpr[0] == seed.gpr[2] && flags == 0xad7);
+    s.gpr[7]++;
+    State original = s;
+    assert(stack_run_at(c, pc, table, sizeof table, &s, &flags) == 1);
+    assert(flags == 0xad7 && !memcmp(&s, &original, sizeof s));
+
+    // Indirect tail loops consume fuel. Recursive indirect calls hit the
+    // bounded guest stack without using host recursion.
+    const uint8_t jump[] = {0xff,0xe0,0xc3};
+    s.gpr[0] = s.gpr[8] = pc;
+    original = s;
+    assert(stack_run_at(c, pc, jump, sizeof jump, &s, &flags) < 0);
+    assert(stack_run_at(c, pc, code, sizeof code, &s, &flags) == 1);
+    assert(flags == 0xad7 && !memcmp(&s, &original, sizeof s));
+
+    // More call sites than the rel32-only decoder previously accommodated.
+    uint8_t dense[MAX_FUNCTION];
+    for (unsigned i = 0; i < MAX_FUNCTION-2; i += 2) {
+        dense[i] = 0xff;
+        dense[i+1] = 0xd0;
+    }
+    dense[MAX_FUNCTION-2] = 0x90;
+    dense[MAX_FUNCTION-1] = 0xc3;
+    s.gpr[0] = pc+MAX_FUNCTION-1;
+    assert(!stack_run_at(c, pc, dense, sizeof dense, &s, &flags));
+    memcpy(&saved, s.ram+240, 8);
+    assert(saved == pc+MAX_FUNCTION-2 && flags == 0xad7);
+    for (unsigned len = 0; len < sizeof dense; len++)
+        assert(stack_run_at(c, pc, dense, len, &s, &flags) < 0);
+}
+
 int main(void) {
     function_addresses();
     puts("PASS: 64-bit guest PCs, function LRU and selective invalidation");
@@ -451,6 +526,8 @@ int main(void) {
     stack_calls(c);
     stack_locals(c);
     puts("PASS: local calls, high return PCs, stack guards, rollback and fuel");
+    indirect_calls(c);
+    puts("PASS: indirect calls, target validation, rollback and tail-loop budget");
     measure(c);
     cache_destroy(c);
 }

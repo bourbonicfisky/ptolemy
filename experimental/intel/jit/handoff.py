@@ -506,6 +506,75 @@ def link_caller(source, text, optimized, expected_symbols, sites, frame_pointer=
     return bytes(code)
 
 
+def exercise_callbacks():
+    # Pinned Clang -O2 callers, with and without an RBP frame. Both targets
+    # follow the caller at 16-byte boundaries. The third target is QEMU-only.
+    prefixes = {
+        'REGISTER': ('50 ffd6 4883c007 59 c3 0f1f8000000000',
+                     '55 4889e5 ffd6 4883c007 5d c3 0f1f4000'),
+        'POINTER_SLOT': ('50 ff16 4883c007 59 c3 0f1f8000000000',
+                         '55 4889e5 ff16 4883c007 5d c3 0f1f4000'),
+        'TAIL_CALL': ('ffe6 662e0f1f840000000000 0f1f4000',
+                      '55 4889e5 5d ffe6 660f1f840000000000'),
+        'SPILL': ('50 48893424 488b0424 ffd0 4883c007 59 c3 662e0f1f840000000000 0f1f440000',
+                  '55 4889e5 4883ec10 488975f8 488b45f8 ffd0 4883c007 4883c410 5d c3 0f1f4000'),
+    }
+    targets = ('488d4711 480fc8 c3 0f1f840000000000 488d4705 c3',
+               '55 4889e5 488d4711 480fc8 5d c3 0f1f00 55 4889e5 488d4705 5d c3')
+    history = ''
+    pc = 0x9000
+    for kind, variants in prefixes.items():
+        for fp, prefix in enumerate(variants):
+            first = len(bytes.fromhex(prefix))
+            sequence = (first, first+16, first+16, 240, first)
+            digest = hashlib.sha256(bytes.fromhex(prefix + ' ' + targets[fp])).hexdigest()
+            code = compile_text('callback.c', ['-D' + kind], digest, optimized=True, frame_pointer=fp)
+            Path('images.bin').write_bytes(code)
+            Path('schedule.bin').write_bytes(b''.join(
+                struct.pack('<QHBB', pc, 0, len(code), offset) for offset in sequence))
+            options = ['-DDISPATCH', '-DSTACK', '-DCALLBACK']
+            if kind == 'POINTER_SLOT':
+                options.append('-DPOINTER_SLOT')
+            label = f'callback {kind} RBP={fp}'
+            frames, routes = exercise(label, [(pc, code)] * len(sequence), options, 'CQHUH')
+            for offset, (initial, result) in zip(sequence, frames):
+                check_callback(kind, fp, pc, first, offset, initial, result)
+            history += routes
+    return history
+
+
+def check_callback(kind, fp, pc, first, offset, initial, result):
+    mask = (1 << 64) - 1
+    rsi, arg, rbp = struct.unpack_from('<QQQ', initial, 56)
+    ram = bytearray(initial[-256:])
+    pointer = pc + offset
+    if kind == 'POINTER_SLOT':
+        if rsi != 0x6000 or struct.unpack_from('<Q', ram)[0] != pointer:
+            raise RuntimeError('incorrect guest pointer slot')
+    elif rsi != pointer:
+        raise RuntimeError('incorrect guest function pointer')
+    if offset == first:
+        answer = int.from_bytes(((arg + 17) & mask).to_bytes(8, 'little'), 'big')
+    else:
+        answer = (arg + (9 if offset == 240 else 5)) & mask
+    if fp:
+        struct.pack_into('<Q', ram, 240, rbp)
+    if kind != 'TAIL_CALL':
+        answer = (answer + 7) & mask
+        if not fp:
+            struct.pack_into('<Q', ram, 240, arg)
+        if kind == 'SPILL':
+            struct.pack_into('<Q', ram, 232 if fp else 240, pointer)
+        slot = 216 if fp and kind == 'SPILL' else 232
+        continuation = (11, 18) if kind == 'SPILL' else (3, 6)
+        struct.pack_into('<Q', ram, slot, pc + continuation[fp])
+        if fp and offset != 240:
+            struct.pack_into('<Q', ram, slot-8, 0x60f0)
+    if (result[-256:] != ram or struct.unpack_from('<Q', result, 72)[0] != rbp or
+            struct.unpack_from('<Q', result, 8)[0] != ((answer << 7) & mask | answer >> 57)):
+        raise RuntimeError(f'callback {kind} RBP={fp}, target {pointer:#x} mismatch')
+
+
 def exercise_stack():
     ram_offset = STACK_FRAME - 256
 
@@ -688,6 +757,7 @@ def main():
     history += exercise_dispatch(images)
     history += exercise_dynamic(images)
     history += exercise_stack()
+    history += exercise_callbacks()
 
     # Reuse a compiled vector function after a cached load crossed the window.
     code = compile_reduction('sum', 'O2')

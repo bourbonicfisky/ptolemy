@@ -58,6 +58,11 @@ default abs
 %ifdef STACK
     ; Mirror the outer CALL slot on the native path before taking the frame.
     mov qword [0x60f8], stack_return
+%ifdef CALLBACK
+    ; Valid QEMU-only target outside the submitted image: LEA RAX,[RDI+9] / RET.
+    mov dword [0x90f0], 0x09478d48
+    mov byte [0x90f4], 0xc3
+%endif
 %endif
 %else
     mov r10d, 4
@@ -108,6 +113,13 @@ request:
     movzx eax, byte [r12+11]
 %ifdef STACK
     mov [frame+16], rax
+%ifdef CALLBACK
+    add rax, r13
+%ifdef POINTER_SLOT
+    mov [0x6000], rax
+    mov eax, 0x6000
+%endif
+%endif
 %endif
     mov [frame+56], rax
 %elifdef OPTIMIZED

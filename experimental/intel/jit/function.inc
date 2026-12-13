@@ -366,12 +366,48 @@ static unsigned budget(uint32_t *out, unsigned n) {
     return n;
 }
 
+// FF /2 and /4 use a 64-bit register or a checked memory operand. Read it
+// before CALL pushes the continuation, including for [rsp] addressing.
+static unsigned indirect_group(const uint8_t *p, unsigned i, unsigned end) {
+    if (i < end && (p[i] & 0xf0) == 0x40)
+        i++;
+    if (end-i < 2 || p[i] != 0xff)
+        return 0;
+    unsigned group = (p[i+1] >> 3) & 7;
+    return group == 2 || group == 4 ? group : 0;
+}
+
+static unsigned indirect_operand(const uint8_t *p, unsigned pc, unsigned end,
+                                 uint32_t *out, unsigned *words) {
+    unsigned i = pc, n = *words;
+    unsigned rex = p[i] == 0xff ? 0 : p[i++];
+    i++; // FF
+    unsigned m = p[i++], rm = (m & 7) | ((rex & 1) << 3);
+    if (m >= 192) {
+        if (!supported(rm))
+            return 0;
+        out[n++] = 0xaa0003ec | ((rm+1) << 16); // MOV X12,Xreg
+    } else if (rm == 4 && !(rex & 2) && i < end && p[i] == 0x24) {
+        i = local_access(p, i, end, pc, m, 0, 1, out, &n);
+    } else if (rm == 5 && (m >> 6) == 1 && i < end) {
+        n = frame_access(out, n, pc, (int8_t)p[i++], 0x8b, 0, 1);
+    } else {
+        Insn load = {.wide = 1, .needed = NZCV, .src = 12};
+        i = address(&load, rex, m, p, i, end);
+        if (!i)
+            return 0;
+        n += memory(&load, pc, out+n);
+    }
+    *words = n;
+    return i;
+}
+
 #define FIELD(member) ((offsetof(State, member) / 8) << 10)
 static unsigned emit_function(const uint8_t *p, unsigned len, uint32_t *out, int stack) {
     if (!len || len > MAX_FUNCTION)
         return 0;
-    unsigned continuations[MAX_FUNCTION/5], calls = 0;
-    unsigned offsets[MAX_FUNCTION+1] = {0};
+    unsigned continuations[MAX_FUNCTION/2], calls = 0, indirect = 0;
+    unsigned offsets[MAX_FUNCTION+2] = {0};
     struct Fixup { unsigned site, target, conditional; } branches[MAX_FUNCTION];
     unsigned count = 0, n = 0, returns = 0, end = len;
     out[n++] = 0xa9400801;
@@ -395,6 +431,7 @@ static unsigned emit_function(const uint8_t *p, unsigned len, uint32_t *out, int
         if (n > FUNCTION_WORDS - 40)
             return 0;
         unsigned pc = i, op = p[i];
+        unsigned group = stack ? indirect_group(p, i, end) : 0;
         offsets[i] = n;
         unsigned nop = nop_length(p+i, len-i);
         if (op == 0x66 && len-i >= 2 && p[i+1] == 0x90)
@@ -406,22 +443,34 @@ static unsigned emit_function(const uint8_t *p, unsigned len, uint32_t *out, int
             n = stack_pop(out, n, 12);
             out[n++] = 0xf900140c; // LEAVE restores RBP after resetting RSP
             i++;
-        } else if (stack && op == 0xe8) {
-            if (end-i <= 5)
-                return 0;
-            uint32_t disp = 0;
-            for (unsigned k = 0; k < 4; k++)
-                disp |= (uint32_t)p[i+1+k] << (8*k);
-            i += 5;
-            unsigned target = i + disp;
-            if (target >= end)
-                return 0;
-            // Charge all calls, including forward calls that return backwards.
+        } else if (stack && (op == 0xe8 || group)) {
+            unsigned target;
+            if (group) {
+                i = indirect_operand(p, pc, end, out, &n);
+                if (!i || (group == 2 && i == end))
+                    return 0;
+                out[n++] = 0xf940000e | FIELD(code_pc);
+                out[n++] = 0xcb0e018e; // SUB X14,X12,X14 (full guest offset)
+                target = len+1; // shared indirect dispatcher
+                indirect = 1;
+            } else {
+                if (end-i <= 5)
+                    return 0;
+                uint32_t disp = 0;
+                for (unsigned k = 0; k < 4; k++)
+                    disp |= (uint32_t)p[i+1+k] << (8*k);
+                i += 5;
+                target = i + disp;
+                if (target >= end)
+                    return 0;
+            }
             n = budget(out, n);
-            out[n++] = 0xf940000c | FIELD(code_pc);
-            out[n++] = 0x9100018c | (i << 10); // guest PC following CALL
-            n = stack_push(out, n, pc, 12, 1);
-            continuations[calls++] = i;
+            if (group != 4) {
+                out[n++] = 0xf940000c | FIELD(code_pc);
+                out[n++] = 0x9100018c | (i << 10);
+                n = stack_push(out, n, pc, 12, 1);
+                continuations[calls++] = i;
+            }
             branches[count++] = (struct Fixup){n, target, 0};
             out[n++] = 0x14000000;
         } else if (stack && ((op & 0xf0) == 0x50 ||
@@ -477,11 +526,25 @@ static unsigned emit_function(const uint8_t *p, unsigned len, uint32_t *out, int
             if (!i)
                 return 0;
         }
-        if (i > end || (i == end && op != 0xc3 && op != 0xeb))
+        if (i > end || (i == end && op != 0xc3 && op != 0xeb && group != 4))
             return 0;
     }
-    if (!returns || n + 2*calls + 32 > FUNCTION_WORDS)
+    if (!returns || n + 2*calls + 32 + (indirect ? 2*end+2 : 0) > FUNCTION_WORDS)
         return 0;
+    if (indirect) {
+        // Only decoded instruction starts have native labels. The register
+        // selects a direct branch and can never supply a host code pointer.
+        offsets[len+1] = n;
+        for (unsigned j = 0; j < end; j++) {
+            if (!offsets[j])
+                continue;
+            out[n++] = 0xd10001cd | (j << 10); // SUB X13,X14,#j
+            unsigned delta = offsets[j] - n;
+            out[n++] = 0xb400000d | ((delta & 0x7ffff) << 5); // CBZ X13
+        }
+        out[n++] = 0x12800000; // fall back on a missing target
+        out[n++] = 0xd65f03c0;
+    }
     offsets[len] = n;
     for (unsigned j = 0; j < count; j++) {
         struct Fixup b = branches[j];

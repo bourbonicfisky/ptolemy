@@ -157,7 +157,7 @@ PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin PT_JIT_CPU=apple-m1 sh test
 The script exits on the first failure. Check the final comparison counts,
 the per-guest continuation checks and the cache assertions separately.
 The Python reference and QEMU cases overlap. Do not sum them as independent
-tests. Each invocation also compares 359 cooperative continuations against
+tests. Each invocation also compares 399 cooperative continuations against
 QEMU-only controls. These use the same physical Mac for both build targets.
 
 ### How to read the measurements
@@ -306,7 +306,7 @@ The opt-in `--stack` worker extends the addressed request format with
 RBP after RDI. Both ends use a 400-byte frame and 144-byte register
 section in this mode. Other workers retain their existing layouts.
 Stack mode accepts
-direct near CALL rel32 within one 192-byte image, RET and 64-bit register
+direct near CALL rel32, indirect CALL and JMP within one 192-byte image, RET and 64-bit register
 PUSH/POP for the original eight GPRs plus RBP. Each call consumes one unit of the
 same execution budget as a backward branch. The decoder checks target
 boundaries. Returns select only known continuations using direct ARM64
@@ -317,8 +317,20 @@ its return address at 0x60f8, leaving 15 eight-byte slots from 0x6080
 through 0x60f7 for local returns and saved data. A bit per slot distinguishes
 the two. Popping a return address as data, returning through a pushed value
 or exceeding the window faults the request. The worker commits its private
-state only on balanced exit. Arbitrary RSP arithmetic, indirect calls and
+state only on balanced exit. Arbitrary RSP arithmetic and
 calls across images remain unsupported.
+
+For indirect CALL (FF /2) and JMP (FF /4), the worker reads a full guest
+address from a register or checked memory before changing RSP. A shared
+dispatcher compares the guest offset against decoded instruction starts
+and branches directly to matching ARM64 code. Unmatched targets fall back
+to QEMU with the original frame. Indirect jumps also consume branch fuel.
+
+`jit/callback.c` tests register, pointer-slot, tail and spilled callbacks
+with and without frame pointers. The guest changes targets between cache
+hits and tries a QEMU-only target before returning to local code.
+Cache tests cover 95 indirect call sites, truncated encodings, malformed
+destinations, stack-relative operands and rollback after faults.
 
 `jit/caller.c` exercises nested local functions sharing a callee at `-Oz`
 and `-O2`. The harness verifies the object bytes, symbols and Mach-O
