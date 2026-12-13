@@ -11,7 +11,7 @@ typedef struct { float x, y, z, r, g, b; } Vertex;
 typedef struct { Vertex v[VERTICES]; } Batch;
 _Static_assert(sizeof(Batch) == 864, "Unexpected vertex layout");
 
-static int transfer(int fd, void *buffer, size_t remaining, int writing) {
+static inline int transfer(int fd, void *buffer, size_t remaining, int writing) {
     char *p = buffer;
     while (remaining) {
         ssize_t n = writing ? send(fd, p, remaining, 0) : recv(fd, p, remaining, 0);

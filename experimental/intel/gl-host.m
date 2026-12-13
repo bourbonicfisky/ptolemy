@@ -1,7 +1,7 @@
 // A single local connection, fixed-size triangle lists, RGBA readback.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
-#include "gl-wire.h"
+#include "gl-runs.h"
 #include <arpa/inet.h>
 #include <math.h>
 #include <signal.h>
@@ -141,15 +141,27 @@ int main(int argc, char **argv) {
         int fd=accept(server,NULL,NULL);
         close(server);
         if (fd<0) return 1;
+        BOOL packed = argc >= 3 && !strcmp(argv[argc-2], "--packed");
+        static uint8_t payload[sizeof(uint32_t) + FRAME_BYTES];
+        unsigned long long sent = 0;
         unsigned frames=0;
         while (transfer(fd,&batch,sizeof(batch),0)) {
             @autoreleasepool {
-                if (!render(&batch,cpu) || !transfer(fd,pixels,sizeof(pixels),1)) return 1;
+                if (!render(&batch,cpu)) return 1;
+                if (packed) {
+                    uint32_t size = packFrame(payload + sizeof(uint32_t), (const uint8_t *)pixels);
+                    memcpy(payload, &size, sizeof(size));
+                    if (!transfer(fd, payload, sizeof(size) + size, 1)) return 1;
+                    sent += size + sizeof(size);
+                } else {
+                    if (!transfer(fd,pixels,sizeof(pixels),1)) return 1;
+                    sent += sizeof(pixels);
+                }
                 frames++;
             }
         }
         close(fd);
-        printf("Rendered %u guest batches\n",frames);
+        printf("Rendered %u guest batches, %llu response bytes\n", frames, sent);
         return frames ? 0 : 1;
     }
 }

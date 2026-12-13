@@ -30,6 +30,11 @@ directory = Path(sys.argv[1])
 (directory / 'guest.ram').write_bytes(bytes(4096) + b'\x00\x00\xff\x00' * (1024 * 768))
 PY
 PT_SHARED_TEST=1 PT_CHECK_RED=1 "$tmp/display" "$tmp"
+clang -Wall -Werror -O2 test-gl-runs.c -o "$tmp/gl-runs"
+"$tmp/gl-runs"
+clang -arch x86_64 -mmacosx-version-min=10.6 -dynamiclib -Wall -Werror -O2 -framework OpenGL \
+    -DPT_GL_PORT=50000 gl-library.c -o "$tmp/pt.dylib"
+otool -l "$tmp/pt.dylib" | grep -q 'sectname __interpose'
 clang -Wall -Werror -O2 -fobjc-arc -framework Metal -framework Foundation gl-host.m -o "$tmp/gl-host"
 "$tmp/gl-host" --reference
 python3 -B test-gl-wire.py "$tmp/gl-host"

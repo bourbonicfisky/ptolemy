@@ -5,8 +5,23 @@ import subprocess
 import sys
 
 
-def check(exe, invalid=False):
-    with subprocess.Popen([exe, '--reference', '--serve'], stdout=subprocess.PIPE, text=True) as host:
+def read_frame(stream, packed):
+    size = 480 * 360 * 4
+    if not packed:
+        return stream.read(size)
+    length, = struct.unpack('<I', stream.read(4))
+    assert 0 < length < size and length % 8 == 0
+    data = bytearray()
+    for count, color in struct.iter_unpack('<I4s', stream.read(length)):
+        assert 0 < count <= (size - len(data)) // 4
+        data.extend(color * count)
+    assert len(data) == size
+    return data
+
+
+def check(exe, invalid=False, packed=False):
+    args = [exe, '--reference'] + (['--packed'] if packed else []) + ['--serve']
+    with subprocess.Popen(args, stdout=subprocess.PIPE, text=True) as host:
         try:
             assert host.stdout.readline().startswith('PASS')
             port = int(host.stdout.readline().split()[1])
@@ -23,7 +38,7 @@ def check(exe, invalid=False):
                             batch = triangle + bytes(864 - len(triangle))
                             client.sendall(batch[:7])
                             client.sendall(batch[7:])
-                            pixels = stream.read(480 * 360 * 4)
+                            pixels = read_frame(stream, packed)
                             assert len(pixels) == 480 * 360 * 4
                             center = (180 * 480 + 240) * 4
                             assert pixels[center:center+4] == bytes(c * 255 for c in (*rgb, 1))
@@ -36,5 +51,6 @@ def check(exe, invalid=False):
 
 if __name__ == '__main__':
     check(sys.argv[1])
+    check(sys.argv[1], packed=True)
     check(sys.argv[1], invalid=True)
-    print('PASS: two host-rendered frames and rejection of nonfinite vertices')
+    print('PASS: raw and compressed host frames and rejection of nonfinite vertices')

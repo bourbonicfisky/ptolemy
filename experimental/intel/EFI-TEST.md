@@ -222,6 +222,50 @@ The Metal backend requires a GPU-visible host for shader compilation,
 depth testing and live validation. The preview renderer is separate.
 `PT_REQUIRE_METAL=1 sh test-utm.sh` requires both GPU tests to pass.
 
+### Separate guest OpenGL library
+
+Run the following from the host once the disposable installer is ready.
+The command prints a single line to run in the installer Terminal.
+
+```sh
+python3 test-gl-bridge.py --reference --guest --library
+```
+
+Omit `--reference` for the Metal backend on a GPU-visible Mac. The
+launcher builds a normal x86-64 cube without the bridge define. It
+delivers that executable and a separate dylib to /var/tmp. Only the
+sample invocation loads the library. Keep it scoped to this one test
+process. It does not modify the guest's frameworks or WindowServer.
+
+The library handles the cube's four immediate-mode calls and retains
+the vertices for local replay. It assumes a single GL context, one
+opaque flat-shaded six-quad draw, the demo's clear color, orthographic
+projection and a 480x360 viewport. Applications with other GL state,
+textures or additional entry points are outside this experiment. The
+window title reports the local GL context. Check the guest library's
+received frame count against the host count to verify offloading.
+
+Only library mode uses length-prefixed RGBA runs. Four-byte run counts
+and RGBA colors are little-endian. A 691200-byte payload is raw pixel
+data. The receiver rejects malformed or oversized runs. With no host,
+the demo uses local GL. A partial reply causes local replay of the
+interrupted draw and disables offloading for the rest of the process.
+
+Retail DVD results using the CPU reference, with the demo's event waits
+enabled and a 20-second guest clock interval per run:
+
+| Run | Guest frames | Host frames | Response bytes |
+| --- | ---: | ---: | ---: |
+| Original executable and separate library | 160 | 160 | 879016 |
+| Host unavailable | 349 | 0 | 0 |
+| Interrupted during frame 11 | 339 | 10 | 56528 plus partial reply |
+| Packaged launcher with library | 159 | 159 | 879124 |
+
+The first run used the same executable from the prior local GL test.
+The compressed responses saved 99.2% compared with shipping 160 full
+frames. This ratio depends on the scene. The host path was slower than
+local rendering. These results do not establish GPU acceleration.
+
 ## Direct display and Metal
 
 ```sh
