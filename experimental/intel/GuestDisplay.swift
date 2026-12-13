@@ -33,6 +33,29 @@ final class SharedFrame {
     }
 }
 
+private func scaledFrame(_ image: CIImage, size: CGSize) -> CIImage {
+    let transform = CGAffineTransform(scaleX: size.width / image.extent.width,
+                                      y: size.height / image.extent.height)
+    return image.clampedToExtent().transformed(by: transform)
+}
+
+// Use opaque BGRX guest pixels with a zero padding byte, just like SharedFrame.
+private func calibrationImage() -> CGImage? {
+    let red: [UInt8] = [0, 0, 255, 0]
+    let blue: [UInt8] = [255, 0, 0, 0]
+    let row = red + red + blue + blue
+    guard let provider = CGDataProvider(data: Data(row + row) as CFData) else { return nil }
+    let info = CGBitmapInfo.byteOrder32Little.union(CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue))
+    return CGImage(width: 4, height: 2, bitsPerComponent: 8, bitsPerPixel: 32,
+                   bytesPerRow: 16, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                   bitmapInfo: info, provider: provider, decode: nil,
+                   shouldInterpolate: true, intent: .defaultIntent)
+}
+
+private func calibrated(_ bytes: [UInt8]) -> Bool {
+    Array(bytes[0..<4]) == [0, 0, 255, 255] && Array(bytes[60..<64]) == [255, 0, 0, 255]
+}
+
 final class MetalDisplay {
     let surface = CAMetalLayer()
     private let queue: MTLCommandQueue
@@ -53,8 +76,7 @@ final class MetalDisplay {
 
     func render(_ image: CIImage, to texture: MTLTexture, using command: MTLCommandBuffer) {
         let size = CGSize(width: texture.width, height: texture.height)
-        let scaled = image.clampedToExtent().transformed(by: CGAffineTransform(scaleX: size.width / image.extent.width,
-                                                            y: size.height / image.extent.height))
+        let scaled = scaledFrame(image, size: size)
         context.render(scaled, to: texture, commandBuffer: command,
                        bounds: CGRect(origin: .zero, size: size), colorSpace: color)
     }
@@ -75,19 +97,19 @@ final class MetalDisplay {
     }
 
     func check() -> Bool {
-        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 8, height: 8, mipmapped: false)
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 16, height: 8, mipmapped: false)
         desc.storageMode = .shared
         desc.usage = [.shaderRead, .shaderWrite, .renderTarget]
         guard let texture = queue.device.makeTexture(descriptor: desc),
               let command = queue.makeCommandBuffer() else { return false }
-        let image = CIImage(color: .red).cropped(to: CGRect(x: 0, y: 0, width: 2, height: 2))
-        render(image, to: texture, using: command)
+        guard let image = calibrationImage() else { return false }
+        render(CIImage(cgImage: image), to: texture, using: command)
         command.commit()
         command.waitUntilCompleted()
         guard command.status == .completed else { return false }
-        var pixel = [UInt8](repeating: 0, count: 4)
-        texture.getBytes(&pixel, bytesPerRow: 4, from: MTLRegionMake2D(4, 4, 1, 1), mipmapLevel: 0)
-        return pixel == [0, 0, 255, 255]
+        var row = [UInt8](repeating: 0, count: 64)
+        texture.getBytes(&row, bytesPerRow: 64, from: MTLRegionMake2D(0, 4, 16, 1), mipmapLevel: 0)
+        return calibrated(row)
     }
 }
 
@@ -214,6 +236,19 @@ let url = URL(fileURLWithPath: CommandLine.arguments[1])
 if ProcessInfo.processInfo.environment["PT_FRAME_TEST"] == "1" {
     guard let image = frame(try Data(contentsOf: url)) else { exit(1) }
     print("\(image.width)x\(image.height)")
+    exit(0)
+}
+if CommandLine.arguments[1] == "--reference-test" {
+    let info = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+    guard let image = calibrationImage(),
+          let context = CGContext(data: nil, width: 16, height: 8, bitsPerComponent: 8,
+                                  bytesPerRow: 64, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: info) else { exit(1) }
+    context.draw(image, in: CGRect(x: 0, y: 0, width: 16, height: 8))
+    guard let data = context.data else { exit(1) }
+    let row = UnsafeRawBufferPointer(start: data.advanced(by: 4 * 64), count: 64)
+    guard calibrated(Array(row)) else { print("Reference readback failed", Array(row)); exit(1) }
+    print("PASS: Core Graphics reference for scaling and BGRA channel order")
     exit(0)
 }
 if CommandLine.arguments[1] == "--metal-test" {

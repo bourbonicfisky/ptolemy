@@ -39,7 +39,9 @@ PT_NETWORK=isolated enables Intel Ethernet with private DHCP. The
 default is no NIC. PT_VIDEO=ramfb enables a verified shared framebuffer
 at 1024x768 and tries Metal for host presentation. Guest drawing remains
 software-rendered. See [EFI-TEST.md](EFI-TEST.md) for the isolated echo test,
-outbound NAT and GPU verification.
+outbound NAT and GPU verification. The retail installer ran a visible
+OpenGL 2.1 cube through Apple Software Renderer. Run `sh test-guest-gl.sh`
+to check a new guest driver for Quartz Extreme and accelerated pixel formats.
 
 Installation targets are
 opt-in through PT_NEW_DISK_GIB or PT_TARGET. Boot a previously installed

@@ -15,10 +15,12 @@ clang utm-main.c "$frameworks/qemu-x86_64-softmmu.framework/qemu-x86_64-softmmu"
 "$QEMU" --version
 python3 probe.py
 python3 -B test-hardware.py
+if [ "${PT_TEST_NAT:-0}" = 1 ]; then python3 -B test-nat.py; fi
 clang -O2 -Wall -Werror test_display.c -o "$tmp/test-display"
 "$tmp/test-display"
 swiftc -O -module-cache-path "$tmp/swift-cache" GuestDisplay.swift -o "$tmp/display"
 "$tmp/display" --geometry-test
+"$tmp/display" --reference-test
 python3 -B -m unittest test_kernel_probe test_devices
 python3 - "$tmp" <<'PY'
 from pathlib import Path

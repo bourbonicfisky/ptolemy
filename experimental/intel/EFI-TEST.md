@@ -92,7 +92,7 @@ or network traffic.
 card, `isolated` for QEMU's restricted IPv4 user network and private DHCP,
 or `nat` to allow outbound connections including access to the local network.
 No mode configures a bridge or forwards a host port. Keep old guests isolated
-unless you specifically need outbound access. NAT has no live internet test.
+unless you specifically need outbound access. See the NAT test below for the scope of verification.
 
 ```sh
 PT_NETWORK=isolated PT_NET_TEST=1 PT_OBSERVE_SECONDS=180 sh boot-snow.sh "/path/to/installer.dmg"
@@ -106,6 +106,53 @@ echo request from 10.0.2.99. Passing requires a reply from the guest with
 the same random payload and a valid ICMP checksum. No packet capture is saved.
 This checks the guest IP stack through the emulated 82545EM. It does not
 exercise DNS, TCP, TLS or the public internet.
+
+### NAT regression and guest OpenGL
+
+```sh
+PT_TEST_NAT=1 sh test-utm.sh
+```
+
+The optional diskless iPXE test enables the same NAT backend and 82545EM
+as the launcher. It fetches an HTTP script from a temporary loopback
+listener through 10.0.2.2, then requests a new random URL supplied only
+in the response. This verifies TCP in both directions without public DNS
+or an external server. No guest disk or host port forwarding is involved.
+
+To test a real Snow Leopard GUI session, boot the read-only retail DVD
+without PT_TARGET or PT_NEW_DISK_GIB. Use the existing local SMC setup.
+An outbound-enabled guest can reach host services and the LAN.
+
+```sh
+PT_NETWORK=nat PT_WINDOW=1 PT_RAM_MB=2048 PT_OSK_FILE="/path/to/local-file" sh boot-snow.sh "/path/to/installer.dmg"
+```
+
+After selecting a language, open Utilities → Terminal in the installer.
+On the host, run `sh test-guest-gl.sh`. It builds two x86-64 executables
+with a Snow Leopard entry point, opens one temporary loopback socket per
+executable and prints the corresponding guest commands. Run each printed
+command in the guest Terminal. The installer has a writable RAM volume at
+/var/tmp. The sender only serves the compiled probes. Each connection has
+a four-minute acceptance deadline. To build without listening, use
+`sh build-guest-gl.sh`. The printed directory contains both executables.
+
+* guest-gl queries CGDisplayUsesOpenGLAcceleration and accelerated CGL
+  pixel formats. It also draws an offscreen triangle and checks a red
+  interior pixel and a blue background pixel. A rendering pass alone
+  makes no assertion about hardware acceleration.
+* guest-window displays a rotating, depth-tested cube for 20 seconds.
+  Its title identifies the renderer. The frame counter records buffer
+  submissions and includes intentional event waits. It is not a benchmark.
+
+The retail 10.6 installer with standard VGA received both binaries over
+NAT. Apple Software Renderer reported OpenGL 2.1. The triangle passed
+and the cube was visible. Quartz Extreme returned 0 and CGL reported
+zero accelerated pixel formats. A separate diskless check of UTM QEMU
+10.0.2's vmware-svga register 17 returned 0x000000e3, without the
+SVGA_CAP_3D bit (0x4000). Neither display provides guest 3D acceleration.
+The guest reported 10.0.2.3 as its resolver. A public hostname failed
+to resolve in both the guest and host test environment. Public internet
+access remains unverified.
 
 ## Direct display and Metal
 
@@ -128,7 +175,9 @@ The direct preview attempts host Metal scaling and presentation. Set
 `PT_METAL=0` for AppKit or `PT_METAL=1` to try Metal with the standard VGA
 preview. A failed offscreen texture readback or missing device selects
 AppKit. The test suite skips unavailable devices unless `PT_REQUIRE_METAL=1`
-is set. The Metal check renders to a texture and reads back a BGRA pixel.
+is set. The Core Graphics reference and Metal test use the same red and blue
+BGRX swatches with zero padding. The Metal test scales them into a 16x8
+texture and checks BGRA values at both ends of a row.
 It does not test a visible window. Guest drawing is still software-based.
 Snow Leopard has no accelerated graphics driver for this framebuffer.
 Quartz Extreme, guest Core Image acceleration and guest OpenGL acceleration

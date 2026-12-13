@@ -39,10 +39,51 @@ def check_networks(work, data):
     print('PASS: paused QEMU network configurations')
 
 
+def check_svga(work, data):
+    """Read the virtual adapter's SVGA_REG_CAPABILITIES in a diskless VM."""
+    args = [os.environ['QEMU'], '-L', str(data), '-machine', 'q35,accel=tcg',
+            '-display', 'none', '-nic', 'none', '-vga', 'none',
+            '-device', 'vmware-svga,id=svga', '-qmp', 'stdio']
+    with subprocess.Popen(args, cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as guest:
+        try:
+            monitor = probe['Monitor'](guest)
+            deadline = time.monotonic() + 10
+            while True:
+                buses = monitor.command('query-pci')
+                card = next(d for bus in buses for d in bus['devices'] if d['qdev_id'] == 'svga')
+                port = next(r['address'] for r in card['regions'] if r['bar'] == 0 and r['type'] == 'io')
+                if 0 < port < 65535:
+                    break
+                if time.monotonic() > deadline:
+                    raise RuntimeError('Firmware did not assign SVGA I/O ports')
+                time.sleep(0.1)
+            monitor.command('stop')
+
+            def hmp(command):
+                return monitor.command('human-monitor-command', **{'command-line': command})
+
+            if hmp(f'o /w {port} 17').strip():
+                raise RuntimeError('Could not select SVGA capabilities register')
+            reply = hmp(f'i /w {port+1}')
+            if not reply.startswith('portl['):
+                raise RuntimeError(reply)
+            caps = int(reply.split('=')[1], 16)
+            if caps in (0, 0xffffffff):
+                raise RuntimeError('No valid SVGA capabilities')
+            print(f'VMware SVGA capabilities {caps:#010x}, SVGA_CAP_3D={bool(caps & 0x4000)}')
+            monitor.command('quit')
+            if guest.wait(timeout=5):
+                raise RuntimeError('QEMU shutdown failed')
+        finally:
+            if guest.poll() is None:
+                guest.kill()
+
+
 def main():
     work = require_nonboot(Path(os.environ['QEMU']).parent)
     data = Path(os.environ['QEMU_DATA'])
     check_networks(work, data)
+    check_svga(work, data)
     shutil.copyfile(data / 'edk2-i386-vars.fd', work / 'vars.fd')
     args = [os.environ['QEMU'], '-L', os.environ['QEMU_DATA'],
             '-machine', 'q35,accel=tcg', '-cpu', 'core2duo', '-smp', '2',
