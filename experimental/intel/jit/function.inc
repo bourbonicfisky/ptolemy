@@ -154,6 +154,12 @@ static unsigned function_scalar(const uint8_t *p, unsigned i, unsigned len,
     unsigned reg = group | ((rex & 4) << 1), rm = (m & 7) | ((rex & 1) << 3);
     unsigned n = *words, lhs = rm+1, rhs = reg+1, dst = lhs;
     unsigned wide = (rex & 8) ? 0x80000000u : 0;
+    // MOV r64,RSP exposes the guest address, never a pointer into State.
+    if (stack && wide && op == 0x89 && m >= 192 && reg == 4 && supported(rm)) {
+        out[n++] = 0x914018a0 | dst; // ADD Xdst,X5,#6,LSL #12
+        *words = n;
+        return i;
+    }
     if (stack && rex == 0x48 && op == 0x83 && (m == 0xec || m == 0xc4)) {
         if (i == len || !p[i] || p[i] > 120 || p[i] % 8)
             return 0;
@@ -179,6 +185,17 @@ static unsigned function_scalar(const uint8_t *p, unsigned i, unsigned len,
         }
         if (!i)
             return 0;
+        if (stack && op == 0x89 && !local && m < 64 && (m & 7) != 4) {
+            // Clang -Oz copies RSP into a GPR before storing a local.
+            // Permit [base] only when it still names the top data slot.
+            n = check_slots(out, n, pc, 1, 0);
+            out[n++] = 0xd140180d | (load.base << 5);
+            out[n++] = 0xcb0501ad; // SUB X13,X13,X5
+            n = stack_guard(out, n, 0xb400006d, pc);
+            out[n++] = 0xf82569e0 | (reg+1);
+            *words = n;
+            return i;
+        }
         lhs = dst = reg+1;
         rhs = 12;
         if (op == 0x8d) {

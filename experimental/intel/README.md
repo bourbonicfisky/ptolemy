@@ -157,7 +157,7 @@ PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin PT_JIT_CPU=apple-m1 sh test
 The script exits on the first failure. Check the final comparison counts,
 the per-guest continuation checks and the cache assertions separately.
 The Python reference and QEMU cases overlap. Do not sum them as independent
-tests. Each invocation also compares 307 cooperative continuations against
+tests. Each invocation also compares 315 cooperative continuations against
 QEMU-only controls. These use the same physical Mac for both build targets.
 
 ### How to read the measurements
@@ -344,6 +344,13 @@ can use the part of the x86-64 red zone within the same bounded window.
 `jit/redzone.c` uses adjacent 32-bit locations below RSP. The suite
 compares both fixtures with QEMU and checks 1,440 combinations of
 allocation size, offset and width against an independent Python model.
+
+`jit/byref.c` passes a local variable to another function by address.
+Copying RSP to a modeled register produces a guest address. A 64-bit
+store through a plain base register in stack mode must point exactly
+at the current top data slot. Tests try each byte address in the window,
+a stale pointer after another push and a pointer to the outer return PC.
+The callee reads its argument through the existing checked RAM path.
 
 ### Result-driven calls
 

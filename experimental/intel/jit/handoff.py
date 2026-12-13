@@ -458,6 +458,19 @@ def compile_locals(mode):
     return link_caller('locals.c', text, mode == 'O2', symbols, {19: '_mix'})
 
 
+def compile_byref(mode):
+    if mode == 'Oz':
+        text = bytes.fromhex('50 4883c705 4889e0 488938 4889c7 e800000000 4883c007 59 c3')
+        site = 15
+    else:
+        text = bytes.fromhex('50 4883c705 48893c24 4889e7 e800000000 4883c007 59 c3 '
+                             '660f1f840000000000')
+        site = 13
+    symbols = {'_caller': 0, '_combine': len(text)}
+    text += bytes.fromhex('488b07 480fc8 c3')
+    return link_caller('byref.c', text, mode == 'O2', symbols, {site: '_combine'}), site + 4
+
+
 def compile_array_caller(mode):
     # Reuse the independently verified sum body from the leaf suite.
     text = bytes.fromhex('50 e800000000 480fc8 4883c007 59 c3')
@@ -530,6 +543,20 @@ def exercise_stack():
             if (result[RAM_OFFSET:] != ram or
                     struct.unpack_from('<Q', result, 8)[0] != ((answer << 7) & mask | answer >> 57)):
                 raise RuntimeError('local spill, return PC or reload mismatch')
+        history += routes
+
+        code, continuation = compile_byref(mode)
+        frames, routes = run(f'{mode} local by reference', code, 'CQHH')
+        for initial, result in frames:
+            arg = struct.unpack_from('<Q', initial, 64)[0]
+            saved = (arg + 5) & mask
+            answer = (int.from_bytes(saved.to_bytes(8, 'little'), 'big') + 7) & mask
+            ram = bytearray(initial[RAM_OFFSET:])
+            struct.pack_into('<QQ', ram, 232, 0x9000 + continuation, saved)
+            if (result[RAM_OFFSET:] != ram or struct.unpack_from('<Q', result, 64)[0] != 0x60f0
+                    or struct.unpack_from('<QQ', result, 8) !=
+                    (((answer << 7) & mask | answer >> 57), saved)):
+                raise RuntimeError('stack pointer, saved local or callee load mismatch')
         history += routes
 
         counts = (16, 4, 13, 1)

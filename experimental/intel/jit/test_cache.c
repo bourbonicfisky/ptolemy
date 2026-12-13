@@ -391,6 +391,27 @@ static void stack_locals(Cache *c) {
     assert(stack_run_at(c, pc, fractional, sizeof fractional, &s, &flags) < 0);
     assert(flags == 0xad7 && !memcmp(&s, &original, sizeof s));
 
+    // A stale copy of RSP must not address an older slot after another PUSH.
+    const uint8_t stale[] = {0x50,0x48,0x89,0xe0,0x51,0x48,0x89,0x38,0x59,0x58,0xc3};
+    assert(stack_run_at(c, pc, stale, sizeof stale, &s, &flags) == 6);
+    const uint8_t alias_pc[] = {0x48,0x89,0xe0,0x48,0x89,0x38,0xc3};
+    assert(stack_run_at(c, pc, alias_pc, sizeof alias_pc, &s, &flags) == 4);
+    const uint8_t indirect[] = {0x50,0x48,0x89,0x38,0x59,0xc3};
+    for (unsigned i = 0; i < RAM_SIZE; i++) {
+        State trial = s;
+        trial.gpr[0] = 0x6000 + i;
+        trial.gpr[7] = UINT64_C(0xdeadbeef12345678);
+        State before = trial;
+        int status = stack_run_at(c, pc, indirect, sizeof indirect, &trial, &flags);
+        if (i == 240) {
+            assert(status == 0 && trial.gpr[1] == trial.gpr[7]);
+        } else {
+            assert(status == 2 && !memcmp(&trial, &before, sizeof trial));
+        }
+        assert(flags == 0xad7);
+    }
+    assert(!memcmp(&s, &original, sizeof s));
+
     // POP preserves the SUB flags. 0x60f8 - 16 = 0x60e8 (even parity).
     const uint8_t sub[] = {0x48,0x83,0xec,16,0x58,0x59,0xc3};
     assert(!stack_run_at(c, pc, sub, sizeof sub, &s, &flags));
