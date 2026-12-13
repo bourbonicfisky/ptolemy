@@ -714,6 +714,86 @@ static void batch_equivalence(Cache *c) {
     puts("");
 }
 
+typedef struct {
+    Cache *cache;
+    unsigned interval, polls, stop;
+    uint64_t invalidate;
+} PollTest;
+
+static int poll_test(void *opaque, unsigned done) {
+    PollTest *p = opaque;
+    assert(done == p->interval * p->polls);
+    p->polls++;
+    if (done < p->stop)
+        return 0;
+    if (!p->invalidate)
+        return 1;
+    function_invalidate(p->cache, p->invalidate, 1);
+    return 0;
+}
+
+static void slice_boundaries(Cache *c) {
+    uint64_t pc = UINT64_C(0xffffffff00009000);
+    Image images[] = {
+        {pc, 4, {0x41,0xff,0xd0,0xc3}},
+        {pc+256, 5, {0x48,0x83,0xc0,7,0xc3}},
+    };
+    State initial = seed;
+    initial.gpr[8] = pc+256;
+    initial.gpr[0] = UINT64_MAX-450;
+    uint64_t flags = 0xad7;
+    unsigned done;
+    for (unsigned q = 1; q <= MAX_BATCH; q++) {
+        State full = initial;
+        uint64_t f = flags;
+        assert(!linked_slice(c, images, 2, pc, 193, q, NULL, NULL, &done, &full, &f));
+        assert(done == 193 && full.gpr[0] == initial.gpr[0]+7*193);
+        for (unsigned stop = 0; stop < 193; stop += q) {
+            State s = initial;
+            uint64_t sf = flags;
+            PollTest event = {c, q, 0, stop, 0};
+            assert(!linked_slice(c, images, 2, pc, 193, q, poll_test, &event, &done, &s, &sf));
+            assert(done == stop && s.gpr[0] == initial.gpr[0]+7*stop);
+            unsigned left = 193-done;
+            assert(!linked_slice(c, NULL, 0, pc, left, q, NULL, NULL, &done, &s, &sf));
+            assert(done == left && sf == f && !memcmp(&s, &full, sizeof s));
+        }
+    }
+    for (unsigned stop = 0; stop <= 128; stop += 64) {
+        State s = initial;
+        uint64_t sf = flags;
+        PollTest event = {c, 64, 0, stop, pc+258};
+        assert(linked_slice(c, images, 2, pc, 193, 64, poll_test, &event, &done, &s, &sf) < 0);
+        assert(done == stop && s.gpr[0] == initial.gpr[0]+7*stop);
+        assert(linked_resume(c, pc, &s, &sf) < 0);
+        images[1].code[3] = 9;
+        assert(!linked_slice(c, images, 2, pc, 193-stop, 64, NULL, NULL, &done, &s, &sf));
+        assert(done == 193-stop && s.gpr[0] == initial.gpr[0]+7*stop+9*(193-stop));
+        images[1].code[3] = 7;
+    }
+
+    // Mutate stack and flags before a failed load. Check rollback against
+    // one-call execution at every boundary across two full quanta.
+    Image load = {pc, 14, {0x50,0x48,0x83,0xc0,7,0x4c,0x8b,3,0x48,0x8d,0x5b,1,0x59,0xc3}};
+    for (unsigned stop = 0; stop <= 129; stop++) {
+        State s = initial;
+        s.gpr[3] = 0x60f9-stop;
+        State expected = s;
+        uint64_t sf = flags, ef = flags;
+        assert(linked_slice(c, &load, 1, pc, 130, 64, NULL, NULL, &done, &s, &sf) == 6);
+        assert(done == stop);
+        for (unsigned j = 0; j < stop; j++)
+            assert(!linked_resume(c, pc, &expected, &ef));
+        assert(sf == ef && !memcmp(&s, &expected, sizeof s));
+    }
+    State saved = initial;
+    assert(!linked_slice(c, NULL, 0, pc, 0, 1, NULL, NULL, &done, &initial, &flags));
+    assert(!done);
+    assert(linked_slice(c, NULL, 0, pc, 1, 0, NULL, NULL, &done, &initial, &flags) < 0);
+    assert(linked_slice(c, NULL, 0, pc, 1, 65, NULL, NULL, &done, &initial, &flags) < 0);
+    assert(!done && flags == 0xad7 && !memcmp(&initial, &saved, sizeof initial));
+}
+
 int main(void) {
     function_addresses();
     puts("PASS: 64-bit guest PCs, function LRU and selective invalidation");
@@ -738,6 +818,8 @@ int main(void) {
     puts("PASS: indirect calls, target validation, rollback and tail-loop budget");
     measure(c);
     measure_linked(c);
+    slice_boundaries(c);
+    puts("PASS: slice yields, invalidation, replacement and 130 fault boundaries");
     batch_equivalence(c);
     puts("PASS: 16384 batch comparisons with carry-dependent nested calls");
     cache_destroy(c);

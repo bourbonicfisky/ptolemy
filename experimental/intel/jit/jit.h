@@ -80,3 +80,11 @@ int linked_resume(Cache *, uint64_t pc, State *, uint64_t *flags);
 enum { MAX_BATCH = 64 };
 int linked_batch(Cache *, const Image *, unsigned count, uint64_t pc,
                  unsigned limit, unsigned *done, State *, uint64_t *flags);
+
+// Execute repeated calls in-process, with a bounded interval between host
+// polls. A nonzero poll result yields before the next group. On return,
+// done counts committed calls, including on a fault or voluntary yield.
+typedef int (*LinkedPoll)(void *context, unsigned done);
+int linked_slice(Cache *, const Image *, unsigned count, uint64_t pc,
+                 unsigned limit, unsigned quantum, LinkedPoll, void *context,
+                 unsigned *done, State *, uint64_t *flags);

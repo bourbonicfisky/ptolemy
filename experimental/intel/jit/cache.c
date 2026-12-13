@@ -486,3 +486,29 @@ int linked_batch(Cache *c, const Image *images, unsigned count, uint64_t pc,
         *flags = export_flags(s, *flags);
     return status;
 }
+
+int linked_slice(Cache *c, const Image *images, unsigned count, uint64_t pc,
+                 unsigned limit, unsigned quantum, LinkedPoll poll, void *context,
+                 unsigned *done, State *s, uint64_t *flags) {
+    *done = 0;
+    if (!quantum || quantum > MAX_BATCH)
+        return -1;
+    // Publish once before polling so an immediate invalidation or yield
+    // cannot accidentally revive a previous directory on resume.
+    if (limit && count && install_linked(c, images, count, pc) < 0)
+        return -1;
+    while (*done < limit) {
+        if (poll && poll(context, *done))
+            break;
+        unsigned step = limit - *done;
+        if (step > quantum)
+            step = quantum;
+        unsigned completed;
+        // Re-resolve after the poll, which may have invalidated a slot.
+        int status = linked_batch(c, NULL, 0, pc, step, &completed, s, flags);
+        *done += completed;
+        if (status)
+            return status;
+    }
+    return 0;
+}
