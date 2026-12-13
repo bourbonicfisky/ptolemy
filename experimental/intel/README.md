@@ -157,7 +157,7 @@ PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin PT_JIT_CPU=apple-m1 sh test
 The script exits on the first failure. Check the final comparison counts,
 the per-guest continuation checks and the cache assertions separately.
 The Python reference and QEMU cases overlap. Do not sum them as independent
-tests. Each invocation also compares 287 cooperative continuations against
+tests. Each invocation also compares 295 cooperative continuations against
 QEMU-only controls. These use the same physical Mac for both build targets.
 
 ### How to read the measurements
@@ -324,6 +324,13 @@ stack words against Python and the complete frames against QEMU. Recursive
 calls exercise overflow, QEMU fallback and reuse of the same cached code.
 `jit/test_stack.py` checks 512 cold and cached frames at eight nesting
 depths, including return addresses above 4 GiB.
+
+`jit/array_caller.c` calls a separate sum function, byte-swaps its result
+and adds seven. The size-optimized build uses the scalar sum. The default
+`-O2` build calls the vectorized sum, including its scalar remainder loop.
+Both use the first 128 bytes of the RAM window for the input array and the
+upper half for the stack. QEMU and Python check lengths 16, 4, 13 and 1.
+The guest makes one handoff for the entire caller and callee.
 
 ### Result-driven calls
 

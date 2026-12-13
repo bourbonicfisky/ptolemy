@@ -93,12 +93,15 @@ request:
     movzx ecx, byte [r12+10]
     rep movsb
 %ifdef STACK
+%ifndef REDUCE
     mov rax, [frame+8]
     mov [frame+64], rax
-    movzx eax, byte [r12+11]
-    mov [frame+16], rax
+%endif
 %endif
     movzx eax, byte [r12+11]
+%ifdef STACK
+    mov [frame+16], rax
+%endif
     mov [frame+56], rax
 %elifdef OPTIMIZED
     movzx eax, byte [counts+r10-1]

@@ -442,14 +442,29 @@ def compile_caller(mode):
     if optimized:
         text += bytes.fromhex('0f1f840000000000')
     text += bytes.fromhex('50 e800000000 4883c003 59 c3')
+    symbols = {'_caller': 0, '_mix': mix, '_wrap': wrap}
+    sites = {2: '_wrap', 10: '_mix', wrap+2: '_mix'}
+    return link_caller('caller.c', text, optimized, symbols, sites), wrap
+
+
+def compile_array_caller(mode):
+    # Reuse the independently verified sum body from the leaf suite.
+    text = bytes.fromhex('50 e800000000 480fc8 4883c007 59 c3')
+    if mode == 'O2':
+        text += b'\x90'
+    symbols = {'_caller': 0, '_sum': len(text)}
+    text += compile_reduction('sum', mode)
+    return link_caller('array_caller.c', text, mode == 'O2', symbols, {2: '_sum'})
+
+
+def link_caller(source, text, optimized, expected_symbols, sites):
     expected = hashlib.sha256(text).hexdigest() if optimized else text.hex()
-    code = bytearray(compile_text('caller.c', [], expected, optimized=optimized))
+    code = bytearray(compile_text(source, [], expected, optimized=optimized))
     reloc = subprocess.check_output(['otool', '-rv', 'leaf.o'], text=True)
     symbols = subprocess.check_output(['nm', '-n', 'leaf.o'], text=True)
     offsets = {row[2]: int(row[0], 16) for row in map(str.split, symbols.splitlines())}
-    if offsets != {'_caller': 0, '_mix': mix, '_wrap': wrap}:
+    if offsets != expected_symbols:
         raise RuntimeError('unexpected caller symbol table')
-    sites = {2: '_wrap', 10: '_mix', wrap+2: '_mix'}
     for row in reloc.splitlines()[3:]:
         fields = row.split()
         site = int(fields[0], 16)
@@ -459,16 +474,17 @@ def compile_caller(mode):
         struct.pack_into('<i', code, site, offsets[fields[-1]] - site - 4)
     if sites:
         raise RuntimeError('missing local branch relocation')
-    return bytes(code), wrap
+    return bytes(code)
 
 
 def exercise_stack():
-    def run(name, code, expected, counts=(1, 1, 1, 1)):
+    def run(name, code, expected, counts=(1, 1, 1, 1), array=False):
         pc = 0x9000
         Path('images.bin').write_bytes(code)
         Path('schedule.bin').write_bytes(b''.join(
             struct.pack('<QHBB', pc, 0, len(code), count) for count in counts))
-        return exercise(name, [(pc, code)] * 4, ['-DDISPATCH', '-DSTACK'], expected)
+        options = ['-DDISPATCH', '-DSTACK'] + (['-DREDUCE'] if array else [])
+        return exercise(name, [(pc, code)] * 4, options, expected)
 
     mask = (1 << 64) - 1
 
@@ -491,6 +507,23 @@ def exercise_stack():
             struct.pack_into('<4Q', ram, 216, 0x9000 + wrap + 6, arg, 0x9000 + 14, arg)
             if result[RAM_OFFSET:] != ram:
                 raise RuntimeError('incorrect stack contents after return')
+        history += routes
+
+        counts = (16, 4, 13, 1)
+        frames, routes = run(f'{mode} array caller', compile_array_caller(mode),
+                             'CQHH', counts, array=True)
+        for count, (initial, result) in zip(counts, frames):
+            seed = struct.unpack_from('<Q', initial, 24)[0]
+            total = (seed + sum(struct.unpack_from('<16Q', initial, RAM_OFFSET)[:count])) & mask
+            answer = (int.from_bytes(total.to_bytes(8, 'little'), 'big') + 7) & mask
+            saved = struct.unpack_from('<Q', initial, 8)[0]
+            ram = bytearray(initial[RAM_OFFSET:])
+            struct.pack_into('<QQ', ram, 232, 0x9006, saved)
+            if (struct.unpack_from('<QQ', initial, 56) != (count, 0x6000)
+                    or result[RAM_OFFSET:] != ram
+                    or struct.unpack_from('<QQ', result, 8) !=
+                    (((answer << 7) & mask | answer >> 57), saved)):
+                raise RuntimeError('array caller state mismatch')
         history += routes
 
     # DEC RCX / JZ done / CALL self / ADD RAX,1 / done: RET.
