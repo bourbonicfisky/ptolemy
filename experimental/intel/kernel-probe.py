@@ -139,6 +139,10 @@ def send_input(monitor, line):
         monitor.command('input-send-event', events=events)
 
 
+def screen_options():
+    return {'device': 'rv530'} if os.environ.get('PT_RV_BOOT') == '1' else {}
+
+
 class Display:
     def __init__(self, work):
         self.stage = work / 'update.ppm'
@@ -160,7 +164,7 @@ class Display:
                 continue
             send_input(monitor, line)
         if not (self.frame.parent / 'offset').exists() and not self.frame.exists():
-            monitor.command('screendump', filename=str(self.stage.absolute()))
+            monitor.command('screendump', filename=str(self.stage.absolute()), **screen_options())
             self.stage.replace(self.frame)
 
     def close(self):
@@ -256,6 +260,12 @@ def main(args):
             if peer:
                 peer.child.close()
             monitor = Monitor(guest)
+            if os.environ.get('PT_TRACE_X1600') == '1':
+                cards = [d for bus in monitor.command('query-pci') for d in bus['devices']
+                         if d['id']['vendor'] == 0x1002 and d['id']['device'] == 0x71c5]
+                if len(cards) != 1:
+                    raise RuntimeError('Expected one X1600 diagnostic device')
+                print('Diagnostic X1600 at PCI slot', cards[0]['slot'], flush=True)
             if preview:
                 display = Display(work)
             deadline = time.monotonic() + 90
@@ -315,7 +325,7 @@ def main(args):
                     time.sleep(1 if started else 0.25)
             if screenshot and guest.poll() is None:
                 capture = work / 'screen.ppm'
-                monitor.command('screendump', filename=str(capture.absolute()))
+                monitor.command('screendump', filename=str(capture.absolute()), **screen_options())
                 with open(screenshot, 'xb') as output:
                     output.write(capture.read_bytes())
         except (EOFError, BrokenPipeError):

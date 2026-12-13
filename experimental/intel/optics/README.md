@@ -31,7 +31,7 @@ The build runs the CPU reference test automatically. The combined suite
 uses the private executable only for the PCI tests when PT_OPTICS_QEMU
 is set. NAT continues to run on the UTM adapter.
 
-* The three-sector x86 program discovers 1002:4e44 and reads the
+* The four-sector x86 program discovers 1002:4e44 and reads the
   firmware-assigned BARs through PCI configuration ports. It checks
   VRAM aliasing across both 64 MiB apertures in BAR0, subword writes,
   and the configuration mirror in the 64 KiB register window in BAR2.
@@ -45,7 +45,7 @@ is set. NAT continues to run on the UTM adapter.
   independent geometric reference, then resets the VM and repeats.
   OPTICS_2D_CONTRACT=1 selects the fill byte order used by this guest.
 
-Use only this trusted image and one card. The adapter snapshots the
+Use only trusted images and one card. The R300 adapter snapshots the
 first 64 KiB via PCI DMA on ring submission and writes completions back
 through PCI. It assumes synchronous execution and a fixed 640×480
 scanout. It has no option ROM, legacy VGA decode or migration support.
@@ -93,11 +93,70 @@ OpenGL bundles contain i386 and x86_64 slices. The DVD has no exact
 accelerator match for the Optics R300 ID 1002:4e44. These findings
 describe the installer extensions, not every later system update.
 
-The X1600 is the first candidate. The current test still sends R300
-commands. Changing an ID alone would leave X1600 register, memory,
-display and shader behavior unimplemented. The PCI probe covers
-transport for the R300 test image. Next trace the X1600 driver's
-initialization requirements before adding a separate device profile.
-Keep the existing Snow Leopard boot display until that works.
-Verify accelerated CGL context creation and CGDisplayUsesOpenGLAcceleration
-inside Snow Leopard before claiming guest OpenGL acceleration or Quartz Extreme.
+The private executable also registers `pt-optics-x1600-trace`. This
+experimental PCIe device exposes RV530 indexed registers and a 512 MiB
+aperture with 4 KiB page tables in VRAM. The adapter fetches guest pages
+on demand, discards cached mappings on the next submission and writes
+completions back over PCI. Use the dedicated Q35 configuration with
+2 GiB of low RAM. The device has no option ROM or migration support.
+
+Run these tests from experimental/intel with PT_OPTICS_QEMU set as above.
+
+```sh
+python3 -B test-optics-pci.py "$PT_OPTICS_QEMU" --x1600
+python3 -B test-optics-pci.py "$PT_OPTICS_QEMU" --primary
+python3 -B test-optics-pci.py "$PT_OPTICS_QEMU" --check-permissions
+```
+
+The first test submits the R300 workload through RV530 page tables
+and checks every pixel. The second checks panel power transitions,
+1024×768 scanout, virtual raster timing, vertical blank interrupt
+delivery and acknowledgement, a framebuffer flip and a clipped ARGB
+cursor blended over blue. The third test denies read access to the ring
+and write access to the fence in separate boots. It checks that both
+fault at the expected GPU address and neither completes a writeback.
+All three repeat after reset. Add `--metal` to
+exercise the Metal backend. A missing device returns 77.
+
+### Read-only retail installer
+
+Use the normal installer prerequisites and OSK input. Store logs on the
+external VM volume. The diagnostic configuration rejects installed disks,
+previously built installed EFI drivers and new disk requests.
+
+```sh
+export PT_TRACE_X1600=1 PT_RAM_MB=2048 PT_OBSERVE_SECONDS=240
+export PT_GPU_DISC=1
+sh boot-snow.sh "$INSTALLER" > "$LOGDIR/secondary.log" 2>&1
+python3 optics/check-boot.py "$LOGDIR/secondary.log"
+PT_RV_BOOT=1 sh boot-snow.sh "$INSTALLER" > "$LOGDIR/primary.log" 2>&1
+python3 optics/check-boot.py --primary "$LOGDIR/primary.log"
+```
+
+The secondary configuration retains standard VGA. PT_RV_BOOT redirects
+the EFI framebuffer to slot 3 and supplies a preferred 1024×768 EDID.
+The primary check requires an attached AppleDisplay, matching firmware
+and kernel framebuffer addresses, ring activity and WindowServer with
+fontd in the last sample. ReportCrash can run during normal installation.
+A Darwin mount alone says nothing about the GUI.
+
+With standard VGA and the secondary ATI device, the retail installer
+reaches the language chooser. The ATI driver submits commands and
+completes writebacks. Keep the CPU aperture little-endian from reset.
+Snow Leopard populates page tables before programming SURFACE_CNTL. The
+primary display still fails during WindowServer startup. CoreGraphics
+reports zero bits per pixel in bestBackingSize while creating the menu
+bar. The guest has yet to submit a verified accelerated draw. The R300
+shader tests do not establish RV530 shader compatibility.
+
+### Guest rendering checks
+
+PT_GPU_DISC adds a second read-only ISO. In the installer Terminal run
+`/Volumes/PTGPU/guest-gl` for the baseline and `/Volumes/PTGPU/guest-gpu`
+for the strict check. The latter requires Quartz Extreme on the main
+display, an accelerated CGL pixel format with recovery disabled, a red
+OpenGL rectangle and cyan output from Core Image CIColorInvert. Both
+readbacks check all 1024 pixels. A software renderer cannot satisfy the
+CGL requirement. To verify host GPU execution, repeat with PT_RV_METAL=1
+and correlate guest results with Metal draw activity. A hardware CGL
+context alone cannot prove where every filter ran.

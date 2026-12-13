@@ -30,9 +30,11 @@ mkdir "$tmp/build"
 (
     cd "$tmp/build"
     "$src/configure" --target-list=x86_64-softmmu --without-default-features \
-        --enable-tcg --enable-pixman --disable-debug-info --disable-werror --disable-docs \
-        --python="$tmp/venv/bin/python"
+        --enable-vvfat --enable-dmg --enable-bzip2 --enable-tcg --enable-pixman --disable-debug-info --disable-werror --disable-docs \
+        --python="$tmp/venv/bin/python" || exit 1
     ninja -j8 qemu-system-x86_64
 ) > "$out/build.log" 2>&1 || { tail -30 "$out/build.log" >&2; exit 1; }
 cp "$tmp/build/qemu-system-x86_64" "$out/qemu-system-x86_64"
 python3 -B test-optics-pci.py "$out/qemu-system-x86_64"
+python3 -B test-optics-pci.py "$out/qemu-system-x86_64" --x1600
+python3 -B test-optics-pci.py "$out/qemu-system-x86_64" --primary

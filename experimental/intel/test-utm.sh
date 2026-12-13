@@ -17,7 +17,15 @@ python3 probe.py
 python3 -B test-optics.py
 if [ -n "${PT_OPTICS_QEMU:-}" ]; then
     python3 -B test-optics-pci.py "$PT_OPTICS_QEMU" --data "$QEMU_DATA"
+    python3 -B test-optics-pci.py "$PT_OPTICS_QEMU" --data "$QEMU_DATA" --x1600
+    python3 -B test-optics-pci.py "$PT_OPTICS_QEMU" --data "$QEMU_DATA" --check-permissions
+    python3 -B test-optics-pci.py "$PT_OPTICS_QEMU" --data "$QEMU_DATA" --primary
 fi
+clang -O2 -Wall -Werror -Wno-unused-function optics/test-efi-x1600.c -o "$tmp/test-efi-x1600"
+"$tmp/test-efi-x1600"
+clang -arch x86_64 -mmacosx-version-min=10.6 -nostdlib -Wl,-e,_start -Wl,-no_pie \
+    -Wall -Werror -O2 -lSystem -framework Cocoa -framework OpenGL -lobjc \
+    guest-gpu.m guest-start.s -o "$tmp/guest-gpu"
 python3 -B test-hardware.py
 if [ "${PT_TEST_NAT:-0}" = 1 ]; then python3 -B test-nat.py; fi
 clang -O2 -Wall -Werror test_display.c -o "$tmp/test-display"
@@ -26,7 +34,7 @@ swiftc -O -module-cache-path "$tmp/swift-cache" GuestDisplay.swift -o "$tmp/disp
 "$tmp/display" --geometry-test
 "$tmp/display" --reference-test
 python3 -B test-gl-overlay.py "$tmp/display"
-python3 -B -m unittest test_kernel_probe test_devices test_guest_web test_gl_parity
+python3 -B -m unittest test_optics_boot test_kernel_probe test_devices test_guest_web test_gl_parity
 python3 - "$tmp" <<'PY'
 from pathlib import Path
 import sys
@@ -62,6 +70,7 @@ check_metal "$tmp/display" --metal-test
 check_metal python3 -B test-optics.py --metal
 if [ -n "${PT_OPTICS_QEMU:-}" ]; then
     check_metal python3 -B test-optics-pci.py "$PT_OPTICS_QEMU" --data "$QEMU_DATA" --metal
+    check_metal python3 -B test-optics-pci.py "$PT_OPTICS_QEMU" --data "$QEMU_DATA" --primary --metal
 fi
 check_metal python3 -B test-gl-overlay.py "$tmp/display" --metal
 if "$tmp/gl-host"; then

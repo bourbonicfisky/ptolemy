@@ -4,6 +4,19 @@ bits 16
 org 0x7c00
 %define gart 0x40000000
 %define fb 0x8000
+%ifdef X1600
+%define card_id 0x71c51002
+%define ring_pa 0x19000
+%define fence_pa 0x2a000
+%macro pcie_write 2
+    mov dword [esi+0x30], %1
+    mov dword [esi+0x34], %2
+%endmacro
+%else
+%define card_id 0x4e441002
+%define ring_pa 0x9000
+%define fence_pa 0xa000
+%endif
     cli
     xor ax, ax
     mov ds, ax
@@ -12,7 +25,7 @@ org 0x7c00
     mov sp, 0x7000
     sti
     mov bx, 0x7e00
-    mov ax, 0x0202
+    mov ax, 0x0203
     mov cx, 2
     xor dh, dh
     int 0x13
@@ -58,7 +71,7 @@ start:
 .search:
     select 0
     in eax, dx
-    cmp eax, 0x4e441002
+    cmp eax, card_id
     je .found
     add ebp, 0x800
     cmp ebp, 0x80010000
@@ -106,9 +119,14 @@ irq_setup:
     ret
 irq_handler:
     push eax
+%ifdef RV_BOOT
+    test dword [esi+0x7edc], 16
+    jnz blank_irq
+%endif
     test dword [esi+0x44], 1<<25
     jz fail
     mov dword [esi+0x44], 1<<25
+irq_done:
     inc dword [irq_count]
     mov al, 0x20
     out 0xa0, al
@@ -116,10 +134,35 @@ irq_handler:
     pop eax
     iretd
 irq_count: dd 0
+%ifdef X1600
+check_identity:
+    mov bl, 'X'
+    select 0x34
+    in al, dx
+    cmp al, 0x80
+    jne fail
+    select 0x80
+    in al, dx
+    cmp al, 0x10
+    jne fail
+    check [esi+8], 0
+    mov dword [esi+8], 0x34
+    check [esi+12], 0x71c5
+    mov byte [esi+8], 0xb4
+    mov dword [esi+12], 0
+    cmp word [esi+12], 0x71c5
+    jne fail
+    mov dword [esi+8], 0
+    check [esi+12], 0
+    ret
+%endif
 times 510-($-$$) db 0
 dw 0xaa55
 mapped:
-    check [esi+0xf00], 0x4e441002
+    check [esi+0xf00], card_id
+%ifdef X1600
+    call check_identity
+%endif
     ; PCI config mirror must follow the actual firmware BAR assignments.
     mov eax, [esi+0xf10]
     and eax, -16
@@ -131,7 +174,12 @@ mapped:
     check [esi+0x710], 0
     check [esi+0x15e0], 0
     check [esi+0x108], 64<<20
+%ifdef X1600
+    ; ATI builds the GART before its first SURFACE_CNTL write.
+    check [esi+0xb00], 0
+%else
     mov dword [esi+0xb00], 0
+%endif
     mov bl, 'V'
     mov dword [edi+fb], 0x12345678
     check [edi+fb+(64<<20)], 0x12345678
@@ -167,18 +215,48 @@ mapped:
     push edi
     push esi
     mov esi, packet
-    mov edi, 0x9000
+    mov edi, ring_pa
     mov ecx, (end_packet-packet)/4
     rep movsd
     pop esi
     pop edi
-    mov dword [0x8000], 0x9000
-    mov dword [0x8004], 0xa000
-    mov dword [0xa000], 0
-    mov dword [esi+0xab0], 0x8000
+    mov dword [fence_pa], 0
+%ifdef X1600
+    ; Driver-format PCIe PTEs in VRAM. Neither page is in the low DMA snapshot.
+%ifdef RV_BOOT
+    ; The ATI driver leaves per-page checks disabled (0x47) and uses
+    ; a write-marked page as an indirect command buffer.
+    mov dword [edi+0x3b80000], (ring_pa >> 8) | 4
+%elifdef DENY_RING
+    mov dword [edi+0x3b80000], (ring_pa >> 8) | 4
+%else
+    mov dword [edi+0x3b80000], (ring_pa >> 8) | 8
+%endif
+%ifdef DENY_FENCE
+    mov dword [edi+0x3b80004], (fence_pa >> 8) | 8
+%else
+    mov dword [edi+0x3b80004], (fence_pa >> 8) | 4
+%endif
+    pcie_write 0x13, 0x3b80000
+    pcie_write 0x14, gart
+    pcie_write 0x16, gart+8192
+%ifdef RV_BOOT
+    pcie_write 0x10, 0x147
+    pcie_write 0x10, 0x47
+%else
+    pcie_write 0x10, 0x167
+    pcie_write 0x10, 0x67
+%endif
+    mov dword [esi+0x30], 0x13
+    check [esi+0x34], 0x3b80000
+%else
+    mov dword [0xb000], ring_pa
+    mov dword [0xb004], fence_pa
+    mov dword [esi+0xab0], 0xb000
     mov dword [esi+0x1dc], gart
     mov dword [esi+0x1e0], gart+8191
     mov dword [esi+0x1d0], 1
+%endif
     mov dword [esi+0x774], gart+4096
     mov dword [esi+0x770], 1
     mov dword [esi+0x700], gart
@@ -188,22 +266,83 @@ mapped:
     mov ax, 2
     out dx, ax
     mov dword [esi+0x714], (end_packet-packet)/4
-    check [0xa000], 0
+    check [fence_pa], 0
     check [esi+0x710], 0
     mov ax, 6
     out dx, ax
     mov bl, 'F'
     mov dword [esi+0x714], (end_packet-packet)/4
-    check [0xa000], 0x1234abcd
+    check [fence_pa], 0x1234abcd
     check [esi+0x710], (end_packet-packet)/4
     mov bl, 'C'
     check [edi+fb+4*(640*3+2)], 0xff1a334d
     check [edi+fb+4*(640*21+21)], 0xffbf0040
+%ifdef RV_BOOT
+    mov bl, 'P'
+    check [esi+0x7af4], 0x10
+    mov dword [esi+0x7af0], 0x11
+    check [esi+0x7af4], 0x1f
+    mov dword [esi+0x7af0], 1
+    check [esi+0x7af4], 0x10
+    ; Switch to the same linear framebuffer selected by our EFI driver.
+    lea eax, [edi+fb]
+    mov [esi+0x6110], eax
+    mov dword [esi+0x6120], 1024
+    mov dword [esi+0x6104], 2
+    mov dword [esi+0x6100], 1
+    mov dword [esi+0x6080], 1
+    ; Flip away from the drawn surface, then composite a clipped cursor.
+    lea eax, [edi+0x500000]
+    mov [esi+0x6110], eax
+    mov dword [esi+0x6104], 0x100002
+    mov dword [edi+0x500000+4*(1024*767+1023)], 0xff192aff
+    lea eax, [edi+0x400000]
+    mov dword [eax], 0xffff0000
+    mov dword [eax+4*(64+1)], 0x80008000
+    mov dword [edi+0x500000], 0xff0000ff
+    mov [esi+0x6408], eax
+    mov dword [esi+0x6410], 0x3f003f
+    mov dword [esi+0x6414], 0
+    mov dword [esi+0x6418], 0x10001
+    mov dword [esi+0x6400], 0x301
+    mov bl, 'T'
+    mov eax, [esi+0x60a4]
+    mov ecx, 2000000
+.frame:
+    cmp [esi+0x60a4], eax
+    jne .advanced
+    loop .frame
+    jmp fail
+.advanced:
+    mov bl, 'L'
+    mov dword [irq_count], 0
+    mov dword [esi+0x6540], 1
+    mov ecx, 2000000
+    sti
+.blank:
+    mov eax, [esi+0x60a4]
+    cmp dword [irq_count], 0
+    jne .done
+    loop .blank
+.done:
+    cli
+    check [irq_count], 1
+    test dword [esi+0x7edc], 16
+    jnz fail
+%endif
     mov bl, 'K'
 fail:
     mov al, bl
     out 0xe9, al
     hlt
-times 1024-($-$$) db 0
-%include "packet.inc"
+%ifdef RV_BOOT
+blank_irq:
+    test dword [esi+0x44], 1
+    jz fail
+    mov dword [esi+0x6540], 0
+    mov dword [esi+0x6534], 16
+    jmp irq_done
+%endif
 times 1536-($-$$) db 0
+%include "packet.inc"
+times 2048-($-$$) db 0

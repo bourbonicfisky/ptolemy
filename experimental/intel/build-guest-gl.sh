@@ -13,5 +13,6 @@ build_guest() {
     otool -l "$work/$name" | grep -q LC_UNIXTHREAD
 }
 build_guest guest-gl -framework OpenGL guest-gl.c
+build_guest guest-gpu -framework Cocoa -framework OpenGL -lobjc guest-gpu.m
 build_guest guest-window -framework Cocoa -framework OpenGL -lobjc guest-window.m
 echo "$work"

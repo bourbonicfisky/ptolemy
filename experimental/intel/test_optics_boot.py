@@ -1,0 +1,56 @@
+"""Reject partial X1600 boots, even when Darwin got to launchd."""
+from pathlib import Path
+import runpy
+import unittest
+
+check = runpy.run_path(str(Path(__file__).parent / 'optics/check-boot.py'))['check']
+
+BOOT = """Diagnostic X1600 at PCI slot 3
+EFI: RV530 display properties delivered
+EFI: Optics boot framebuffer selected
+S18@3/ATI1600Controller
+S18@3/ATIRadeonX1000
+S18@3/ATY,Wormy@0/ATIFramebuffer
+S18@3/ATY,Wormy@1/ATIFramebuffer
+S18@3/ATY,Wormy@0/ATY_Wormy/display0/AppleDisplay
+pt-x1600 2 W 6110 4 c0008000
+Framebuffer base=0xc0008000 stride=4096 size=1024x768 depth=32
+pt-x1600 17 R 000c 4 000071c5
+pt-x1600 747 W 0714 4 00000008
+pt-ring packets=6 writes=3 draws=0 blits=0 refused=0 faults=0 last=00000000 opcode=0 failed=0
+Startup processes observed: LCA, ReportCrash, WindowServer
+Startup processes observed: LCA, WindowServer, fontd
+PASS: Darwin mounted disk0s3 and started launchd.
+"""
+
+
+class OpticsBootTests(unittest.TestCase):
+    def test_primary(self):
+        self.assertTrue(check(BOOT, True))
+        other = BOOT.replace('base=0xc0008000', 'base=0xc8000000')
+        self.assertTrue(check(other))
+        with self.assertRaisesRegex(ValueError, 'framebuffer mismatch'):
+            check(other, True)
+
+    def test_primary_startup(self):
+        with self.assertRaisesRegex(ValueError, 'AppleDisplay'):
+            check(BOOT.replace('AppleDisplay', 'missing'), True)
+        with self.assertRaisesRegex(ValueError, 'GUI startup incomplete'):
+            check(BOOT + 'Startup processes observed: LCA, ReportCrash, WindowServer', True)
+
+    def test_display_failure(self):
+        self.assertFalse(check(BOOT + 'set_display_mode_and_vram failed'))
+        self.assertFalse(check(BOOT + 'getPixelInformation() result:E00002C2'))
+
+    def test_missing_evidence(self):
+        for marker in ('ATIRadeonX1000', 'ATI1600Controller', 'Wormy@0', 'Wormy@1',
+                       '000071c5', '00000008', 'pt-ring'):
+            with self.subTest(marker=marker), self.assertRaises(ValueError):
+                check(BOOT.replace(marker, 'missing'))
+
+    def test_device_failures(self):
+        with self.assertRaises(ValueError):
+            check(BOOT + 'panic(cpu 1')
+        for marker in ('faults', 'refused', 'failed'):
+            with self.subTest(marker=marker), self.assertRaises(ValueError):
+                check(BOOT.replace(marker + '=0', marker + '=1'))

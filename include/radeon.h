@@ -37,6 +37,9 @@ typedef struct {
      * then take the device lock themselves, and irq/ram_written may be called from that thread. Zero: the CP runs on
      * the caller (deterministic directed tests and trace replay). */
     int cp_thread;
+    /* Optional synchronous PCIe aperture. Return 0 outside, -1 on fault,
+     * 1 for a mapped 4 KiB page in ram. Called under the frontend lock. */
+    int (*pcie_page)(void *, const uint8_t *vram, size_t bytes, uint64_t gpu, int write, uint64_t *offset);
 } PtRadeonConfig;
 typedef struct {
     void *metal_buffer;

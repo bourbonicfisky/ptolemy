@@ -724,8 +724,21 @@ static uint8_t *ram_at(PtRadeon *d, uint64_t pa, size_t n) {
 }
 /* Translates a GPU address to guest memory: inside the frame-buffer window it is VRAM, inside the AGP window it
  * goes through the GART table to guest RAM. */
-static int translate(PtRadeon *d, uint64_t gpu, Span *s) {
+static int translate(PtRadeon *d, uint64_t gpu, int write, Span *s) {
     uint64_t base, len;
+    if (d->config.pcie_page) {
+        uint64_t offset;
+        int mapped = d->config.pcie_page(d->config.map_opaque, d->vram, d->vram_bytes, gpu, write, &offset);
+        if (mapped) {
+            if (mapped < 0 || (offset & 4095))
+                return 0;
+            uint8_t *page = ram_at(d, offset, 4096);
+            if (!page)
+                return 0;
+            *s = (Span){page + (gpu & 4095), 4096 - (gpu & 4095), 1};
+            return 1;
+        }
+    }
     if (window(d->reg[MC_FB_LOCATION / 4], &base, &len) && gpu >= base && gpu - base < len) {
         uint64_t off = gpu - base;
         if (off >= d->vram_bytes)
@@ -780,7 +793,7 @@ static int gpu_copy(PtRadeon *d, uint64_t gpu, void *buf, size_t n, int write) {
     if (write)
         for (size_t done = 0; done < n;) {
             Span span;
-            if (!translate(d, gpu + done, &span) || !span.n) {
+            if (!translate(d, gpu + done, 1, &span) || !span.n) {
                 d->stats.translate_faults++;
                 d->stats.last_fault_address = (uint32_t)(gpu + done);
                 return 0;
@@ -791,7 +804,7 @@ static int gpu_copy(PtRadeon *d, uint64_t gpu, void *buf, size_t n, int write) {
     uint8_t *b = buf;
     while (n) {
         Span s;
-        if (!translate(d, gpu, &s)) {
+        if (!translate(d, gpu, write, &s)) {
             d->stats.translate_faults++;
             d->stats.last_fault_address = (uint32_t)gpu;
             return 0;
@@ -834,7 +847,7 @@ static void writeback(PtRadeon *d, uint32_t gpu, uint32_t value) {
     if (!gpu_copy(d, gpu, b, 4, 1))
         return;
     d->stats.writebacks++;
-    if (wb_hook && translate(d, gpu, &s))
+    if (wb_hook && translate(d, gpu, 1, &s))
         wb_hook(wb_opaque, s.ram ? (uint64_t)(s.p - d->config.ram.bytes) : UINT64_MAX, value);
 }
 
@@ -2047,6 +2060,9 @@ static uint32_t reg_read_value(PtRadeon *d, uint32_t a) {
                        ? reg_read_value(d, d->reg[MM_INDEX / 4] & ~3u)
                        : 0;
     case CLOCK_CNTL_DATA:
+        /* Snow Leopard chooses RV530 pipe setup via this indexed ID. */
+        if ((d->reg[CLOCK_CNTL_INDEX / 4] & 63) == 0x34 && rd32le(d->pci) == 0x71c51002)
+            return 0x71c5;
         return d->pll[d->reg[CLOCK_CNTL_INDEX / 4] & 63];
     case CONFIG_MEMSIZE:
         return (uint32_t)(d->vram_bytes -
@@ -2620,7 +2636,7 @@ static void defer_completion(PtRadeon *d, uint32_t a, uint32_t v) { /* capacity 
         uint64_t gpu = (uint64_t)d->reg[SCRATCH_ADDR / 4] + a - SCRATCH_REG0;
         for (size_t left = 4; left;) {
             Span s;
-            if (!translate(d, gpu, &s) || !s.n) {
+            if (!translate(d, gpu, 1, &s) || !s.n) {
                 failed(d, "completion write-back mapping");
                 return;
             }
@@ -2649,7 +2665,7 @@ static int defer_query(PtRadeon *d, uint32_t address, uint32_t query) {
     uint64_t gpu = address & ~3u;
     for (size_t left = 4; left;) {
         Span s;
-        if (!translate(d, gpu, &s) || !s.n)
+        if (!translate(d, gpu, 1, &s) || !s.n)
             return 1;
         if (s.n > left)
             s.n = left;

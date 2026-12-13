@@ -58,7 +58,11 @@ command processor from a disposable x86 boot program. It tests shared
 memory, 2D fills, blend state and shader execution independently of the
 OpenGL demo. A separate QEMU build also runs the commands through a
 PCI device with interrupt delivery, DMA and full scanout verification.
-Snow Leopard still uses its previous display device.
+Snow Leopard keeps the standard display by default. The optional
+[RV530 installer experiment](optics/README.md#snow-leopard-driver-target)
+can start the ATI controller, accelerator and framebuffer services. The
+primary ATI display still crashes WindowServer during menu bar creation.
+Guest hardware OpenGL, Quartz Extreme and Core Image remain unverified.
 
 The [web proxy and graphics bridge tests](EFI-TEST.md#public-web-access-through-the-host)
 cover public GET requests through a host proxy and a cube that sends OpenGL

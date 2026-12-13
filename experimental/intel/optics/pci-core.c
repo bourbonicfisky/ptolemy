@@ -2,6 +2,8 @@
 // Keep the Optics and QEMU type namespaces in separate translation units.
 #include "frontend.h"
 #include "pci-core.h"
+#include <stdio.h>
+#include <inttypes.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -26,11 +28,11 @@ int pt_optics_drain(PtRadeon *card)
     return 0;
 }
 
-PtRadeon *pt_optics_new(int metal, uint8_t *ram, void *opaque, void (*irq)(void *, int),
+PtRadeon *pt_optics_new(int metal, uint8_t *ram, size_t bytes, PtPage page, void *opaque, void (*irq)(void *, int),
                         void (*written)(void *, uint64_t, size_t))
 {
     PtRadeonConfig config = {
-        .ram = {ram, PT_DMA_BYTES, NULL}, .width = PT_WIDTH, .height = PT_HEIGHT, .vram_mb = 64,
+        .pcie_page = page, .ram = {ram, bytes, NULL}, .width = PT_WIDTH, .height = PT_HEIGHT, .vram_mb = 64,
         .irq = irq, .irq_opaque = opaque, .ram_written = written, .map_opaque = opaque
     };
     static const OpticsExecutor reference = {.draw = optics_draw_reference};
@@ -44,10 +46,22 @@ void pt_optics_config(PtRadeon *card, const uint8_t *pci)
     pt_radeon_config(card, pci, NULL);
 }
 
-int pt_optics_scan(PtRadeon *card, uint8_t *out)
+int pt_optics_scan(PtRadeon *card, uint8_t *out, unsigned width, unsigned height)
 {
     uint32_t w, h, bpp, line;
-    size_t size = PT_WIDTH * PT_HEIGHT * 4;
+    size_t size = width * height * 4;
     return optics_frontend_scanout(card, out, size, &w, &h, &bpp, &line) == size &&
-           w == PT_WIDTH && h == PT_HEIGHT && bpp == 32 && line == PT_WIDTH * 4;
+           w == width && h == height && bpp == 32 && line == width * 4;
+}
+
+void pt_optics_report(PtRadeon *card)
+{
+    OpticsFrontendStats s;
+    optics_frontend_stats(card, &s);
+    fprintf(stderr, "pt-ring packets=%" PRIu64 " writes=%" PRIu64 " draws=%" PRIu64
+            " blits=%" PRIu64 " refused=%" PRIu64 " faults=%" PRIu64
+            " last=%08x opcode=%x failed=%d\n",
+            s.packets, s.writebacks, s.draws, s.blits,
+            s.packets_refused + s.draws_refused + s.blits_refused,
+            s.translate_faults, s.last_fault_address, s.last_refused_opcode, s.failed);
 }

@@ -1,5 +1,8 @@
 // Minimal console control for Apple's EFI loader in a disposable OVMF guest.
 #include "clock.h"
+#ifdef PT_X1600
+#include "optics/efi-x1600.h"
+#endif
 #include "display-mode.h"
 static Guid control = {0xf42f7782,
                        0x012e,
@@ -54,6 +57,9 @@ static void attach_display(Services *bs, void *out) {
     logline("GOP fallback 1024x768\n");
   else
     logline("GOP requested mode unavailable\n");
+#ifdef PT_RV_BOOT
+  rvDisplay(g);
+#endif
 }
 U mount_disc(Services *bs);
 U entry(void *image, void *table) {
@@ -76,6 +82,10 @@ U entry(void *image, void *table) {
     return (1ULL << 63) | 3;
   if (locate(&hubGuid, 0, &found) && install(&image, &hubGuid, 0, &hub))
     logline("Data Hub unavailable\n");
+#ifdef PT_X1600
+  if (!locate(&propertiesGuid, 0, &found) || install(&image, &propertiesGuid, 0, &propertyApi))
+    logline("EFI: RV530 property installation failed\n");
+#endif
   // Remain resident while ConsoleControl points into this image.
   if (mount_disc((Services *)bs))
     logline("HFS+ mount failed\n");

@@ -13,7 +13,7 @@ here = Path(__file__).resolve().parent
 Monitor = runpy.run_path(str(here / 'kernel-probe.py'))['Monitor']
 
 
-def expected():
+def expected(primary=False):
     pixels = bytearray(640 * 480 * 3)
     for y in range(3, 7):
         pixels[(y*640+2)*3:(y*640+7)*3] = bytes.fromhex('1a334d') * 5
@@ -24,12 +24,26 @@ def expected():
                 if (x + .5)/width + (y + .5)/height < 1:
                     offset = 3*((y+left)*640 + x+left)
                     pixels[offset:offset+3] = bytes.fromhex(color)
+    if primary:
+        # The new surface has a half-green cursor over blue at the origin.
+        pixels = bytearray(3 * 1024 * 768)
+        pixels[:3] = bytes.fromhex('00807f')
+        pixels[-3:] = bytes.fromhex('192aff')
+        return b'P6\n1024 768\n255\n' + pixels
     return b'P6\n640 480\n255\n' + pixels
 
 
-def run(work, exe, data, metal=False):
+def run(work, exe, data, metal=False, x1600=False, primary=False, deny=None):
+    x1600 = x1600 or primary
+    device = 'pt-optics-x1600-trace' if x1600 else 'pt-optics'
+    device_id = 0x71c5 if x1600 else 0x4e44
     disk = work / 'pci.img'
-    subprocess.run(['nasm', '-f', 'bin', '-I', str(here/'optics') + '/',
+    defines = ['-DX1600'] if x1600 else []
+    if deny:
+        defines.append('-DDENY_' + deny.upper())
+    if primary:
+        defines.append('-DRV_BOOT')
+    subprocess.run(['nasm', *defines, '-f', 'bin', '-I', str(here/'optics') + '/',
                     here/'optics/pci.asm', '-o', disk], check=True)
     with disk.open('ab') as f:
         f.truncate(1024 * 1024)
@@ -39,7 +53,7 @@ def run(work, exe, data, metal=False):
     env.pop('PT_RADEON_ID', None)
     args = [exe, '-L', data, '-machine', 'q35,accel=tcg', '-cpu', 'core2duo',
             '-m', '64', '-nodefaults', '-display', 'none', '-nic', 'none',
-            '-device', "pt-optics,addr=05.0,metal=" + ("on" if metal else "off"), '-debugcon', 'file:status',
+            '-device', device + ",addr=05.0,metal=" + ("on" if metal else "off"), '-debugcon', 'file:status',
             '-drive', 'if=ide,format=raw,file=pci.img,snapshot=on', '-qmp', 'stdio']
     log = work / 'device.log'
     with log.open('wb') as stderr, subprocess.Popen(
@@ -55,10 +69,20 @@ def run(work, exe, data, metal=False):
                         raise RuntimeError(f'No PCI result on boot {boot}')
                     time.sleep(.04)
                 status = report.read_bytes()
+                if deny:
+                    address = '40000000' if deny == 'ring' else '40001000'
+                    # Device statistics accumulate across system resets.
+                    fault = f'faults={boot} last={address}'
+                    reports = [line for line in log.read_text().splitlines() if line.startswith('pt-ring ')]
+                    if (status != b'F' * boot or len(reports) != boot or fault not in reports[-1]
+                            or ' writes=0 ' not in reports[-1]):
+                        raise RuntimeError(f'Expected blocked {deny} DMA at {address}, got {status!r}')
+                    print(f'PASS: PCI boot {boot}, rejected {deny} DMA at {address}')
+                    continue
                 if status != b'K' * boot:
                     raise RuntimeError(f'PCI guest failed on boot {boot}: {status!r} (see pci.asm)')
                 cards = [d for bus in monitor.command('query-pci') for d in bus['devices']
-                         if d['id']['vendor'] == 0x1002 and d['id']['device'] == 0x4e44]
+                         if d['id']['vendor'] == 0x1002 and d['id']['device'] == device_id]
                 if len(cards) != 1:
                     raise RuntimeError(f'Expected one Optics card, got {cards}')
                 bars = {r['bar']: r['size'] for r in cards[0]['regions'] if r['address'] > 0}
@@ -66,9 +90,9 @@ def run(work, exe, data, metal=False):
                     raise RuntimeError(f'Incorrect PCI mapping: {bars}')
                 dump = work / f'boot-{boot}.ppm'
                 monitor.command('screendump', filename=str(dump))
-                if dump.read_bytes() != expected():
+                if dump.read_bytes() != expected(primary):
                     raise RuntimeError(f'QEMU scanout mismatch on boot {boot}')
-                print(f'PASS: PCI boot {boot}, BAR0/2, INTx handler, DMA gating, fence, 307200 RGB pixels')
+                print(f'PASS: PCI boot {boot}, {device}, BAR0/2, INTx handler, DMA gating, fence, {786432 if primary else 307200} RGB pixels')
             monitor.command('quit')
             if vm.wait(timeout=5):
                 raise RuntimeError('QEMU shutdown failed')
@@ -88,7 +112,14 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('qemu', type=Path)
     parser.add_argument('--data', type=Path, default=Path('/Applications/UTM.app/Contents/Resources/qemu'))
+    parser.add_argument('--check-permissions', action='store_true', help='exercise both invalid PCIe page permissions')
+    parser.add_argument('--primary', action='store_true', help='also test RV530 1024x768 linear scanout')
+    parser.add_argument('--x1600', action='store_true', help='test PCIe and indexed RV530 identification with the R300 packet stream')
     parser.add_argument('--metal', action='store_true', help='require the production Optics renderer')
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(dir=vm_root()) as temp:
-        run(Path(temp), args.qemu.resolve(strict=True), args.data.resolve(strict=True), args.metal)
+    if args.check_permissions and args.primary:
+        parser.error('the primary mode exercises disabled permission checks')
+    for deny in (('ring', 'fence') if args.check_permissions else (None,)):
+        with tempfile.TemporaryDirectory(dir=vm_root()) as temp:
+            run(Path(temp), args.qemu.resolve(strict=True), args.data.resolve(strict=True),
+                args.metal, args.x1600 or args.check_permissions, args.primary, deny)
