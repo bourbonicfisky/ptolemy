@@ -2,8 +2,8 @@
 set -eu
 cd "$(dirname "$0")"
 src=$PWD
-if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != --in-process ] && [ "$1" != --retry ]; }; then
-    echo "Usage: sh test-jit.sh [--in-process|--retry]" >&2
+if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != --in-process ] && [ "$1" != --retry ] && [ "$1" != --steady ]; }; then
+    echo "Usage: sh test-jit.sh [--in-process|--retry|--steady]" >&2
     exit 2
 fi
 case "$(uname -s):$(uname -m)" in
@@ -36,6 +36,10 @@ clang -arch arm64 utm-main.c "$f/qemu-x86_64-softmmu.framework/qemu-x86_64-softm
 cd "$work"
 file ./jit ./qemu
 ./qemu --version
+if [ "${1:-}" = --steady ]; then
+    python3 -B "$src/jit/steady.py"
+    exit 0
+fi
 if [ "${1:-}" = --retry ]; then
     PYTHONPATH="$src/jit" python3 -B -c 'from batch import check_retry; check_retry()'
     exit 0
@@ -52,5 +56,6 @@ python3 -B "$src/jit/handoff.py"
 python3 -B "$src/jit/test_frame_delta.py"
 python3 -B "$src/jit/soak.py"
 python3 -B "$src/jit/batch.py"
+python3 -B "$src/jit/steady.py"
 python3 -B "$src/jit/in_process.py"
 python3 -B "$src/jit/bench.py"

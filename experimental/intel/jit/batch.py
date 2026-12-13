@@ -65,12 +65,12 @@ def step(frame, version, caller=0):
         frame[40:48] = word
 
 
-def run(plan, passes, native, images=IMAGES, parts=PARTS, chain=False):
+def run(plan, passes, native, images=IMAGES, parts=PARTS, chain=False, window=0):
     schedule = plan * passes
     calls = [(0x9000, images[v]) for v, _ in schedule]
     metrics = {}
     options = dict(size=STACK_FRAME, segments=parts, reuse=True, delta=True, metrics=metrics,
-                   batches=[n for _, n in schedule])
+                   batches=[n for _, n in schedule], window=window)
     start = time.monotonic()
     if native:
         with subprocess.Popen(['./jit', '--linked-chain' if chain else '--linked-batch'], stdin=subprocess.PIPE,
@@ -255,7 +255,7 @@ def compare_retry(plan, passes, images, parts, original=None):
     return results
 
 
-def verify_retry(plan, passes, images, parts, trace, cap, after, original):
+def retry_schedule(plan, passes, trace, cap, after):
     requests, stops = [], []
     baseline = recovered = pos = 0
     for version, width in plan * passes:
@@ -279,7 +279,10 @@ def verify_retry(plan, passes, images, parts, trace, cap, after, original):
             pos += done + local
             left -= done + local
 
-    frames, routes, metrics = run(requests, 1, True, images, parts, chain=True)
+    return requests, stops, baseline, recovered
+
+
+def validate_retry(requests, stops, trace, frames, routes, metrics):
     pos = 0
     for turn, ((version, limit), (expected, local), (done, returned)) in enumerate(
             zip(requests, stops, metrics['prefixes'], strict=True)):
@@ -290,9 +293,18 @@ def verify_retry(plan, passes, images, parts, trace, cap, after, original):
             compare(turn, 'retry prefix', trace[pos+done-1][1], returned)
         pos += done + local
         compare(turn, 'retry result', trace[pos-1][1], frames[turn][1])
+    if pos != len(trace):
+        raise RuntimeError('incomplete retry trace')
+
+
+def verify_retry(plan, passes, images, parts, trace, cap, after, original):
+    requests, stops, baseline, recovered = retry_schedule(plan, passes, trace, cap, after)
+    frames, routes, metrics = run(requests, 1, True, images, parts, chain=True)
+    validate_retry(requests, stops, trace, frames, routes, metrics)
+    pos = len(trace)
     if original and baseline != sum(n for n, _ in original['prefixes']):
         raise RuntimeError('initial native runs differ from whole-remainder fallback')
-    if pos != len(trace) or not recovered:
+    if not recovered:
         raise RuntimeError('incomplete retry trace')
     elapsed = replay(images, parts, requests, frames, routes, metrics['prefixes'])
     print(f'PASS: {pos} calls, retry cap {cap} after {after}, {baseline+recovered} native, '

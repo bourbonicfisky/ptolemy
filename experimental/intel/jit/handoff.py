@@ -39,7 +39,9 @@ def guest_args():
 
 
 def boot(calls, worker=None, directory=None, size=FRAME, segments=None, reuse=False,
-         period=None, metrics=None, delta=False, batches=None):
+         period=None, metrics=None, delta=False, batches=None, window=0):
+    if window and (window < 1 or metrics is None or len(calls) % window or len(calls) < 2*window):
+        raise ValueError('timing requires a complete warmup and whole sample windows')
     ram_offset = size - 256
     with subprocess.Popen(guest_args(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as guest:
         try:
@@ -55,6 +57,8 @@ def boot(calls, worker=None, directory=None, size=FRAME, segments=None, reuse=Fa
             code_bytes = 0
             previous = None
             compact = 0
+            worker_ns = 0
+            windows = []
 
             def read_frame(prior, refresh):
                 if delta:
@@ -107,6 +111,8 @@ def boot(calls, worker=None, directory=None, size=FRAME, segments=None, reuse=Fa
                             registered = records
                     elif directory is None:
                         request = bytes([len(code)]) + request + code
+                    if window:
+                        worker_start = time.perf_counter_ns()
                     if worker.stdin.write(request) != len(request):
                         raise RuntimeError('incomplete JIT request')
                     route = read_exact(worker.stdout, 1).decode()
@@ -118,6 +124,8 @@ def boot(calls, worker=None, directory=None, size=FRAME, segments=None, reuse=Fa
                             raise RuntimeError(f'invalid batch completion at turn {turn}')
                     if route in 'CH' or done:
                         returned = read_exact(worker.stdout, size)
+                        if window:
+                            worker_ns += time.perf_counter_ns() - worker_start
                         if returned[ram_offset:] == state[ram_offset:]:
                             response = b'R' + returned[:ram_offset]
                         else:
@@ -127,6 +135,8 @@ def boot(calls, worker=None, directory=None, size=FRAME, segments=None, reuse=Fa
                             if len(patch) < len(response):
                                 response = patch
                                 compact += 1
+                    elif window:
+                        worker_ns += time.perf_counter_ns() - worker_start
                 command = bytes([done]) + response if batches is not None else response
                 if batches is not None and metrics is not None:
                     metrics.setdefault('prefixes', []).append((done, returned))
@@ -143,6 +153,14 @@ def boot(calls, worker=None, directory=None, size=FRAME, segments=None, reuse=Fa
                 baseline += common + len(code) + 1 + (size if route in 'CH' else 0)
                 frames.append((state, result))
                 routes += route
+                if window and (turn + 1) % window == 0:
+                    # Exclude the first full window, including cold publication.
+                    now = time.perf_counter_ns()
+                    if turn + 1 > window:
+                        windows.append((now - start_ns, worker_ns, wire - start_wire))
+                    start_ns, start_wire, worker_ns = now, wire, 0
+            if window:
+                metrics['windows'] = windows
             if guest.wait(timeout=5) != 33:
                 raise RuntimeError('guest did not finish')
             if metrics is not None:
