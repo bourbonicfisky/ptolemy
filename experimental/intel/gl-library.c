@@ -11,7 +11,7 @@
 
 static int active, connected;
 static unsigned frames;
-static int fullFrame;
+static int fullFrame, bands;
 static uint64_t start, geometryTicks, exchangeTicks, decodeTicks, drawTicks, pixelCount;
 static GLfloat savedColor[VERTICES][3];
 static GLfloat savedPoint[VERTICES][3];
@@ -26,6 +26,8 @@ static void begin(GLenum mode) {
                 connected = openHost(PT_GL_PORT) ? 1 : -1;
                 const char *option = getenv("PT_GL_FULL");
                 fullFrame = option && !strcmp(option, "1");
+                option = getenv("PT_GL_BANDS");
+                bands = !fullFrame && (!option || !strcmp(option, "1"));
             }
             if (connected == 1) {
                 start = mach_absolute_time();
@@ -124,12 +126,11 @@ static void end(void) {
     active = 0;
     glColor3fv(color);
     uint64_t decoded = mach_absolute_time();
-    drawHostPixels(rect);
+    pixelCount += drawHostPixels(rect, bands);
     drawTicks += mach_absolute_time() - decoded;
     geometryTicks += prepared - start;
     exchangeTicks += arrived - prepared;
     decodeTicks += decoded - arrived;
-    pixelCount += rect.width * rect.height;
     if (++frames == 1) {
         fputs("Ptolemy received first host frame\n", stderr);
         const char *verify = getenv("PT_GL_VERIFY");

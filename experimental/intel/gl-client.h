@@ -63,15 +63,24 @@ static int tryVertex(const GLfloat *point) {
     return 1;
 }
 
-static void drawHostPixels(PixelRect rect) {
+static unsigned drawHostPixels(PixelRect rect, int bands) {
+    PixelRect regions[MAX_BANDS];
+    regions[0] = rect;
+    int n = bands ? trimBands(rect, pixels, regions) : 1;
+    unsigned submitted = 0;
     glPushAttrib(GL_DEPTH_BUFFER_BIT | GL_CURRENT_BIT);
     glDisable(GL_DEPTH_TEST);
     glPushClientAttrib(GL_CLIENT_PIXEL_STORE_BIT);
     glPixelStorei(GL_UNPACK_ROW_LENGTH, WIDTH);
-    glWindowPos2i(rect.x, rect.y);
-    glDrawPixels(rect.width, rect.height, GL_RGBA, GL_UNSIGNED_BYTE, pixels[rect.y][rect.x]);
+    for (int i = 0; i < n; ++i) {
+        PixelRect r = regions[i];
+        glWindowPos2i(r.x, r.y);
+        glDrawPixels(r.width, r.height, GL_RGBA, GL_UNSIGNED_BYTE, pixels[r.y][r.x]);
+        submitted += r.width * r.height;
+    }
     glPopClientAttrib();
     glPopAttrib();
+    return submitted;
 }
 
 #ifndef PT_GL_LIBRARY
@@ -85,7 +94,7 @@ static void presentHost(void) {
         fputs("Host frame transfer failed\n", stderr);
         exit(1);
     }
-    drawHostPixels(boundsForBatch(&batch));
+    drawHostPixels(boundsForBatch(&batch), 0);
 }
 
 #define glBegin beginPrimitive

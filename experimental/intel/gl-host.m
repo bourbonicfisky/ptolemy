@@ -139,12 +139,17 @@ static int checkBounds(void) {
             r.x + r.width > WIDTH || r.y + r.height > HEIGHT ||
             r.width * r.height >= WIDTH * HEIGHT) return 1;
         referenceFrame(test);
+        PixelRect bands[MAX_BANDS];
+        int count = trimBands(r, pixels, bands);
+        int band = 0;
         for (int y = 0; y < HEIGHT; y++) for (int x = 0; x < WIDTH; x++) {
-            if (x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height) continue;
+            while (band < count && y >= bands[band].y + bands[band].height) ++band;
+            if (band < count && y >= bands[band].y && x >= bands[band].x &&
+                x < bands[band].x + bands[band].width) continue;
             if (memcmp(pixels[y][x], (uint8_t[]){9,14,31,255}, 4)) return 1;
         }
     }
-    puts("PASS: projected draw bounds cover all non-background pixels in 96 scenes");
+    puts("PASS: trimmed projected bands cover all non-background pixels in 96 scenes");
     return 0;
 }
 

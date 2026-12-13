@@ -32,6 +32,8 @@ PY
 PT_SHARED_TEST=1 PT_CHECK_RED=1 "$tmp/display" "$tmp"
 clang -Wall -Werror -O2 test-gl-primitives.c -o "$tmp/gl-primitives"
 "$tmp/gl-primitives"
+clang -Wall -Werror -O2 test-gl-bands.c -o "$tmp/gl-bands"
+"$tmp/gl-bands"
 clang -arch x86_64 -mmacosx-version-min=10.6 -nostdlib -Wl,-e,_start -Wl,-no_pie \
     -Wall -Werror -O2 -lSystem -framework Cocoa -framework OpenGL -lobjc -DPT_SHAPES \
     guest-window.m guest-start.s -o "$tmp/guest-shapes"

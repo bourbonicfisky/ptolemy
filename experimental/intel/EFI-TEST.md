@@ -513,6 +513,47 @@ RAM and compatible AppleSMC configuration. No desktop login was tested.
 Server has only been tested through the installer UI.
 
 
+### Trimming clear pixels per band
+
+Run the following host commands separately with the retail installer
+Terminal open. Each prints its own guest command.
+
+```sh
+python3 test-gl-bridge.py --reference --parity --bands
+python3 test-gl-bridge.py --reference --guest --library --shapes --compare --bands
+python3 test-gl-bridge.py --reference --guest --library --compare --bands
+```
+
+By default the library splits the projected draw rectangle into eight-row bands.
+For each band it scans inward from the left and right until it finds
+non-background pixels. It skips blank bands and joins adjacent bands
+with identical horizontal bounds. All draws share one pixel-store setup
+and use the original row stride. This assumes a freshly cleared guest
+back buffer with the demo's background color. The wire format, depth
+test and host rasterization are unchanged.
+
+Set `PT_GL_BANDS=0` in the guest for one rectangle. `PT_GL_FULL=1`
+overrides both modes. The comparison with `--bands` runs a single rectangle, bands, bands, then a single
+rectangle. Each process animates for 20 guest seconds with the same
+event waits. The guest streams timing reports over the delivery socket
+after downloading both files. The host checks that presented frames,
+received frames and rendered batches agree for each run. Draw time
+includes the scan and GL calls. Use the separate parity check for
+readback to avoid adding synchronization to timing runs.
+
+The [eight CPU reference samples](GL-BANDS.csv) used the retail installer
+on a 2 GiB VM. Both runs per mode had matching guest and host counts.
+
+| Workload | Rectangle frames | Band frames | Mean draw ms, rectangle | Mean draw ms, bands |
+| --- | --- | --- | ---: | ---: |
+| Smooth scenes | 272, 274 | 346, 347 | 33.59 | 18.46 |
+| Cube | 340, 342 | 360, 359 | 26.06 | 23.18 |
+
+The average frame count increased 26.9% and 5.4% respectively. The
+three fixed scenes also matched local OpenGL within one RGB level at
+every pixel. These measurements compare guest submission strategies
+with the same CPU renderer. The guest still performs a software copy.
+
 ### Smooth triangle parity
 
 Boot a disposable NAT guest and open the installer Terminal as above.
