@@ -29,7 +29,10 @@ default abs
 %endif
     mov qword [frame+48], 31
     mov qword [0x6100], 123 ; valid guest RAM outside JIT window
-%ifdef DISPATCH
+%ifdef DYNAMIC
+    mov r14, SEED
+    mov r15d, ROUNDS
+%elifdef DISPATCH
     mov r12d, schedule
 %else
     mov r10d, 4
@@ -43,7 +46,26 @@ counts: db 1,31,7,32
 %endif
 %endif
 request:
-%ifdef DISPATCH
+%ifdef DYNAMIC
+    ; R14 holds the previous rotated return value, also the next RDX.
+    mov [frame+24], r14
+    mov eax, r14d
+    and eax, 3
+    imul r12d, eax, 12
+    add r12d, functions
+    mov r13, [r12]
+    mov eax, r14d
+    shr eax, 2
+    and eax, 31
+    inc eax
+    mov ecx, r14d
+    and ecx, 0x380
+    cmp ecx, 0x380
+    jne .count
+    mov eax, 33 ; exercise a load that only QEMU can complete
+.count:
+    mov [frame+56], rax
+%elifdef DISPATCH
     ; Each row contains the destination PC, image offset, length and count.
     ; R12 and R13 are callee-saved and outside the translated register set.
     mov r13, [r12]
@@ -134,6 +156,9 @@ resume:
     pushfq
     pop r11
     ; Execute a QEMU-only continuation that consumes returned state.
+%ifdef DYNAMIC
+    mov r14, rax
+%endif
     rol rax, 7
     xor rdx, [0x6000]
     movdqu [rsp], xmm0
@@ -156,7 +181,16 @@ resume:
     mov esi, frame
     mov ecx, frame_size
     call send
-%ifdef DISPATCH
+%ifdef DYNAMIC
+    ; Feed the raw result back into RAM after reporting the continuation.
+    mov rax, [frame+8]
+    mov ecx, eax
+    shr ecx, 10
+    and ecx, 31
+    mov [0x6000+rcx*8], r14
+    mov r14, rax
+    dec r15d
+%elifdef DISPATCH
     add r12, 12
     cmp r12, schedule_end
 %else

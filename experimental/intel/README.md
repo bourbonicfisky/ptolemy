@@ -157,7 +157,7 @@ PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin PT_JIT_CPU=apple-m1 sh test
 The script exits on the first failure. Check the final comparison counts,
 the per-guest continuation checks and the cache assertions separately.
 The Python reference and QEMU cases overlap. Do not sum them as independent
-tests. Each invocation also compares 201 cooperative continuations against
+tests. Each invocation also compares 265 cooperative continuations against
 QEMU-only controls. These use the same physical Mac for both build targets.
 
 ### How to read the measurements
@@ -292,6 +292,20 @@ call runs in QEMU and the restored function must compile again.
 ordered dictionary. It checks the route and every returned byte, including
 for addresses with identical low halves. Native tests cover overlapping
 range invalidation, the final byte of the address space and wrapping images.
+
+### Result-driven calls
+
+Two more boots give the guest four resident function addresses and a
+starting seed. After each call the guest rotates the return value left by
+seven, uses it as the next seed, and writes the original value into one
+of 32 array positions. Bits of the seed select the next function, element
+count and write position. The seeds differ by one bit. Both start with
+the same function and must choose different second calls.
+
+Python predicts both 32-call paths independently. It checks each address,
+seed, element count, input array and return value. The guest receives no
+call schedule. Every entry and continuation frame is also compared with a
+QEMU-only boot, including calls following a fallback.
 
 This requires explicit cooperation from the test guest. The COM1 round
 trip is for checking correctness. It does not intercept Snow Leopard,

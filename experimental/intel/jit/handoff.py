@@ -346,6 +346,55 @@ def exercise_dispatch(images):
     return routes
 
 
+def exercise_dynamic(images):
+    # The guest receives a directory of four resident leaves, never a call list.
+    # Predict the path independently to validate every PC before native entry.
+    names = ('sum', 'xor', 'subtract', 'swapped')
+    leaves = [images[name] for name in names[:3]] + [bytes.fromhex('48 0f ca') + images['sum']]
+    Path('images.bin').write_bytes(b''.join(code.ljust(256, bytes(1)) for code in leaves))
+    rounds = 32
+    options = ['-DREDUCE', '-DDISPATCH', '-DDYNAMIC', f'-DROUNDS={rounds}']
+    options += [f'-DLEN{i}={len(code)}' for i, code in enumerate(leaves)]
+    history = ''
+    paths = []
+    for start in (0x163456789abcdef0, 0x143456789abcdef0):
+        # Reconstruct the guest's initial data and the extra QEMU-only word.
+        ram = bytearray(((RAM_OFFSET+i+1) ^ 0x5a) & 255 for i in range(256))
+        seed = start
+        calls, inputs, resident = [], [], set()
+        expected = ''
+        for turn in range(rounds):
+            slot = seed & 3
+            count = 33 if seed & 0x380 == 0x380 else 1 + ((seed >> 2) & 31)
+            calls.append((0x8200 + slot * 256, leaves[slot]))
+            inputs.append((names[slot], seed, count, bytes(ram)))
+            if turn == 1:
+                expected += 'Q'
+            elif names[slot] == 'swapped':
+                expected += 'U'
+            else:
+                expected += 'F' if count == 33 else 'H' if slot in resident else 'C'
+                resident.add(slot)
+            values = struct.unpack('<32Q', ram) + (123,)
+            raw, _ = reduce_reference(names[slot], seed, values[:count])
+            seed = ((raw << 7) & ((1 << 64) - 1)) | (raw >> 57)
+            struct.pack_into('<Q', ram, ((seed >> 10) & 31) * 8, raw)
+        paths.append([pc for pc, _ in calls])
+        if len(set(paths[-1])) != 4 or set(expected) != set('CQHFU'):
+            raise RuntimeError('dynamic path lost cache or fallback coverage')
+        frames, routes = exercise(f'dynamic seed {start:#x}', calls,
+                                  options + [f'-DSEED={start:#x}'], expected)
+        for turn, ((name, arg, count, data), (initial, result)) in enumerate(zip(inputs, frames)):
+            if (struct.unpack_from('<Q', initial, 24)[0] != arg or
+                    initial[RAM_OFFSET:] != data or result[RAM_OFFSET:] != data):
+                raise RuntimeError(f'dynamic argument or RAM mismatch on call {turn}')
+            check_result(name, initial, result, count, True)
+        history += routes
+    if paths[0][0] != paths[1][0] or paths[0][1] == paths[1][1]:
+        raise RuntimeError('one-bit seed change did not redirect the second call')
+    return history
+
+
 def main():
     programs = [(key, body, "CQHH") for key, body in CASES.items()]
     programs += [
@@ -391,6 +440,7 @@ def main():
             history += routes
 
     history += exercise_dispatch(images)
+    history += exercise_dynamic(images)
 
     # Reuse a compiled vector function after a cached load crossed the window.
     code = compile_reduction('sum', 'O2')

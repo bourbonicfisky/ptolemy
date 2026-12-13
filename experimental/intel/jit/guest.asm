@@ -106,7 +106,17 @@ initial: incbin "initial.bin"
 times 510-($-$$) db 0
 dw 0xaa55
 %ifdef HANDOFF
-%ifdef DISPATCH
+%ifdef DYNAMIC
+; The caller sees only the resident entry addresses and lengths.
+functions:
+%assign slot 0
+%rep 4
+    dq images + slot * 256
+    dw 0
+    db LEN%[slot], 0
+%assign slot slot+1
+%endrep
+%elifdef DISPATCH
 schedule: incbin "schedule.bin"
 schedule_end:
 %else
