@@ -653,6 +653,67 @@ static void measure_linked(Cache *c) {
            (double)samples[2][TRIALS/2] / REPEATS);
 }
 
+// The first branch in the callee consumes carry from the preceding
+// invocation. Compare with fully materialized x86 flags after each call.
+static void batch_equivalence(Cache *c) {
+    uint64_t pc = UINT64_C(0xffffffff00009000);
+    Image images[] = {
+        {pc, 6, {0x50,0x41,0xff,0xd0,0x59,0xc3}},
+        {pc+256, 12, {0x72,5, 0x48,0x83,0xc0,7,0xc3, 0x48,0x83,0xc0,1,0xc3}},
+    };
+    State initial = seed;
+    initial.gpr[8] = pc+256;
+    unsigned done;
+    uint64_t flags = 2;
+    assert(linked_batch(c, images, 2, pc, 0, &done, &initial, &flags) < 0 && !done);
+    assert(linked_batch(c, images, 2, pc, MAX_BATCH+1, &done, &initial, &flags) < 0 && !done);
+    for (unsigned n = 1; n <= MAX_BATCH; n++) {
+        for (unsigned bits = 0; bits < 256; bits++) {
+            State single = initial;
+            single.gpr[0] = (bits & 2 ? INT64_MAX : UINT64_MAX) - (bits >> 2);
+            State batch = single;
+            uint64_t a = 0x202 | (bits & 0xd5), b = a;
+            assert(!linked_batch(c, images, 2, pc, n, &done, &batch, &b));
+            assert(done == n);
+            for (unsigned j = 0; j < n; j++)
+                assert(!linked_resume(c, pc, &single, &a));
+            assert(a == b && !memcmp(&single, &batch, sizeof batch));
+        }
+    }
+    // After invalidation a stale entry cannot run even once.
+    function_invalidate(c, pc+256, 1);
+    State saved = initial;
+    assert(linked_batch(c, NULL, 0, pc, MAX_BATCH, &done, &initial, &flags) < 0);
+    assert(!done && flags == 2 && !memcmp(&saved, &initial, sizeof saved));
+
+    // Same work at every width, excluding initial translation and I/O.
+    enum { TRIALS = 21, CALLS = 16384 };
+    const unsigned widths[] = {1, 4, 16, 64};
+    uint64_t times[4][TRIALS];
+    assert(!linked_batch(c, images, 2, pc, 1, &done, &initial, &flags));
+    Stats before = cache_stats(c);
+    for (int t = 0; t < TRIALS; t++) {
+        for (int k = 0; k < 4; k++) {
+            int j = (k+t) % 4;
+            unsigned width = widths[j];
+            State s = initial;
+            uint64_t f = flags;
+            uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+            for (unsigned i = 0; i < CALLS; i += width)
+                assert(!linked_batch(c, NULL, 0, pc, width, &done, &s, &f) && done == width);
+            times[j][t] = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - start;
+            assert(s.gpr[0] == initial.gpr[0]+7*CALLS);
+        }
+    }
+    assert(before.links == cache_stats(c).links && before.translations == cache_stats(c).translations);
+    printf("Warm linked batch ns/call");
+    for (int j = 0; j < 4; j++) {
+        qsort(times[j], TRIALS, sizeof(uint64_t), compare);
+        printf("  x%u %.2f", widths[j], (double)times[j][TRIALS/2]/CALLS);
+    }
+    puts("");
+}
+
 int main(void) {
     function_addresses();
     puts("PASS: 64-bit guest PCs, function LRU and selective invalidation");
@@ -677,5 +738,7 @@ int main(void) {
     puts("PASS: indirect calls, target validation, rollback and tail-loop budget");
     measure(c);
     measure_linked(c);
+    batch_equivalence(c);
+    puts("PASS: 16384 batch comparisons with carry-dependent nested calls");
     cache_destroy(c);
 }

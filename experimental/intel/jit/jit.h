@@ -74,3 +74,9 @@ unsigned translate_linked(const uint8_t *, unsigned, uint32_t *, LinkLayout *);
 int linked_run(Cache *, const Image *, unsigned, uint64_t pc, State *, uint64_t *flags);
 // Reuse only while guest code and visibility remain unchanged.
 int linked_resume(Cache *, uint64_t pc, State *, uint64_t *flags);
+
+// Count zero reuses the active directory. On a stop, state and flags
+// reflect exactly *done complete invocations at the given entry.
+enum { MAX_BATCH = 64 };
+int linked_batch(Cache *, const Image *, unsigned count, uint64_t pc,
+                 unsigned limit, unsigned *done, State *, uint64_t *flags);

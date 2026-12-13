@@ -307,21 +307,31 @@ static int prepare(Cache *c, uint64_t pc, const uint8_t *code, size_t len, enum 
     return (int)id;
 }
 
-static int execute(Cache *c, unsigned id, State *s, uint64_t *flags) {
-    uint32_t *dst = entry(c, CACHE_SLOTS) + id * FUNCTION_WORDS;
+typedef unsigned (*NativeFunction)(State *);
+
+static NativeFunction native_entry(Cache *c, unsigned id) {
+    return (void *)(entry(c, CACHE_SLOTS) + id * FUNCTION_WORDS);
+}
+
+static void import_flags(State *s, uint64_t f) {
     // ARM C represents !CF. Keep the low result byte for deferred parity.
-    uint64_t f = *flags;
     s->nzcv = ((f & 0xc0) << 24) | ((~f & 1) << 29) | ((f & 0x800) << 17);
     s->result = !(f & 4);
     s->auxiliary = f & 16;
-    unsigned (*run)(State *) = (void *)dst;
-    int status = (int)run(s);
-    if (!status) {
-        uint64_t v = s->nzcv;
-        *flags = (f & ~UINT64_C(0x8d5)) | ((v >> 24) & 0xc0) | ((~v >> 29) & 1) |
-                 ((v >> 17) & 0x800) | (s->auxiliary & 16) |
-                 (!__builtin_parity(s->result & 255) << 2);
-    }
+}
+
+static uint64_t export_flags(const State *s, uint64_t f) {
+    uint64_t v = s->nzcv;
+    return (f & ~UINT64_C(0x8d5)) | ((v >> 24) & 0xc0) | ((~v >> 29) & 1) |
+           ((v >> 17) & 0x800) | (s->auxiliary & 16) |
+           (!__builtin_parity(s->result & 255) << 2);
+}
+
+static int execute(Cache *c, unsigned id, State *s, uint64_t *flags) {
+    import_flags(s, *flags);
+    int status = (int)native_entry(c, id)(s);
+    if (!status)
+        *flags = export_flags(s, *flags);
     return status;
 }
 
@@ -389,18 +399,17 @@ static int execute_linked(Cache *c, unsigned id, State *s, uint64_t *flags) {
 
 // Only a complete, validated directory may be reused. Every replacement,
 // eviction and overlapping invalidation clears the active mask.
-int linked_resume(Cache *c, uint64_t pc, State *s, uint64_t *flags) {
+static int lookup_linked(Cache *c, uint64_t pc) {
     for (unsigned id = 0; id < FUNCTION_SLOTS; id++) {
         if ((c->linked_mask & (1u << id)) && c->functions[id].pc == pc) {
             c->stats.hits++;
-            return execute_linked(c, id, s, flags);
+            return (int)id;
         }
     }
     return -1;
 }
 
-int linked_run(Cache *c, const Image *images, unsigned count, uint64_t pc,
-               State *s, uint64_t *flags) {
+static int install_linked(Cache *c, const Image *images, unsigned count, uint64_t pc) {
     if (!count || count > FUNCTION_SLOTS)
         goto reject;
     unsigned mask = 0;
@@ -430,9 +439,50 @@ int linked_run(Cache *c, const Image *images, unsigned count, uint64_t pc,
         c->linked_mask = mask;
         c->stats.links++;
     }
-    return execute_linked(c, (unsigned)first, s, flags);
+    return first;
 
 reject:
     c->linked_mask = 0;
     return -1;
+}
+
+int linked_resume(Cache *c, uint64_t pc, State *s, uint64_t *flags) {
+    int id = lookup_linked(c, pc);
+    return id < 0 ? -1 : execute_linked(c, (unsigned)id, s, flags);
+}
+
+int linked_run(Cache *c, const Image *images, unsigned count, uint64_t pc,
+               State *s, uint64_t *flags) {
+    int id = install_linked(c, images, count, pc);
+    return id < 0 ? -1 : execute_linked(c, (unsigned)id, s, flags);
+}
+
+int linked_batch(Cache *c, const Image *images, unsigned count, uint64_t pc,
+                 unsigned limit, unsigned *done, State *s, uint64_t *flags) {
+    *done = 0;
+    if (!limit || limit > MAX_BATCH)
+        return -1;
+    int id = count ? install_linked(c, images, count, pc) : lookup_linked(c, pc);
+    if (id < 0)
+        return -1;
+
+    // A single-threaded request cannot replace code mid-batch. Keep flags
+    // in their native representation until the last balanced return.
+    NativeFunction run = native_entry(c, (unsigned)id);
+    int status = 0;
+    for (unsigned i = 0; i < limit; i++) {
+        State checkpoint = *s;
+        if (!i)
+            import_flags(s, *flags);
+        s->code_pc = pc;
+        status = (int)run(s);
+        if (status) {
+            *s = checkpoint;
+            break;
+        }
+        *done = i+1;
+    }
+    if (*done)
+        *flags = export_flags(s, *flags);
+    return status;
 }

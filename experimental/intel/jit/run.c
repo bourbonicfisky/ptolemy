@@ -72,7 +72,7 @@ static int worker(Cache *cache, enum Mode mode) {
                 return 2;
             if (batch) {
                 limit = getchar();
-                if (limit < 1 || limit > 64)
+                if (limit < 1 || limit > MAX_BATCH)
                     return 2;
             }
             if (linked) {
@@ -102,21 +102,20 @@ static int worker(Cache *cache, enum Mode mode) {
             return 2;
         Stats before = cache_stats(cache);
         int fault;
-        if (linked)
-            fault = count ? linked_run(cache, images, count, pc, &state, &flags) :
-                            linked_resume(cache, pc, &state, &flags);
-        else if (mode == STACK)
-            fault = stack_run_at(cache, pc, code, len, &state, &flags);
-        else if (mode == HANDOFF)
-            fault = cache_run(cache, code, len, &state);
-        else
-            fault = function_run_at(cache, pc, code, len, &state, &flags);
-        // Each linked call commits on balanced return. A failed call
-        // leaves the preceding completed state and flags intact.
-        int done = !fault;
-        while (!fault && done < limit) {
-            fault = linked_resume(cache, pc, &state, &flags);
-            done += !fault;
+        unsigned done;
+        if (batch) {
+            fault = linked_batch(cache, images, count, pc, limit, &done, &state, &flags);
+        } else {
+            if (linked)
+                fault = count ? linked_run(cache, images, count, pc, &state, &flags) :
+                                linked_resume(cache, pc, &state, &flags);
+            else if (mode == STACK)
+                fault = stack_run_at(cache, pc, code, len, &state, &flags);
+            else if (mode == HANDOFF)
+                fault = cache_run(cache, code, len, &state);
+            else
+                fault = function_run_at(cache, pc, code, len, &state, &flags);
+            done = !fault;
         }
         int status = fault ? (fault < 0 ? 'U' : 'F') :
                      (cache_stats(cache).translations == before.translations ? 'H' : 'C');
