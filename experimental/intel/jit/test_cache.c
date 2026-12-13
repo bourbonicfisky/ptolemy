@@ -327,6 +327,46 @@ static void function_addresses(void) {
     cache_destroy(c);
 }
 
+static void stack_calls(Cache *c) {
+    const uint64_t pc = UINT64_C(0xffffffff00009000);
+    State s = seed;
+    uint64_t flags = 0xad7;
+    const uint8_t call[] = {0xe8,1,0,0,0,0xc3,0x41,0x50,0x41,0x59,0xc3};
+    // CALL pushes a full guest address. PUSH R8 / POP R9 round-trip data.
+    assert(!stack_run_at(c, pc, call, sizeof call, &s, &flags));
+    assert(s.gpr[9] == seed.gpr[8] && flags == 0xad7);
+    uint64_t saved[2];
+    memcpy(saved, s.ram+232, sizeof saved);
+    assert(saved[0] == seed.gpr[8] && saved[1] == pc+5);
+    assert(function_run_at(c, pc, call, sizeof call, &s, &flags) < 0);
+    assert(!stack_run_at(c, pc, call, sizeof call, &s, &flags));
+
+    // Failure must roll back the entire private frame, including stack writes.
+    State original = s;
+    const uint8_t underflow[] = {0x58,0xc3};
+    const uint8_t data_ret[] = {0x50,0xc3};
+    const uint8_t pop_pc[] = {0xe8,1,0,0,0,0xc3,0x58,0xc3};
+    const uint8_t recurse[] = {0xe8,0xfb,0xff,0xff,0xff,0xc3};
+    const uint8_t load_fault[] = {0x50,0x48,0x8b,0x07,0x58,0xc3};
+    const uint8_t truncated[] = {0xe8,1,0,0,0,0xc3,0xc3};
+    const uint8_t middle[] = {0xe8,0xfd,0xff,0xff,0xff,0xc3};
+    const uint8_t outside[] = {0xe8,1,0,0,0,0xc3};
+    const uint8_t rsp[] = {0x54,0x58,0xc3};
+    const uint8_t loop[] = {0xe8,2,0,0,0,0xeb,0xf9,0xc3};
+    assert(stack_run_at(c, pc, underflow, sizeof underflow, &s, &flags) == 1);
+    assert(stack_run_at(c, pc, data_ret, sizeof data_ret, &s, &flags) == 2);
+    assert(stack_run_at(c, pc, pop_pc, sizeof pop_pc, &s, &flags) == 7);
+    assert(stack_run_at(c, pc, recurse, sizeof recurse, &s, &flags) == 1);
+    assert(stack_run_at(c, pc, load_fault, sizeof load_fault, &s, &flags) == 2);
+    assert(stack_run_at(c, pc, middle, sizeof middle, &s, &flags) < 0);
+    assert(stack_run_at(c, pc, outside, sizeof outside, &s, &flags) < 0);
+    assert(stack_run_at(c, pc, rsp, sizeof rsp, &s, &flags) < 0);
+    assert(stack_run_at(c, pc, loop, sizeof loop, &s, &flags) < 0);
+    for (unsigned n = 0; n < sizeof truncated; n++)
+        assert(stack_run_at(c, pc, truncated, n, &s, &flags) < 0);
+    assert(flags == 0xad7 && !memcmp(&s, &original, sizeof s));
+}
+
 int main(void) {
     function_addresses();
     puts("PASS: 64-bit guest PCs, function LRU and selective invalidation");
@@ -341,6 +381,8 @@ int main(void) {
     puts("PASS: cache hits, code changes, relinking, range invalidation, faults and eviction");
     optimized_functions(c);
     puts("PASS: optimized functions, branches, fuel, vector bounds, literals and flags");
+    stack_calls(c);
+    puts("PASS: local calls, high return PCs, stack guards, rollback and fuel");
     measure(c);
     cache_destroy(c);
 }

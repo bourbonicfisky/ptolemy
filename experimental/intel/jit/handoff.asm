@@ -48,6 +48,10 @@ default abs
     mov r15d, ROUNDS
 %elifdef DISPATCH
     mov r12d, schedule
+%ifdef STACK
+    ; Mirror the outer CALL slot on the native path before taking the frame.
+    mov qword [0x60f8], stack_return
+%endif
 %else
     mov r10d, 4
 %ifdef OPTIMIZED
@@ -88,6 +92,12 @@ request:
     add esi, images
     movzx ecx, byte [r12+10]
     rep movsb
+%ifdef STACK
+    mov rax, [frame+8]
+    mov [frame+64], rax
+    movzx eax, byte [r12+11]
+    mov [frame+16], rax
+%endif
     movzx eax, byte [r12+11]
     mov [frame+56], rax
 %elifdef OPTIMIZED
@@ -160,7 +170,13 @@ restore:
     jmp resume
 local_call:
     mov rcx, r11
-%ifdef DISPATCH
+%ifdef STACK
+    mov esp, 0x6100
+    call r13
+stack_return:
+    mov esp, frame+72
+    jmp resume
+%elifdef DISPATCH
     call r13
     jmp resume
 %elifdef LEAF

@@ -303,6 +303,8 @@ def exercise(name, code, options, expected, directory=None):
     mode = '--dispatch' if dispatch else '--function' if '-DOPTIMIZED' in options else '--handoff'
     if directory is not None:
         mode = '--resident'
+    if '-DSTACK' in options:
+        mode = '--stack'
     control, _ = boot(calls, directory=directory)
     with subprocess.Popen(['./jit', mode], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, bufsize=0) as worker:
@@ -429,6 +431,91 @@ def exercise_dynamic(images):
     return history
 
 
+def compile_caller(mode):
+    # Only these pinned layouts have reviewed local branch relocations.
+    optimized = mode == 'O2'
+    mix, wrap = (32, 48) if optimized else (20, 28)
+    text = bytes.fromhex('50 e800000000 4889c7 e800000000 4883c007 59 c3')
+    if optimized:
+        text += bytes.fromhex('662e0f1f840000000000 6690')
+    text += bytes.fromhex('488d4711 480fc8 c3')
+    if optimized:
+        text += bytes.fromhex('0f1f840000000000')
+    text += bytes.fromhex('50 e800000000 4883c003 59 c3')
+    expected = hashlib.sha256(text).hexdigest() if optimized else text.hex()
+    code = bytearray(compile_text('caller.c', [], expected, optimized=optimized))
+    reloc = subprocess.check_output(['otool', '-rv', 'leaf.o'], text=True)
+    symbols = subprocess.check_output(['nm', '-n', 'leaf.o'], text=True)
+    offsets = {row[2]: int(row[0], 16) for row in map(str.split, symbols.splitlines())}
+    if offsets != {'_caller': 0, '_mix': mix, '_wrap': wrap}:
+        raise RuntimeError('unexpected caller symbol table')
+    sites = {2: '_wrap', 10: '_mix', wrap+2: '_mix'}
+    for row in reloc.splitlines()[3:]:
+        fields = row.split()
+        site = int(fields[0], 16)
+        if (fields[1:-1] != ['True', 'long', 'True', 'BRANCH', 'False'] or
+                sites.pop(site, None) != fields[-1]):
+            raise RuntimeError(f'unexpected caller relocation {row}')
+        struct.pack_into('<i', code, site, offsets[fields[-1]] - site - 4)
+    if sites:
+        raise RuntimeError('missing local branch relocation')
+    return bytes(code), wrap
+
+
+def exercise_stack():
+    def run(name, code, expected, counts=(1, 1, 1, 1)):
+        pc = 0x9000
+        Path('images.bin').write_bytes(code)
+        Path('schedule.bin').write_bytes(b''.join(
+            struct.pack('<QHBB', pc, 0, len(code), count) for count in counts))
+        return exercise(name, [(pc, code)] * 4, ['-DDISPATCH', '-DSTACK'], expected)
+
+    mask = (1 << 64) - 1
+
+    def mix(x):
+        return int.from_bytes(((x + 17) & mask).to_bytes(8, 'little'), 'big')
+
+    history = ''
+    for mode in ('Oz', 'O2'):
+        code, wrap = compile_caller(mode)
+        frames, routes = run(f'{mode} nested calls', code, 'CQHH')
+        for initial, result in frames:
+            arg = struct.unpack_from('<Q', initial, 64)[0]
+            first = (mix(arg) + 3) & mask
+            answer = (mix(first) + 7) & mask
+            rax, rcx = struct.unpack_from('<QQ', result, 8)
+            if rax != (((answer << 7) & mask) | answer >> 57) or rcx != arg:
+                raise RuntimeError('nested return or register restore mismatch')
+            # Both top-level calls reuse one slot. The nested slot survives.
+            ram = bytearray(initial[RAM_OFFSET:])
+            struct.pack_into('<4Q', ram, 216, 0x9000 + wrap + 6, arg, 0x9000 + 14, arg)
+            if result[RAM_OFFSET:] != ram:
+                raise RuntimeError('incorrect stack contents after return')
+        history += routes
+
+    # DEC RCX / JZ done / CALL self / ADD RAX,1 / done: RET.
+    # The failed recursion must leave the cached image reusable.
+    recursive = bytes.fromhex('48 ff c9 74 09 e8 f6 ff ff ff 48 83 c0 01 c3')
+    counts = (16, 1, 17, 5)
+    frames, routes = run('recursive recovery', recursive, 'CQFH', counts)
+    for count, (initial, result) in zip(counts, frames):
+        arg, depth = struct.unpack_from('<QQ', initial, 8)
+        value = (arg + count - 1) & mask
+        rax, rcx = struct.unpack_from('<QQ', result, 8)
+        ram = bytearray(initial[RAM_OFFSET:])
+        ram[248-8*(count-1):248] = struct.pack('<Q', 0x900a) * (count-1)
+        if (depth != count or rcx or rax != ((value << 7) & mask | value >> 57)
+                or result[RAM_OFFSET:] != ram):
+            raise RuntimeError('recursive result or saved PC mismatch')
+    history += routes
+
+    # The sixteenth push is in valid QEMU RAM just below the native window.
+    for depth, expected in ((15, 'CQHH'), (16, 'FQFF')):
+        _, routes = run(f'stack depth {depth}', b'\x50'*depth + b'\x59'*depth + b'\xc3', expected)
+        history += routes
+    return history
+
+
 def main():
     programs = [(key, body, "CQHH") for key, body in CASES.items()]
     programs += [
@@ -475,6 +562,7 @@ def main():
 
     history += exercise_dispatch(images)
     history += exercise_dynamic(images)
+    history += exercise_stack()
 
     # Reuse a compiled vector function after a cached load crossed the window.
     code = compile_reduction('sum', 'O2')

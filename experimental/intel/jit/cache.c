@@ -18,6 +18,7 @@ typedef struct {
 typedef struct {
     uint64_t pc, used;
     unsigned length;
+    int stack;
     uint8_t bytes[MAX_FUNCTION];
 } FunctionSlot;
 
@@ -242,8 +243,8 @@ int function_run(Cache *c, const uint8_t *code, size_t len, State *s, uint64_t *
     return function_run_at(c, 0, code, len, s, flags);
 }
 
-int function_run_at(Cache *c, uint64_t pc, const uint8_t *code, size_t len,
-                    State *s, uint64_t *flags) {
+static int run_image(Cache *c, uint64_t pc, const uint8_t *code, size_t len,
+                     State *s, uint64_t *flags, int stack) {
     if (!len || len > MAX_FUNCTION || len - 1 > UINT64_MAX - pc)
         return -1;
     unsigned id = 0;
@@ -258,7 +259,7 @@ int function_run_at(Cache *c, uint64_t pc, const uint8_t *code, size_t len,
     }
     FunctionSlot *slot = &c->functions[id];
     uint32_t *dst = entry(c, CACHE_SLOTS) + id * FUNCTION_WORDS;
-    if (slot->pc == pc && slot->length == len && !memcmp(code, slot->bytes, len)) {
+    if (slot->pc == pc && slot->stack == stack && slot->length == len && !memcmp(code, slot->bytes, len)) {
         c->stats.hits++;
     } else {
         // Even an unsupported replacement retires the old image at this PC.
@@ -267,13 +268,15 @@ int function_run_at(Cache *c, uint64_t pc, const uint8_t *code, size_t len,
             c->stats.invalidations++;
         }
         uint32_t words[FUNCTION_WORDS];
-        unsigned n = translate_function(code, (unsigned)len, words);
+        unsigned n = stack ? translate_stack(code, (unsigned)len, words) :
+                             translate_function(code, (unsigned)len, words);
         if (!n)
             return -1;
         if (slot->length)
             c->stats.evictions++;
         publish(dst, words, n);
         slot->pc = pc;
+        slot->stack = stack;
         slot->length = (unsigned)len;
         memcpy(slot->bytes, code, len);
         c->stats.translations++;
@@ -292,5 +295,20 @@ int function_run_at(Cache *c, uint64_t pc, const uint8_t *code, size_t len,
                  ((v >> 17) & 0x800) | (s->auxiliary & 16) |
                  (!__builtin_parity(s->result & 255) << 2);
     }
+    return status;
+}
+
+int function_run_at(Cache *c, uint64_t pc, const uint8_t *code, size_t len,
+                    State *s, uint64_t *flags) {
+    return run_image(c, pc, code, len, s, flags, 0);
+}
+
+int stack_run_at(Cache *c, uint64_t pc, const uint8_t *code, size_t len,
+                 State *s, uint64_t *flags) {
+    State copy = *s;
+    copy.code_pc = pc;
+    int status = run_image(c, pc, code, len, &copy, flags, 1);
+    if (!status)
+        *s = copy;
     return status;
 }

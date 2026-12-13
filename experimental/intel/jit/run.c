@@ -53,7 +53,7 @@ static int read_directory(Image *images) {
     return count;
 }
 
-enum Mode { HANDOFF, FUNCTION, DISPATCH, RESIDENT };
+enum Mode { HANDOFF, FUNCTION, DISPATCH, RESIDENT, STACK };
 
 // Resident records contain only a PC and input frame. A partial PC is an
 // error even at EOF. Unknown PCs have no runnable image and fall back.
@@ -86,7 +86,7 @@ static int worker(Cache *cache, enum Mode mode) {
             if (len == EOF)
                 break;
             if (!len || len > (mode == HANDOFF ? MAX_CODE : MAX_FUNCTION) ||
-                (mode == DISPATCH && fread(&pc, 8, 1, stdin) != 1))
+                ((mode == DISPATCH || mode == STACK) && fread(&pc, 8, 1, stdin) != 1))
                 return 2;
         }
         if (fread(&flags, 8, 1, stdin) != 1 || !read_registers(&state, 1) ||
@@ -94,8 +94,13 @@ static int worker(Cache *cache, enum Mode mode) {
             (mode != RESIDENT && fread(bytes, 1, len, stdin) != (size_t)len))
             return 2;
         Stats before = cache_stats(cache);
-        int fault = mode != HANDOFF ? function_run_at(cache, pc, code, len, &state, &flags) :
-                               cache_run(cache, code, len, &state);
+        int fault;
+        if (mode == STACK)
+            fault = stack_run_at(cache, pc, code, len, &state, &flags);
+        else if (mode == HANDOFF)
+            fault = cache_run(cache, code, len, &state);
+        else
+            fault = function_run_at(cache, pc, code, len, &state, &flags);
         if (fault) {
             putchar(fault < 0 ? 'U' : 'F');
         } else {
@@ -146,6 +151,8 @@ int main(int argc, char **argv) {
             mode = FUNCTION;
         else if (!strcmp(argv[1], "--dispatch"))
             mode = DISPATCH;
+        else if (!strcmp(argv[1], "--stack"))
+            mode = STACK;
         else if (!strcmp(argv[1], "--resident"))
             mode = RESIDENT;
         else if (strcmp(argv[1], "--handoff"))

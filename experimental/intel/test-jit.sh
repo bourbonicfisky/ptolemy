@@ -34,5 +34,6 @@ file ./jit ./qemu
 ./qemu --version
 python3 -B "$src/jit/test_function_flags.py"
 python3 -B "$src/jit/test_dispatch.py"
+python3 -B "$src/jit/test_stack.py"
 python3 -B "$src/jit/handoff.py"
 python3 -B "$src/jit/bench.py"

@@ -1,6 +1,6 @@
 // Whole-function emitter. X11 holds the last result, X17 the XOR of
 // both inputs and the result for AF. X16 limits visits to backward edges.
-// No stores to State until a validated RET. The caller owns the guest stack.
+// Stack mode runs on a private State copy and commits on balanced exit.
 static unsigned function_vector(const uint8_t *p, unsigned i, unsigned len,
                                 unsigned pc, uint32_t *out, unsigned *words, unsigned *end) {
     unsigned prefix = p[i++], n = *words;
@@ -181,10 +181,46 @@ static unsigned function_scalar(const uint8_t *p, unsigned i, unsigned len,
     return i;
 }
 
+// X5 indexes the private RAM window. X6 starts at 1 and shifts in a bit
+// per slot (1 for a return PC, 0 for data). The sentinel reaches bit 15
+// after filling [0x6080,0x60f8). Never use the host stack or link register.
+static unsigned stack_guard(uint32_t *out, unsigned n, unsigned test, unsigned pc) {
+    out[n++] = test; // skip fault return if valid
+    out[n++] = 0x52800000 | ((pc+1) << 5);
+    out[n++] = 0xd65f03c0;
+    return n;
+}
+
+static unsigned stack_push(uint32_t *out, unsigned n, unsigned pc, unsigned reg, int call) {
+    n = stack_guard(out, n, 0x36780066, pc); // TBZ X6,#15
+    out[n++] = 0xd10020a5; // SUB X5,X5,#8
+    out[n++] = 0xf82569e0 | reg; // STR Xreg,[X15,X5]
+    out[n++] = 0x8b0600c6; // ADD X6,X6,X6
+    if (call)
+        out[n++] = 0x910004c6;
+    return n;
+}
+
+static unsigned stack_pop(uint32_t *out, unsigned n, unsigned reg) {
+    out[n++] = 0xf86569e0 | reg; // LDR Xreg,[X15,X5]
+    out[n++] = 0x910020a5;
+    out[n++] = 0xd341fcc6; // LSR X6,X6,#1
+    return n;
+}
+
+static unsigned budget(uint32_t *out, unsigned n) {
+    out[n++] = 0xd1000610; // SUB X16,X16,#1 without changing flags
+    out[n++] = 0xb5000070; // CBNZ X16,+3
+    out[n++] = 0x12800000; // unsupported, retry in QEMU
+    out[n++] = 0xd65f03c0;
+    return n;
+}
+
 #define FIELD(member) ((offsetof(State, member) / 8) << 10)
-unsigned translate_function(const uint8_t *p, unsigned len, uint32_t *out) {
+static unsigned emit_function(const uint8_t *p, unsigned len, uint32_t *out, int stack) {
     if (!len || len > MAX_FUNCTION)
         return 0;
+    unsigned continuations[MAX_FUNCTION/5], calls = 0;
     unsigned offsets[MAX_FUNCTION+1] = {0};
     struct Fixup { unsigned site, target, conditional; } branches[MAX_FUNCTION];
     unsigned count = 0, n = 0, returns = 0, end = len;
@@ -200,6 +236,10 @@ unsigned translate_function(const uint8_t *p, unsigned len, uint32_t *out) {
     out[n++] = 0xf940000b | FIELD(result);
     out[n++] = 0xf9400011 | FIELD(auxiliary);
     out[n++] = 0xd2820010; // MOV X16,#4096
+    if (stack) {
+        out[n++] = 0xd2801f05; // X5 = 248, outer return at 0x60f8
+        out[n++] = 0xd2800026; // X6 = 1
+    }
     for (unsigned i = 0; i < end;) {
         // Reserve space for the largest expansion and the shared return.
         if (n > FUNCTION_WORDS - 40)
@@ -211,7 +251,41 @@ unsigned translate_function(const uint8_t *p, unsigned len, uint32_t *out) {
             nop = 2;
         if (nop || op == 0x90) {
             i += nop ? nop : 1;
+        } else if (stack && op == 0xe8) {
+            if (end-i <= 5)
+                return 0;
+            uint32_t disp = 0;
+            for (unsigned k = 0; k < 4; k++)
+                disp |= (uint32_t)p[i+1+k] << (8*k);
+            i += 5;
+            unsigned target = i + disp;
+            if (target >= end)
+                return 0;
+            // Charge all calls, including forward calls that return backwards.
+            n = budget(out, n);
+            out[n++] = 0xf940000c | FIELD(code_pc);
+            out[n++] = 0x9100018c | (i << 10); // guest PC following CALL
+            n = stack_push(out, n, pc, 12, 1);
+            continuations[calls++] = i;
+            branches[count++] = (struct Fixup){n, target, 0};
+            out[n++] = 0x14000000;
+        } else if (stack && ((op & 0xf0) == 0x50 ||
+                   (op == 0x41 && end-i >= 2 && (p[i+1] & 0xf0) == 0x50))) {
+            unsigned extended = op == 0x41 ? 8 : 0;
+            i += !!extended;
+            unsigned instr = p[i++], reg = (instr & 7) + extended;
+            if (!supported(reg))
+                return 0;
+            if (instr & 8) {
+                // A data pop cannot consume a return address or the sentinel.
+                n = stack_guard(out, n, 0x36000066, pc); // TBZ X6,#0
+                n = stack_pop(out, n, reg+1);
+            } else {
+                n = stack_push(out, n, pc, reg+1, 0);
+            }
         } else if (op == 0xc3) {
+            if (stack)
+                n = stack_guard(out, n, 0x37000066, pc); // TBNZ X6,#0
             returns++;
             branches[count++] = (struct Fixup){n, len, 0};
             out[n++] = 0x14000000;
@@ -229,12 +303,8 @@ unsigned translate_function(const uint8_t *p, unsigned len, uint32_t *out) {
             unsigned target = i+2 + (int8_t)p[i+1];
             if (target >= len)
                 return 0;
-            if (target <= i) {
-                out[n++] = 0xd1000610; // SUB X16,X16,#1 without changing flags
-                out[n++] = 0xb5000070; // CBNZ X16,+3
-                out[n++] = 0x12800000; // unsupported, retry in QEMU
-                out[n++] = 0xd65f03c0;
-            }
+            if (target <= i)
+                n = budget(out, n);
             branches[count++] = (struct Fixup){n, target, op != 0xeb};
             if (op == 0xeb)
                 out[n++] = 0x14000000;
@@ -250,7 +320,7 @@ unsigned translate_function(const uint8_t *p, unsigned len, uint32_t *out) {
         if (i > end || (i == end && op != 0xc3 && op != 0xeb))
             return 0;
     }
-    if (!returns)
+    if (!returns || n + 2*calls + 32 > FUNCTION_WORDS)
         return 0;
     offsets[len] = n;
     for (unsigned j = 0; j < count; j++) {
@@ -259,6 +329,26 @@ unsigned translate_function(const uint8_t *p, unsigned len, uint32_t *out) {
             return 0; // jump into an instruction
         unsigned delta = offsets[b.target] - b.site;
         out[b.site] |= b.conditional ? (delta & 0x7ffff) << 5 : delta & 0x3ffffff;
+    }
+    if (stack && calls) {
+        // A sentinel alone exits to the caller. Inner returns may only use
+        // decoded CALL continuations. Guest data never becomes a host pointer.
+        out[n++] = 0xd10004cd; // SUB X13,X6,#1
+        unsigned done = n++;
+        n = stack_pop(out, n, 12);
+        out[n++] = 0xf940000e | FIELD(code_pc);
+        out[n++] = 0xcb0e018c; // SUB X12,X12,X14
+        for (unsigned j = 0; j < calls; j++) {
+            unsigned next = continuations[j];
+            if (!offsets[next])
+                return 0;
+            out[n++] = 0xd100018d | (next << 10); // SUB X13,X12,#next
+            unsigned delta = offsets[next] - n;
+            out[n++] = 0xb400000d | ((delta & 0x7ffff) << 5); // CBZ X13
+        }
+        out[n++] = 0x12800000;
+        out[n++] = 0xd65f03c0;
+        out[done] = 0xb400000d | ((n-done) << 5);
     }
     out[n++] = 0xd53b420e;
     out[n++] = 0xf900000e | FIELD(nzcv);
@@ -275,3 +365,11 @@ unsigned translate_function(const uint8_t *p, unsigned len, uint32_t *out) {
     return n;
 }
 #undef FIELD
+
+unsigned translate_function(const uint8_t *p, unsigned len, uint32_t *out) {
+    return emit_function(p, len, out, 0);
+}
+
+unsigned translate_stack(const uint8_t *p, unsigned len, uint32_t *out) {
+    return emit_function(p, len, out, 1);
+}

@@ -157,7 +157,7 @@ PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin PT_JIT_CPU=apple-m1 sh test
 The script exits on the first failure. Check the final comparison counts,
 the per-guest continuation checks and the cache assertions separately.
 The Python reference and QEMU cases overlap. Do not sum them as independent
-tests. Each invocation also compares 267 cooperative continuations against
+tests. Each invocation also compares 287 cooperative continuations against
 QEMU-only controls. These use the same physical Mac for both build targets.
 
 ### How to read the measurements
@@ -284,7 +284,7 @@ address directly on fallback. A separate QEMU-only boot supplies all 31
 entry and continuation frames. Python checks each returned value as well.
 
 Four function slots share the executable arena with the counted-loop cache.
-A hit requires an exact match on PC, length and all bytes including literals.
+A hit requires an exact match on mode, PC, length and all bytes including literals.
 Changing an image retires the old translation at that PC even when the new
 code is unsupported. A successful new translation replaces the least recently
 used entry when full. The fixture covers all nine optimized reductions, a
@@ -299,6 +299,31 @@ call runs in QEMU and the restored function must compile again.
 ordered dictionary. It checks the route and every returned byte, including
 for addresses with identical low halves. Native tests cover overlapping
 range invalidation, the final byte of the address space and wrapping images.
+
+### Local calls and returns
+
+The opt-in `--stack` worker uses the addressed request format and accepts
+direct near CALL rel32 within one 192-byte image, RET and 64-bit register
+PUSH/POP for the eight modeled GPRs. Each call consumes one unit of the
+same execution budget as a backward branch. The decoder checks target
+boundaries. Returns select only known continuations using direct ARM64
+branches. The guest stack holds full x86 return addresses.
+
+The guest sets RSP to 0x6100 before the outer call. The fixture mirrors
+its return address at 0x60f8, leaving 15 eight-byte slots from 0x6080
+through 0x60f7 for local returns and saved data. A bit per slot distinguishes
+the two. Popping a return address as data, returning through a pushed value
+or exceeding the window faults the request. The worker commits its private
+state only on balanced exit. Arbitrary RSP arithmetic, indirect calls and
+calls across images remain unsupported.
+
+`jit/caller.c` exercises nested local functions sharing a callee at `-Oz`
+and `-O2`. The harness verifies the object bytes, symbols and Mach-O
+branch relocations before resolving them. It checks registers and saved
+stack words against Python and the complete frames against QEMU. Recursive
+calls exercise overflow, QEMU fallback and reuse of the same cached code.
+`jit/test_stack.py` checks 512 cold and cached frames at eight nesting
+depths, including return addresses above 4 GiB.
 
 ### Result-driven calls
 

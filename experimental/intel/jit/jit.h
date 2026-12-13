@@ -9,7 +9,7 @@ typedef struct {
     uint8_t xmm[4][16];
     uint8_t ram[RAM_SIZE];
     uint64_t carry;
-    uint64_t nzcv, result, auxiliary;
+    uint64_t nzcv, result, auxiliary, code_pc;
 } State;
 
 // Supported Clang leaf epilogue: DEC RCX/RSI / JNZ rel8 / RET.
@@ -54,3 +54,6 @@ unsigned translate_function(const uint8_t *, unsigned, uint32_t *);
 int function_run(Cache *, const uint8_t *, size_t, State *, uint64_t *flags);
 int function_run_at(Cache *, uint64_t pc, const uint8_t *, size_t, State *, uint64_t *flags);
 void function_invalidate(Cache *, uint64_t pc, uint64_t length);
+
+unsigned translate_stack(const uint8_t *, unsigned, uint32_t *);
+int stack_run_at(Cache *, uint64_t pc, const uint8_t *, size_t, State *, uint64_t *flags);
