@@ -166,7 +166,11 @@ routine_end:
 %endif
 times 1024-($-$$) db 0
 handoff_entry:
+%ifdef TIMED
+%include "timed.asm"
+%else
 %include "handoff.asm"
+%endif
 times 1536-($-$$) db 0
 %ifdef DISPATCH
 images: incbin "images.bin"

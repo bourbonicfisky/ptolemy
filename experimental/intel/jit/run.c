@@ -162,10 +162,58 @@ static int benchmark(Cache *cache) {
     return !write_state(&state, 0, 0);
 }
 
+// Read the complete fixture before starting the timer. One cold run installs
+// the directory. No worker protocol or guest I/O occurs inside a sample.
+static int in_process(Cache *cache) {
+    Image images[FUNCTION_SLOTS];
+    uint32_t calls;
+    uint64_t pc, initial_flags;
+    State initial = {0}, expected = {0};
+    uint64_t expected_flags = 0, samples[5];
+    if (fread(&calls, sizeof calls, 1, stdin) != 1 || !calls || calls > 16777216 ||
+        fread(&pc, sizeof pc, 1, stdin) != 1)
+        return 2;
+    int quantum = getchar();
+    int count = read_directory(images, getchar());
+    if (quantum < 1 || quantum > MAX_BATCH || !count ||
+        fread(&initial_flags, 8, 1, stdin) != 1 || !read_registers(&initial, 1, 1) ||
+        fread(initial.ram, 1, RAM_SIZE, stdin) != RAM_SIZE || getchar() != EOF || ferror(stdin))
+        return 2;
+    for (unsigned trial = 0; trial <= 5; trial++) {
+        State state = initial;
+        uint64_t flags = initial_flags;
+        unsigned done;
+        Stats before = cache_stats(cache);
+        uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+        int status = linked_slice(cache, images, trial ? 0 : count, pc, calls, quantum,
+                                  NULL, NULL, &done, &state, &flags);
+        uint64_t elapsed = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - start;
+        if (status || done != calls) {
+            fprintf(stderr, "in-process exit %d after %u calls\n", status, done);
+            return 3;
+        }
+        if (!trial) {
+            expected = state;
+            expected_flags = flags;
+        } else {
+            Stats after = cache_stats(cache);
+            if (before.translations != after.translations || before.links != after.links ||
+                flags != expected_flags || memcmp(&state, &expected, sizeof state))
+                return 4;
+            samples[trial-1] = elapsed;
+        }
+    }
+    return fwrite(samples, sizeof samples, 1, stdout) != 1 ||
+           fwrite(&expected_flags, 8, 1, stdout) != 1 || !write_state(&expected, 1, 1);
+}
+
 int main(int argc, char **argv) {
     enum Mode mode = HANDOFF;
+    int timed = 0;
     if (argc == 2) {
-        if (!strcmp(argv[1], "--function"))
+        if (!strcmp(argv[1], "--in-process"))
+            timed = 1;
+        else if (!strcmp(argv[1], "--function"))
             mode = FUNCTION;
         else if (!strcmp(argv[1], "--dispatch"))
             mode = DISPATCH;
@@ -189,7 +237,7 @@ int main(int argc, char **argv) {
         perror("cache_create");
         return 1;
     }
-    int status = argc == 2 ? worker(cache, mode) : benchmark(cache);
+    int status = timed ? in_process(cache) : argc == 2 ? worker(cache, mode) : benchmark(cache);
     cache_destroy(cache);
     return status;
 }

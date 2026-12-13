@@ -173,8 +173,17 @@ selects 1–1,000,000 requests through one resident worker, default 2,048.
 The model streams one request at a time to keep memory use bounded.
 Set `PT_JIT_BATCH_GROUPS=64` to compare 16,384 callbacks at each batch
 width. Valid values are 1–512 groups of 256 callbacks, default 4 groups.
-The workloads are independent. The guest tests include serial I/O and
-are slower than the worker-only tests.
+The workloads are independent. The cooperative guest tests include
+serial I/O. To run just the cache checks and the in-process comparison,
+use the following command.
+
+```sh
+PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin PT_JIT_TIMED_CALLS=4000000 sh test-jit.sh --in-process
+```
+
+`PT_JIT_TIMED_CALLS` accepts 1–16,777,216 invocations and defaults to
+1,000,000. Use a multiple of 64 for equal totals in both loop layouts.
+The shared loop rounds down to complete groups with a minimum of one.
 
 ### How to read the measurements
 
@@ -506,6 +515,48 @@ width and against the matching input and result of the single-call trace.
 The reported COM1 totals count both directions. Elapsed time includes
 guest startup and serial synchronization. Compare each worker with its
 same-width control before drawing conclusions about host CPU speed.
+
+### In-process execution and timing
+
+`linked_slice` lets a single-threaded native caller run a resident entry
+with a total invocation limit and a polling interval of 1–64 calls.
+It installs any supplied directory before the first poll. A nonzero
+poll result yields at a balanced call boundary. The completed count
+tells the caller how many invocations to subtract on resume. Each new
+interval looks up the entry again, so invalidation during a poll stops
+execution until the caller supplies a valid directory. A fault restores
+the last completed call even if several intervals have elapsed.
+
+This interface assumes repeated invocations with no intervening guest
+work. It does not deliver hardware interrupts or observe writes to code
+automatically. The caller owns code invalidation and the choice of safe
+execution boundaries. The tests exercise every polling interval, a
+directory replacement during a pause and 130 load fault positions.
+
+`jit/in_process.py` builds the callback table and four pinned Clang
+workloads. They cover nested calls and a 13-word sum at `-Oz` and `-O2`.
+The optimized sum includes a vector loop and a scalar remainder. The
+last result feeds the next iteration. All 400 bytes of the final frame
+must match a separate Core 2 QEMU boot, including flags, vector state,
+saved return PCs and the RAM window. Short runs check 1, 63, 64 and 65
+calls before the longer measurement.
+
+The native runner reads the directory and initial frame once, warms up,
+then measures five runs with the macOS monotonic clock. It rejects any
+retranslation, relinking, state divergence or premature exit. It reports
+the samples and final frame only after timing ends. Python and COM1 are
+outside the native execution loop. The QEMU guest runs independently,
+with host timestamps on debug-port markers between samples. Its times
+include the guest loop, state reset and marker overhead. No guest disk
+or serial transfer occurs inside the repeated call loop.
+
+The first comparison varies the native polling interval between one
+and 64. No poll callback is installed in the timed test. The second
+comparison gives both engines the same x86 loop around 64 calls, including
+a saved counter, direct call, decrement and conditional branch. This
+amortizes differences between the outer harnesses. Both report median
+nanoseconds per inner invocation. These fixtures measure supported CPU
+operations in private memory. Snow Leopard still runs under QEMU.
 
 ### Stack locals
 

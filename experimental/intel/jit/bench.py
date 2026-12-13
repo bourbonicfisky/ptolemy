@@ -60,6 +60,11 @@ def oracle(state):
     subprocess.run(['nasm', '-f', 'bin', HERE / 'guest.asm', '-o', 'boot.img'], check=True)
     with open('boot.img', 'ab') as image:
         image.truncate(1024 * 1024)
+    oracle_runs += 1
+    return debug_samples(OUTPUT)
+
+
+def debug_samples(size):
     args = ['./qemu', '-L', os.environ['QEMU_DATA'], '-machine', 'q35,accel=tcg',
             '-cpu', 'core2duo', '-m', '64', '-smp', '1', '-nodefaults',
             '-display', 'none', '-nic', 'none', '-no-reboot',
@@ -73,12 +78,11 @@ def oracle(state):
                     raise RuntimeError('missing QEMU timing marker')
                 stamps.append(time.perf_counter_ns())
             result, _ = guest.communicate(timeout=5)
-            if guest.returncode != 33 or len(result) != OUTPUT:
+            if guest.returncode != 33 or len(result) != size:
                 raise RuntimeError((guest.returncode, result))
         finally:
             if guest.poll() is None:
                 guest.kill()
-    oracle_runs += 1
     return result, [b - a for a, b in zip(stamps[1:], stamps[2:])]
 
 
