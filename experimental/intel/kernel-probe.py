@@ -97,10 +97,21 @@ class Monitor:
         return sorted(names)
 
 
-KEYS = set(b"""ret tab spc esc left right up down backspace delete
+KEYS = set(b"""ret tab spc esc left right up down home end pgup pgdn backspace delete
     equal minus bracket_right bracket_left apostrophe semicolon backslash
     comma slash dot grave_accent""".split())
 KEYS.update(bytes([c]) for c in b'abcdefghijklmnopqrstuvwxyz0123456789')
+
+
+def select_tablet(monitor):
+    mice = monitor.command('query-mice')
+    tablet = next((m for m in mice if m['absolute']), None)
+    if not tablet:
+        return False
+    if not tablet['current']:
+        monitor.command('human-monitor-command', **{'command-line': f"mouse_set {int(tablet['index'])}"})
+        return any(m['absolute'] and m['current'] for m in monitor.command('query-mice'))
+    return True
 
 
 def send_input(monitor, line):
@@ -108,13 +119,19 @@ def send_input(monitor, line):
     if fields[:1] == [b'key']:
         if (len(fields) == 2 or (len(fields) == 3 and fields[1] == b'shift')) and fields[-1] in KEYS:
             monitor.command('send-key', keys=[dict(type='qcode', data=k.decode()) for k in fields[1:]])
-    elif len(fields) == 3 and fields[0] in (b'move', b'down', b'up'):
+    elif len(fields) == 3 and fields[0] in (b'move', b'down', b'up', b'rightdown', b'rightup', b'wheelup', b'wheeldown'):
         if not all(v.isdigit() and len(v) <= 5 and int(v) <= 32767 for v in fields[1:]):
             return
         events = [dict(type='abs', data=dict(axis=axis, value=int(v)))
                   for axis, v in zip(('x', 'y'), fields[1:])]
-        if fields[0] != b'move':
-            events.append(dict(type='btn', data=dict(button='left', down=fields[0] == b'down')))
+        action = fields[0]
+        if action.startswith(b'wheel'):
+            button = 'wheel-up' if action == b'wheelup' else 'wheel-down'
+            events.extend(dict(type='btn', data=dict(button=button, down=down))
+                          for down in (True, False))
+        elif action != b'move':
+            button = 'right' if action.startswith(b'right') else 'left'
+            events.append(dict(type='btn', data=dict(button=button, down=action.endswith(b'down'))))
         monitor.command('input-send-event', events=events)
 
 
@@ -131,6 +148,8 @@ class Display:
             raise SystemExit('Preview closed before observation finished')
         self.pending += self.proc.stdout.read(65536) or b''
         *lines, self.pending = self.pending.split(b'\n')
+        if any(not line.startswith(b'key ') for line in lines):
+            select_tablet(monitor)
         for i, line in enumerate(lines):
             # Coalesce motion, but preserve the order of button and key events.
             if line.startswith(b'move ') and i + 1 < len(lines) and lines[i+1].startswith(b'move '):
@@ -148,6 +167,26 @@ class Display:
             self.proc.kill()
             self.proc.wait()
         self.proc.stdout.close()
+
+
+def hardware_report(log, framebuffer):
+    # Report observed driver start messages only. These do not establish
+    # a working network link, keyboard input or a responsive desktop.
+    items = []
+    for pattern, label in (
+            ('Started cpu 1 (lapic id ', 'second CPU'),
+            ('AppleAHCI::start(', 'AHCI'),
+            ('AppleUSBOHCI::start(', 'OHCI'),
+            ('IOUSBCompositeDriver::start(QEMU USB Keyboard)', 'USB keyboard'),
+            ('IOUSBCompositeDriver::start(QEMU USB Tablet)', 'USB tablet'),
+            ('AppleIntel8254XEthernet::start(', 'Intel 8254X Ethernet')):
+        if any(pattern in line and 'failed' not in line.lower() for line in log.splitlines()):
+            items.append(label)
+    print('Darwin startup markers:', ', '.join(items) or 'none')
+    if framebuffer and os.environ.get('PT_RESOLUTION'):
+        actual = f'{framebuffer[2]}x{framebuffer[3]}'
+        if actual != os.environ['PT_RESOLUTION']:
+            print(f'Warning: Darwin selected {actual} instead of the requested mode')
 
 
 def observation_seconds(preview):
@@ -217,7 +256,8 @@ def main(args):
                         tasks = monitor.startup_tasks()
                         print('Startup processes observed:', ', '.join(tasks) or 'none', flush=True)
                         next_sample = time.monotonic() + 15
-                    if pointer_test and not moved and 'AppleDisplay::start' in log:
+                    if (pointer_test and not moved and 'QEMU USB Tablet' in log
+                            and 'IOUSBHIDDriver::start' in log and select_tablet(monitor)):
                         monitor.command('input-send-event', events=[
                             dict(type='abs', data=dict(axis=axis, value=value))
                             for axis, value in [('x', 16000), ('y', 11000)]])
@@ -251,6 +291,7 @@ def main(args):
                 display.close()
             print(read(trace))
             log = read(serial)
+            hardware_report(log, framebuffer)
             print(re.sub(r'\x1b\[[0-9;=]*[A-Za-z]', '', log))
     if 'panic(cpu' in log or 'echo %lasterror%' in log or guest.returncode not in (0, -15, -9):
         raise SystemExit("Boot failure or guest panic")

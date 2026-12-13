@@ -20,6 +20,11 @@ The same boot sector must reject a single-core configuration.
 This checks advertised capabilities only. It does not start the second
 processor or enter long mode. No existing VM disks or networking are used.
 
+The UTM adapter also checks a disconnected Intel 82545EM, absolute
+USB tablet selection and QMP input commands in a diskless EFI guest.
+It runs host checks for display mode selection and preview geometry.
+The standalone CPU probe remains independent of these checks.
+
 ## EFI and Snow Leopard diagnostics
 
 See [EFI-TEST.md](EFI-TEST.md) for the graphics and HFS+ probe and the
@@ -28,7 +33,9 @@ under TCG. The probe checks scheduler progress, root filesystem mount
 and launchd startup, plus the framebuffer passed to Darwin. With a compatible
 SMC configuration, both editions reached their graphical installer windows.
 Retail also reached Setup Assistant from its installed virtual disk.
-Set PT_WINDOW=1 for a local preview with basic input. Installation targets are
+Set PT_WINDOW=1 for a local preview with tablet and keyboard input.
+PT_RESOLUTION selects the EFI framebuffer up to 1920x1080.
+PT_OFFLINE_NIC=1 exposes a disconnected Intel Ethernet adapter. Installation targets are
 opt-in through PT_NEW_DISK_GIB or PT_TARGET. Boot a previously installed
 PT_TARGET with `sh boot-snow.sh --installed` after the installer exits.
 

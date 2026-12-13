@@ -77,6 +77,29 @@ class BootProbeTests(unittest.TestCase):
                 dict(type='abs', data=dict(axis='y', value=32767)),
                 dict(type='btn', data=dict(button='left', down=pressed))])
 
+    def test_select_absolute_device(self):
+        monitor = Mock()
+        tablet = dict(index=4, absolute=True, current=False)
+        monitor.command.side_effect = [[tablet], '', [dict(tablet, current=True)]]
+        self.assertTrue(probe['select_tablet'](monitor))
+        self.assertEqual(monitor.command.call_args_list[1].kwargs, {'command-line': 'mouse_set 4'})
+        monitor.command.side_effect = [[]]
+        self.assertFalse(probe['select_tablet'](monitor))
+
+    def test_extended_input(self):
+        for action, button, states in ((b'rightdown', 'right', [True]), (b'rightup', 'right', [False]),
+                                       (b'wheelup', 'wheel-up', [True, False]),
+                                       (b'wheeldown', 'wheel-down', [True, False])):
+            monitor = Mock()
+            probe['send_input'](monitor, action + b' 100 200')
+            events = monitor.command.call_args.kwargs['events']
+            self.assertEqual(events[2:], [dict(type='btn', data=dict(button=button, down=x))
+                                          for x in states])
+        for key in ('pgup', 'pgdn', 'home', 'end'):
+            monitor = Mock()
+            probe['send_input'](monitor, b'key ' + key.encode())
+            monitor.command.assert_called_once_with('send-key', keys=[dict(type='qcode', data=key)])
+
     def test_invalid_display_input(self):
         monitor = Mock()
         for line in (b'', b'key reset', b'key shift', b'key ctrl a', b'key shift reset', b'key ret extra', b'move -1 0',

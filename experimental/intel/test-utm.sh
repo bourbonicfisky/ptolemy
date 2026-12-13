@@ -14,3 +14,8 @@ clang utm-main.c "$frameworks/qemu-x86_64-softmmu.framework/qemu-x86_64-softmmu"
     -Wl,-rpath,"$frameworks" -o "$QEMU"
 "$QEMU" --version
 python3 probe.py
+python3 -B test-hardware.py
+clang -O2 -Wall -Werror test_display.c -o "$tmp/test-display"
+"$tmp/test-display"
+swiftc -O -module-cache-path "$tmp/swift-cache" GuestDisplay.swift -o "$tmp/display"
+"$tmp/display" --geometry-test

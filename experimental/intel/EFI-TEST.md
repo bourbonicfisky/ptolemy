@@ -58,6 +58,34 @@ expire before the virtual DVD appears. The probe does not test WindowServer
 or the installer UI. Kernel symbol addresses apply only to the tested
 64-bit XNU 1456.1.25 release. Resolve symbols again before trying another build.
 
+## Display modes and offline hardware checks
+
+Set `PT_RESOLUTION` on either `test-efi.sh` or `boot-snow.sh`. The
+default remains 1024x768. The other choices are 1280x720, 1280x800,
+1280x1024, 1440x900, 1600x900 and 1920x1080. The EFI test requires
+the exact requested mode and checks the bottom-right pixel. The boot
+driver falls back to 1024x768 if possible and reports the actual Darwin
+framebuffer. Unset `PT_INSTALLED_EFI` when requesting a resolution so
+the driver is rebuilt. The framebuffer uses software rendering.
+
+```sh
+PT_RESOLUTION=1920x1080 sh test-efi.sh "/path/to/installer.dmg"
+PT_RESOLUTION=1280x800 PT_OFFLINE_NIC=1 PT_POINTER_TEST=1 PT_OBSERVE_SECONDS=100 sh boot-snow.sh "/path/to/installer.dmg"
+```
+
+`PT_OFFLINE_NIC=1` adds an Intel 82545EM (8086:100f) without a peer.
+The missing-peer warning is expected. The guest has no network backend.
+The adapter ROM is disabled to avoid an unnecessary firmware PXE wait.
+The default remains no NIC. Look for the Darwin startup markers and
+the driver log. A driver start message alone cannot verify network I/O.
+
+On UTM QEMU 10.0.2, the read-only retail DVD reached launchd at
+1920x1080 with 4 GiB and Server reached it at 1280x800 with 2 GiB.
+Both logged second-CPU startup and AppleIntel8254XEthernet startup.
+The seven EFI mode checks covered both media across the tests.
+These checks did not exercise an installed disk, accelerated graphics
+or network traffic.
+
 ## Interactive preview
 
 With swiftc installed, use a local Mac window for the disposable guest.
@@ -67,7 +95,11 @@ PT_WINDOW=1 PT_OSK_FILE="/path/to/local-file" sh boot-snow.sh "/path/to/installe
 ```
 
 The preview uses local QMP frame captures. No network listener is opened.
-The preview forwards mouse motion, left-click, navigation keys and ANSI
+The preview fits the guest aspect ratio inside the window and uses the
+same rectangle for tablet coordinates. Letterbox margins ignore new
+clicks. QMP selects the absolute tablet when the PS/2 mouse is current.
+The preview forwards mouse motion, left and right clicks, vertical
+scrolling, Home, End, Page Up, Page Down, arrow keys and ANSI
 typing keys including Shift and Backspace. Command, Control and Option
 shortcuts stay on the host. Wait for the language chooser before pressing Return. Without a writable
 target the window closes after 600 seconds of observation by default.
@@ -130,7 +162,7 @@ rm -f ./test-hfs
 ## Input and startup diagnostics
 
 The guest has an OHCI controller, USB keyboard and absolute pointing device.
-PT_POINTER_TEST=1 sends a single motion event after AppleDisplay starts.
+PT_POINTER_TEST=1 sends one motion event once the tablet and USB HID driver appear and QMP selects an absolute device.
 It does not click. A capture taken before the display switch may still show
 text. Compare the final cursor location with the top left starting position.
 
@@ -169,8 +201,8 @@ Run host-only tests from this directory with
   The driver provides console
   mode tracking and exposes the x64 PE slice of boot.efi on read.
 - The driver attaches OVMF's Graphics Output Protocol to ConsoleOutHandle
-  when it is missing there. It requests a 1024x768 BGR mode and leaves the
-  existing mode in place if the requested mode is unavailable.
+  when it is missing there. It selects the configured direct BGR mode and
+  checks the reported dimensions, stride and framebuffer capacity.
 - The HFS+ adapter supports ASCII paths and data fork overflow extents.
   It limits the catalog to 128 MiB and the overflow tree to 32 MiB. The
   overflow tree itself must fit in its inline extents. There is no directory
