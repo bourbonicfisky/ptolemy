@@ -161,6 +161,18 @@ static unsigned frame_access(uint32_t *out, unsigned n, unsigned pc, int disp,
     return n;
 }
 
+// Validate the restored RSP before discarding local data. checked_slot
+// excludes both return PCs and addresses below the current stack pointer.
+static unsigned restore_frame(uint32_t *out, unsigned n, unsigned pc) {
+    out[n++] = 0xf940140d; // LDR X13,[X0,#40]
+    n = checked_slot(out, n, pc, 1, 0);
+    out[n++] = 0xcb0501ae; // SUB X14,X13,X5
+    out[n++] = 0xd343fdce; // LSR X14,X14,#3
+    out[n++] = 0x9ace24c6; // LSR X6,X6,X14
+    out[n++] = 0xaa0d03e5; // MOV X5,X13
+    return n;
+}
+
 // Decode one scalar instruction. Writes are confined to checked stack slots.
 static unsigned function_scalar(const uint8_t *p, unsigned i, unsigned len,
                                 unsigned pc, uint32_t *out, unsigned *words, int stack) {
@@ -187,7 +199,11 @@ static unsigned function_scalar(const uint8_t *p, unsigned i, unsigned len,
     unsigned reg = group | ((rex & 4) << 1), rm = (m & 7) | ((rex & 1) << 3);
     unsigned n = *words, lhs = rm+1, rhs = reg+1, dst = lhs;
     unsigned wide = (rex & 8) ? 0x80000000u : 0;
-    if (stack && rex == 0x48 && op == 0x89 && m == 0xe5) {
+    if (stack && rex == 0x48 && ((op == 0x89 && m == 0xec) || (op == 0x8b && m == 0xe5))) {
+        *words = restore_frame(out, n, pc);
+        return i;
+    }
+    if (stack && rex == 0x48 && ((op == 0x89 && m == 0xe5) || (op == 0x8b && m == 0xec))) {
         out[n++] = 0x914018ac; // MOV RBP,RSP (guest address)
         out[n++] = 0xf900140c; // STR X12,[X0,#40]
         *words = n;
@@ -385,6 +401,11 @@ static unsigned emit_function(const uint8_t *p, unsigned len, uint32_t *out, int
             nop = 2;
         if (nop || op == 0x90) {
             i += nop ? nop : 1;
+        } else if (stack && op == 0xc9) {
+            n = restore_frame(out, n, pc);
+            n = stack_pop(out, n, 12);
+            out[n++] = 0xf900140c; // LEAVE restores RBP after resetting RSP
+            i++;
         } else if (stack && op == 0xe8) {
             if (end-i <= 5)
                 return 0;

@@ -412,6 +412,21 @@ static void stack_locals(Cache *c) {
     }
     assert(!memcmp(&s, &original, sizeof s));
 
+    // Bad frame pointers cannot discard a return PC or escape the stack.
+    const uint8_t leave[] = {0x50,0x51,0xc9,0xc3};
+    const uint8_t nested[] = {0x55,0x48,0x89,0xe5,0xe8,2,0,0,0,0x5d,0xc3,0xc9,0xc3};
+    assert(stack_run_at(c, pc, nested, sizeof nested, &s, &flags) == 12);
+    assert(flags == 0xad7 && !memcmp(&s, &original, sizeof s));
+    const uint64_t invalid[] = {0,0x6080,0x60e0,0x60ef,0x60f8,0x6100,
+                                UINT64_C(0xffffffff000060f0),UINT64_MAX};
+    for (unsigned i = 0; i < sizeof invalid / sizeof *invalid; i++) {
+        State trial = s;
+        trial.gpr[5] = invalid[i];
+        State before = trial;
+        assert(stack_run_at(c, pc, leave, sizeof leave, &trial, &flags) == 3);
+        assert(flags == 0xad7 && !memcmp(&trial, &before, sizeof trial));
+    }
+
     // POP preserves the SUB flags. 0x60f8 - 16 = 0x60e8 (even parity).
     const uint8_t sub[] = {0x48,0x83,0xec,16,0x58,0x59,0xc3};
     assert(!stack_run_at(c, pc, sub, sizeof sub, &s, &flags));

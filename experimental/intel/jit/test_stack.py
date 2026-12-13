@@ -118,7 +118,31 @@ def check_frame_pointer():
     print(f'PASS: {len(cases)} RBP accesses across alignment and address boundaries')
 
 
+def check_epilogues():
+    # PUSH saves and MOV establishes RBP. Extra PUSH instructions allocate
+    # locals without touching the incoming flags. Each teardown must discard
+    # exactly those locals and restore the original 64-bit RBP.
+    rng = random.Random(106)
+    requests, expected = bytearray(), bytearray()
+    for setup in (b'\x48\x89\xe5', b'\x48\x8b\xec'):
+        for teardown in (b'\xc9', b'\x48\x89\xec\x5d', b'\x48\x8b\xe5\x5d'):
+            for depth in range(15):
+                code = b'\x55' + setup + b'\x50' * depth + teardown + b'\xc3'
+                for route in (b'C', b'H'):
+                    frame = bytearray(rng.getrandbits(8) for _ in range(FRAME))
+                    struct.pack_into('<Q', frame, 0, 2 | (rng.getrandbits(12) & 0x8d5))
+                    requests.extend(struct.pack('<BQ', len(code), 0x9000) + frame + code)
+                    frame[-16:-8] = frame[72:80]
+                    frame[-16-8*depth:-16] = frame[8:16] * depth
+                    expected.extend(route + frame)
+    output = subprocess.check_output(['./jit', '--stack'], input=requests, timeout=10)
+    if output != expected:
+        raise RuntimeError('frame teardown, flags or stack contents mismatch')
+    print('PASS: 180 frame teardown cases across 15 stack depths')
+
+
 def main():
+    check_epilogues()
     check_frame_pointer()
     check_locals()
     rng = random.Random(106)

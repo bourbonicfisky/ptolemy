@@ -603,6 +603,21 @@ def exercise_stack():
             frame_cases.check(name, mode, initial, result, count)
         history += routes
 
+    # Preserve the flags from ADD across both common frame teardown forms.
+    for label, prologue, epilogue in [('LEAVE', '55 4889e5', 'c9'),
+                                      ('MOV and POP', '55 488bec', '4889ec 5d')]:
+        code = bytes.fromhex(prologue + ' 4883ec20 48897df8 488b45f8 4883c007 ' + epilogue + ' c3')
+        frames, routes = run(label, code, 'CQHH')
+        for initial, result in frames:
+            arg, saved = struct.unpack_from('<QQ', initial, 64)
+            answer = (arg + 7) & mask
+            ram = bytearray(initial[ram_offset:])
+            struct.pack_into('<QQ', ram, 232, arg, saved)
+            if (result[ram_offset:] != ram or result[72:80] != initial[72:80] or
+                    struct.unpack_from('<Q', result, 8)[0] != ((answer << 7) & mask | answer >> 57)):
+                raise RuntimeError(f'{label} frame restoration failed')
+        history += routes
+
     # DEC RCX / JZ done / CALL self / ADD RAX,1 / done: RET.
     # The failed recursion must leave the cached image reusable.
     recursive = bytes.fromhex('48 ff c9 74 09 e8 f6 ff ff ff 48 83 c0 01 c3')

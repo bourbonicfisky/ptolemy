@@ -157,7 +157,7 @@ PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin PT_JIT_CPU=apple-m1 sh test
 The script exits on the first failure. Check the final comparison counts,
 the per-guest continuation checks and the cache assertions separately.
 The Python reference and QEMU cases overlap. Do not sum them as independent
-tests. Each invocation also compares 351 cooperative continuations against
+tests. Each invocation also compares 359 cooperative continuations against
 QEMU-only controls. These use the same physical Mac for both build targets.
 
 ### How to read the measurements
@@ -359,7 +359,9 @@ The callee reads its argument through the existing checked RAM path.
 
 The stack worker supports the standard PUSH RBP and MOV RBP,RSP
 prologue, signed byte offsets for RBP-based loads, stores and LEA,
-and POP RBP. Frame access checks the full guest address, alignment and
+and POP RBP. Both LEAVE and MOV RSP,RBP followed by POP RBP can
+discard allocated locals. The restored stack pointer must identify an
+aligned data slot in the current frame. Frame access checks the full guest address, alignment and
 nearest return PC. A direct RBP reference may use the bounded red zone.
 Stores through a copied pointer require allocated space.
 
@@ -369,6 +371,9 @@ addresses independently of QEMU. Tests cover nested calls, stack locals,
 by-reference arguments, array reductions and red-zone spills. The direct
 worker suite checks 1,176 RBP cases, including unaligned accesses, signed
 displacement limits and high addresses sharing the same low bits.
+Another 180 cases cover all 15 stack depths with LEAVE and both register
+encodings of MOV RSP,RBP. QEMU tests check that arithmetic flags survive
+frame teardown. Invalid restores must leave the original state intact.
 
 ### Result-driven calls
 
