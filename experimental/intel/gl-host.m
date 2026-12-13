@@ -1,7 +1,9 @@
-// A single local connection, fixed-size triangle lists, RGBA readback.
+// Local connections, fixed-size triangle lists, RGBA readback.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "gl-runs.h"
+#include "gl-bounds.h"
+#include "gl-timing.h"
 #include <arpa/inet.h>
 #include <math.h>
 #include <signal.h>
@@ -115,8 +117,35 @@ static BOOL render(Batch *batch, BOOL cpu) {
     return YES;
 }
 
+// Verify that drawing only the projected region over the demo's clear
+// color would reproduce the entire reference image, including edge pixels.
+static int checkBounds(void) {
+    unsigned seed = 42;
+    for (int n = 0; n < 96; ++n) {
+        Batch test = {0};
+        float centerX = (int)(n % 3) - 1, centerY = (int)(n / 3 % 3) - 1;
+        for (int i = 0; i < VERTICES; i++) {
+            float x = centerX + (int)(rand_r(&seed) % 101) * .01f - .5f;
+            float y = centerY + (int)(rand_r(&seed) % 101) * .01f - .5f;
+            test.v[i] = (Vertex){fmaxf(-1, fminf(x, 1)), fmaxf(-1, fminf(y, 1)), 0, 1, 0, 0};
+        }
+        PixelRect r = boundsForBatch(&test);
+        if (r.x < 0 || r.y < 0 || r.width <= 0 || r.height <= 0 ||
+            r.x + r.width > WIDTH || r.y + r.height > HEIGHT ||
+            r.width * r.height >= WIDTH * HEIGHT) return 1;
+        referenceFrame(test);
+        for (int y = 0; y < HEIGHT; y++) for (int x = 0; x < WIDTH; x++) {
+            if (x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height) continue;
+            if (memcmp(pixels[y][x], (uint8_t[]){9,14,31,255}, 4)) return 1;
+        }
+    }
+    puts("PASS: projected draw bounds cover all non-background pixels in 96 scenes");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
+        if (argc == 2 && !strcmp(argv[1], "--check-bounds")) return checkBounds();
         BOOL cpu = argc>1 && !strcmp(argv[1],"--reference");
         if (!cpu && !setupMetal()) return 1;
         Batch batch = {0};
@@ -130,7 +159,8 @@ int main(int argc, char **argv) {
         printf("PASS: %s depth and RGBA readback\n",cpu ? "CPU reference" : "Metal");
         if (argc<2 || strcmp(argv[argc-1],"--serve")) return 0;
         signal(SIGPIPE,SIG_IGN);
-        alarm(300);
+        BOOL compare = argc >= 4 && !strcmp(argv[argc-3], "--compare");
+        alarm(compare ? 540 : 300);
         int server=socket(AF_INET,SOCK_STREAM,0);
         struct sockaddr_in address={.sin_family=AF_INET,.sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
         socklen_t len=sizeof(address);
@@ -138,30 +168,41 @@ int main(int argc, char **argv) {
             getsockname(server,(void *)&address,&len)) return 1;
         printf("PORT %d\n",ntohs(address.sin_port));
         fflush(stdout);
-        int fd=accept(server,NULL,NULL);
-        close(server);
-        if (fd<0) return 1;
-        BOOL packed = argc >= 3 && !strcmp(argv[argc-2], "--packed");
-        static uint8_t payload[sizeof(uint32_t) + FRAME_BYTES];
-        unsigned long long sent = 0;
-        unsigned frames=0;
-        while (transfer(fd,&batch,sizeof(batch),0)) {
-            @autoreleasepool {
-                if (!render(&batch,cpu)) return 1;
-                if (packed) {
-                    uint32_t size = packFrame(payload + sizeof(uint32_t), (const uint8_t *)pixels);
-                    memcpy(payload, &size, sizeof(size));
-                    if (!transfer(fd, payload, sizeof(size) + size, 1)) return 1;
-                    sent += size + sizeof(size);
-                } else {
-                    if (!transfer(fd,pixels,sizeof(pixels),1)) return 1;
-                    sent += sizeof(pixels);
+        for (int run=0; run < (compare ? 4 : 1); ++run) {
+            int fd=accept(server,NULL,NULL);
+            if (fd<0) return 1;
+            BOOL packed = argc >= 3 && !strcmp(argv[argc-2], "--packed");
+            static uint8_t payload[sizeof(uint32_t) + FRAME_BYTES];
+            unsigned long long sent = 0;
+            uint64_t renderTicks=0, returnTicks=0;
+            unsigned frames=0;
+            while (transfer(fd,&batch,sizeof(batch),0)) {
+                @autoreleasepool {
+                    uint64_t start = mach_absolute_time();
+                    if (!render(&batch,cpu)) return 1;
+                    uint64_t rendered = mach_absolute_time();
+                    renderTicks += rendered - start;
+                    if (packed) {
+                        uint32_t size = packFrame(payload + sizeof(uint32_t), (const uint8_t *)pixels);
+                        memcpy(payload, &size, sizeof(size));
+                        if (!transfer(fd, payload, sizeof(size) + size, 1)) return 1;
+                        sent += size + sizeof(size);
+                    } else {
+                        if (!transfer(fd,pixels,sizeof(pixels),1)) return 1;
+                        sent += sizeof(pixels);
+                    }
+                    returnTicks += mach_absolute_time() - rendered;
+                    frames++;
                 }
-                frames++;
             }
+            close(fd);
+            printf("Host mean ms render %.3f encode and send %.3f\n",
+                   meanMillis(renderTicks, frames), meanMillis(returnTicks, frames));
+            printf("Rendered %u guest batches, %llu response bytes\n", frames, sent);
+            fflush(stdout);
+            if (!frames) return 1;
         }
-        close(fd);
-        printf("Rendered %u guest batches, %llu response bytes\n", frames, sent);
-        return frames ? 0 : 1;
+        close(server);
+        return 0;
     }
 }

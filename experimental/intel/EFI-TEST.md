@@ -202,8 +202,9 @@ pipeline without a guest. Exit 77 means there is no visible device.
 The default requires Metal. Add `--reference` for the CPU rasterizer.
 Add `--guest` with either renderer to serve a single instrumented cube
 executable to a running disposable NAT guest. Run the printed command
-in the guest installer Terminal. The host closes the listener after one
-connection and limits the session to five minutes.
+in the guest installer Terminal. The default host accepts one connection
+with a five-minute time limit.
+The comparison mode accepts four connections with a nine-minute limit.
 
 The compiled demo redirects glBegin(GL_QUADS), glColor3ubv, glVertex3fv
 and glEnd. It reads the guest's model-view and orthographic projection
@@ -211,8 +212,9 @@ matrices, splits six flat-colored quads into twelve triangles and sends
 normalized coordinates to a loopback renderer. The Metal shader maps
 OpenGL depth to [0,1] and flips Y for bottom-up glDrawPixels readback.
 The CPU reference and Metal use the same fixed 480x360 RGBA protocol.
-A full frame travels back to the guest per draw. This is a correctness
-test with a substantial copy cost. It supports only this compiled demo,
+A full frame travels back to the guest per draw. The guest submits only
+the projected rectangle to glDrawPixels after the sample clears its buffer.
+The full-frame copy still has a cost. It supports only this compiled demo,
 with no changes to system OpenGL, WindowServer or third-party apps.
 
 In the retail installer the CPU reference returned 141 frames in the
@@ -265,6 +267,48 @@ The first run used the same executable from the prior local GL test.
 The compressed responses saved 99.2% compared with shipping 160 full
 frames. This ratio depends on the scene. The host path was slower than
 local rendering. These results do not establish GPU acceleration.
+
+### Measuring guest pixel submission
+
+Run the following separately, after opening Terminal in the installer.
+
+```sh
+python3 test-gl-bridge.py --reference --guest --library --compare
+python3 test-gl-bridge.py --reference --guest --library --verify
+```
+
+The first command prints a guest loop that alternates the order of two
+pairs. PT_GL_FULL=1 submits the whole 480x360 image. The default projects
+the vertices into window coordinates, rounds outward, pads by one pixel
+and clamps to the viewport. GL_UNPACK_ROW_LENGTH preserves the original
+stride when drawing from the first pixel in the rectangle. The sample
+clears the framebuffer to the same background as the host before every
+draw. This optimization depends on that behavior.
+
+The second command compares the first GL back buffer to the full decoded
+host image. It checks all 172800 RGB pixels, tolerates a one-unit rounding
+difference per channel and ignores alpha. Run it separately because
+reading pixels forces synchronization. The retail installer verification
+reported zero out-of-tolerance pixels and zero GL errors. A separate
+bounded test of BGRA with reversed packed integers gave 341 and 342
+frames versus 341 and 340 for RGBA, so the bridge retains RGBA.
+
+See [GL-SAMPLES.csv](GL-SAMPLES.csv) for the four retail installer runs
+on the CPU reference renderer. Each run uses the same 20-second guest
+clock interval and the same intentional event waits.
+
+| Pixel submission | Frames per run | Mean pixels per frame | Mean guest draw time |
+| --- | --- | ---: | ---: |
+| Full | 163, 164 | 172800 | 89.44 ms |
+| Projected rectangle | 340, 342 | 48210 | 26.14 ms |
+| Local OpenGL control | 353, 354 | — | — |
+
+Geometry covers the matrix and vertex work. Exchange includes network
+transit, host rendering, encoding and the response. Host render and reply
+durations are measured separately on the host and overlap that interval.
+Decode expands pixel runs. Draw measures guest GL submission and state
+restoration, excluding the buffer swap. Timings use each system's own
+mach clock. These are workload measurements, not display refresh rates.
 
 ## Direct display and Metal
 

@@ -1,5 +1,5 @@
 // Single-context immediate mode subset shared by the two cube clients.
-#include "gl-wire.h"
+#include "gl-bounds.h"
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <math.h>
@@ -61,11 +61,14 @@ static int tryVertex(const GLfloat *point) {
     return 1;
 }
 
-static void drawHostPixels(void) {
+static void drawHostPixels(PixelRect rect) {
     glPushAttrib(GL_DEPTH_BUFFER_BIT | GL_CURRENT_BIT);
     glDisable(GL_DEPTH_TEST);
-    glWindowPos2i(0, 0);
-    glDrawPixels(WIDTH, HEIGHT, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    glPushClientAttrib(GL_CLIENT_PIXEL_STORE_BIT);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, WIDTH);
+    glWindowPos2i(rect.x, rect.y);
+    glDrawPixels(rect.width, rect.height, GL_RGBA, GL_UNSIGNED_BYTE, pixels[rect.y][rect.x]);
+    glPopClientAttrib();
     glPopAttrib();
 }
 
@@ -80,7 +83,7 @@ static void presentHost(void) {
         fputs("Host frame transfer failed\n", stderr);
         exit(1);
     }
-    drawHostPixels();
+    drawHostPixels(boundsForBatch(&batch));
 }
 
 #define glBegin beginQuads

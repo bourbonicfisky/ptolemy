@@ -37,6 +37,7 @@ clang -arch x86_64 -mmacosx-version-min=10.6 -dynamiclib -Wall -Werror -O2 -fram
 otool -l "$tmp/pt.dylib" | grep -q 'sectname __interpose'
 clang -Wall -Werror -O2 -fobjc-arc -framework Metal -framework Foundation gl-host.m -o "$tmp/gl-host"
 "$tmp/gl-host" --reference
+"$tmp/gl-host" --check-bounds
 python3 -B test-gl-wire.py "$tmp/gl-host"
 unavailable=0
 check_metal() {

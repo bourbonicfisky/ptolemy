@@ -50,7 +50,9 @@ PT_TARGET with `sh boot-snow.sh --installed` after the installer exits.
 The [web proxy and graphics bridge tests](EFI-TEST.md#public-web-access-through-the-host)
 cover public GET requests through a host proxy and a cube that sends OpenGL
 quads to the host. Use `python3 test-gl-bridge.py --reference --guest --library`
-for the standalone cube with an optional per-process library. The CPU reference path works end to end.
+for the standalone cube with an optional per-process library. Use
+`--compare` for [paired draw measurements](EFI-TEST.md#measuring-guest-pixel-submission)
+or `--verify` for guest RGB readback. The CPU reference path works end to end.
 Metal hardware execution and Quartz Extreme remain outstanding.
 
 The Intel experiment runs separately from the PowerPC launcher. No Apple

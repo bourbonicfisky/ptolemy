@@ -9,7 +9,7 @@ import tempfile
 from vm_storage import vm_root
 
 
-def deliver(work, port, library):
+def deliver(work, port, library, compare, verify):
     guest = work / 'cube'
     subprocess.run(['clang', '-arch', 'x86_64', '-mmacosx-version-min=10.6',
                     '-nostdlib', '-Wl,-e,_start', '-Wl,-no_pie', '-Wall', '-O2',
@@ -32,7 +32,16 @@ def deliver(work, port, library):
         command = f"cd /var/tmp && cat < {source} > pt-cube && chmod +x pt-cube && "
         if library:
             command += f"cat < {source} > pt.dylib && DYLD_INSERT_LIBRARIES=./pt.dylib "
-        print(command + "./pt-cube", flush=True)
+        if verify:
+            command += "PT_GL_VERIFY=1 "
+        if compare:
+            # Each process gets the same library and GL workload. Reverse
+            # the order in the second pair to reduce warm-up bias.
+            setup, _, launch = command.rpartition(' && ')
+            print(setup + ' && for f in 1 0 0 1; do PT_GL_FULL=$f ' +
+                  launch + './pt-cube; done', flush=True)
+        else:
+            print(command + "./pt-cube", flush=True)
         for file in files:
             client, _ = sender.accept()
             with client:
@@ -45,7 +54,13 @@ def main():
     parser.add_argument('--reference', action='store_true', help='Use CPU rasterization instead of Metal')
     parser.add_argument('--guest', action='store_true', help='Serve the cube to a running NAT guest')
     parser.add_argument('--library', action='store_true', help='Use a separate GL library and compressed frames')
+    parser.add_argument('--compare', action='store_true', help='Compare full and bounded pixel draws in four runs')
+    parser.add_argument('--verify', action='store_true', help='Compare the first guest back buffer to the host pixels')
     options = parser.parse_args()
+    if options.verify and not options.library:
+        parser.error('--verify requires --library')
+    if options.compare and not options.library:
+        parser.error('--compare requires --library')
     if options.library and not options.guest:
         parser.error('--library requires --guest')
     os.chdir(Path(__file__).resolve().parent)
@@ -58,13 +73,15 @@ def main():
         args = [exe] + (['--reference'] if options.reference else [])
         if not options.guest:
             return subprocess.run(args, timeout=30).returncode
+        if options.compare:
+            args.append('--compare')
         if options.library:
             args.append('--packed')
         with subprocess.Popen(args + ['--serve'], stdout=subprocess.PIPE, text=True) as host:
             try:
                 for line in host.stdout:
                     if line.startswith('PORT '):
-                        deliver(work, int(line.split()[1]), options.library)
+                        deliver(work, int(line.split()[1]), options.library, options.compare, options.verify)
                     else:
                         print(line, end='', flush=True)
                 return host.wait()
