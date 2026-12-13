@@ -562,6 +562,38 @@ fell from 58 to 52 calls. Waiting for four empty replies retained all
 58 and still cut the sustained case to 62 handoffs. These thresholds
 are test cases. No guest-independent optimum is assumed.
 
+### Resident request replay
+
+Run the retry tests separately with five boots per policy to rotate the
+launch order and print medians. `PT_JIT_RETRY_ROUNDS` accepts 1–25, with
+one pass by default. The full suite also includes these tests.
+
+```sh
+PT_JIT_RETRY_ROUNDS=5 sh test-jit.sh --retry
+```
+
+The live measurement includes worker and QEMU startup, guest execution,
+Python and serial transfers. Each policy runs against a separate QEMU
+control that returns every call. The test verifies both the last native
+return and the state after the guest completes its local window.
+
+`jit/replay.py` groups the recorded inputs by immutable code version.
+`--replay` accepts one linked directory with its 64-bit anchor followed
+by a little-endian 16-bit row count (1–256). Each row has a one-byte
+limit (1–64) and a 400-byte input frame. One warm pass installs code.
+Five timed samples repeat the trace with at least 65,536 attempted calls
+per sample. Output includes a 32-bit repetition count, five 64-bit
+nanosecond durations, and the status, completion count and full frame
+for every row. Zero progress must preserve the entire input. A compiled
+entry becomes a cache hit on replay.
+
+Reported replay time sums the per-version median times normalized to
+one trace. It includes state copies, entry selection, translated work
+and failed attempts. It excludes QEMU fallback, guest scheduling,
+directory changes, serial transfers and Python. Results measure native
+request costs only. Subtracting them from live time cannot isolate
+the cost of a single context switch.
+
 ### In-process execution and timing
 
 `linked_slice` lets a single-threaded native caller run a resident entry

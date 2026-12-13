@@ -220,12 +220,91 @@ static int in_process(Cache *cache) {
            fwrite(&expected_flags, 8, 1, stdout) != 1 || !write_state(&expected, 1, 1);
 }
 
+// Replay captured request frames for one immutable directory. Keep the
+// warm results for comparison outside the timed loop. No guest execution,
+// protocol parsing, translation or directory changes belong in a sample.
+typedef struct {
+    State state;
+    uint64_t flags;
+    unsigned done;
+    int status;
+} ReplayFrame;
+
+static int replay(Cache *cache) {
+    enum { MAX_ROWS = 256, SAMPLES = 5 };
+    static ReplayFrame input[MAX_ROWS], warm[MAX_ROWS], output[MAX_ROWS];
+    Image images[FUNCTION_SLOTS];
+    unsigned limits[MAX_ROWS];
+    uint64_t pc, samples[SAMPLES];
+    uint16_t rows;
+    if (fread(&pc, 8, 1, stdin) != 1)
+        return 2;
+    int count = read_directory(images, getchar());
+    if (!count || fread(&rows, 2, 1, stdin) != 1 || !rows || rows > MAX_ROWS)
+        return 2;
+    for (unsigned i = 0; i < rows; i++) {
+        int limit = getchar();
+        State *s = &input[i].state;
+        if (limit < 1 || limit > MAX_BATCH || fread(&input[i].flags, 8, 1, stdin) != 1 ||
+            !read_registers(s, 1, 1) || fread(s->ram, 1, RAM_SIZE, stdin) != RAM_SIZE)
+            return 2;
+        limits[i] = (unsigned)limit;
+    }
+    if (getchar() != EOF || ferror(stdin))
+        return 2;
+
+    uint32_t repeats = 1;
+    for (unsigned trial = 0; trial <= SAMPLES; trial++) {
+        Stats before = cache_stats(cache);
+        uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+        for (unsigned r = 0; r < repeats; r++) {
+            for (unsigned i = 0; i < rows; i++) {
+                ReplayFrame *out = &output[i];
+                *out = input[i];
+                out->status = linked_chain(cache, images, !trial && !i ? count : 0,
+                                           pc, limits[i], select_caller, &pc,
+                                           &out->done, &out->state, &out->flags);
+            }
+        }
+        uint64_t elapsed = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - start;
+        Stats after = cache_stats(cache);
+        if (!trial) {
+            if (!after.links)
+                return 3;
+            unsigned attempts = 0;
+            for (unsigned i = 0; i < rows; i++)
+                attempts += output[i].done + (output[i].status != 0);
+            if (!attempts)
+                return 3;
+            repeats = 1 + 65536 / attempts;
+            memcpy(warm, output, rows * sizeof *warm);
+        } else {
+            if (before.translations != after.translations || before.links != after.links ||
+                memcmp(warm, output, rows * sizeof *warm))
+                return 4;
+            samples[trial-1] = elapsed;
+        }
+    }
+    if (fwrite(&repeats, 4, 1, stdout) != 1 || fwrite(samples, sizeof samples, 1, stdout) != 1)
+        return 1;
+    for (unsigned i = 0; i < rows; i++) {
+        int status = warm[i].status;
+        if (putchar(status < 0 ? 'U' : status ? 'F' : 'H') == EOF ||
+            putchar(warm[i].done) == EOF || fwrite(&warm[i].flags, 8, 1, stdout) != 1 ||
+            !write_state(&warm[i].state, 1, 1))
+            return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     enum Mode mode = HANDOFF;
-    int timed = 0;
+    int timed = 0, replaying = 0;
     if (argc == 2) {
         if (!strcmp(argv[1], "--in-process"))
             timed = 1;
+        else if (!strcmp(argv[1], "--replay"))
+            replaying = 1;
         else if (!strcmp(argv[1], "--function"))
             mode = FUNCTION;
         else if (!strcmp(argv[1], "--dispatch"))
@@ -252,7 +331,8 @@ int main(int argc, char **argv) {
         perror("cache_create");
         return 1;
     }
-    int status = timed ? in_process(cache) : argc == 2 ? worker(cache, mode) : benchmark(cache);
+    int status = replaying ? replay(cache) : timed ? in_process(cache) :
+                 argc == 2 ? worker(cache, mode) : benchmark(cache);
     cache_destroy(cache);
     return status;
 }

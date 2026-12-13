@@ -2,12 +2,14 @@
 from pathlib import Path
 import os
 import random
+from statistics import median
 import struct
 import subprocess
 import time
 
 from handoff import HERE, STACK_FRAME, boot, compile_caller
 from soak import compare
+from replay import check_invalid, replay
 from test_function_flags import reference
 
 
@@ -196,6 +198,7 @@ def check_mixed(trials):
 
 
 def check_retry():
+    check_invalid()
     # With no worker every request completes just one local call, giving
     # an independent QEMU frame for every possible return and restart.
     plan = [(2, 64), (1, 16), (0, 4), (0, 4), (3, 7), (2, 17)]
@@ -227,11 +230,26 @@ def compare_retry(plan, passes, images, parts, original=None):
     prepare(plan, passes, images, chain=True, retry=1)
     singles = [(v, n) for v, width in plan for n in range(width, 0, -1)]
     trace, _, _ = run(singles, passes, False, images, parts, chain=True)
-    results = {}
-    for cap, after in ((1, 1), (2, 1), (4, 1), (8, 1), (8, 4)):
-        prepare(plan, passes, images, chain=True, retry=cap, after=after)
-        key = cap if after == 1 else 'delayed'
-        results[key] = verify_retry(plan, passes, images, parts, trace, cap, after, original)
+    rounds = int(os.environ.get('PT_JIT_RETRY_ROUNDS', '1'))
+    if not 1 <= rounds <= 25:
+        raise ValueError('PT_JIT_RETRY_ROUNDS must be 1..25')
+    policies = [(1, 1), (2, 1), (4, 1), (8, 1), (8, 4)]
+    results, timings = {}, {}
+    for trial in range(rounds):
+        # Rotate which policy runs first across successive boots.
+        offset = trial % len(policies)
+        for cap, after in policies[offset:] + policies[:offset]:
+            prepare(plan, passes, images, chain=True, retry=cap, after=after)
+            key = cap if after == 1 else 'delayed'
+            counts, live, native = verify_retry(plan, passes, images, parts, trace, cap, after, original)
+            if results.setdefault(key, counts) != counts:
+                raise RuntimeError('inconsistent retry counts across boots')
+            timings.setdefault(key, []).append((live, native))
+    if rounds > 1:
+        for key, samples in timings.items():
+            live, native = zip(*samples)
+            print(f'MEDIAN: {len(trace)} calls, policy {key}, {rounds} runs, '
+                  f'{median(live)*1000:.2f} ms live, {median(native):.0f} ns native replay')
     if results['delayed'][0] != results[1][0]:
         raise RuntimeError('delayed retry lost supported calls in fixture')
     return results
@@ -276,9 +294,11 @@ def verify_retry(plan, passes, images, parts, trace, cap, after, original):
         raise RuntimeError('initial native runs differ from whole-remainder fallback')
     if pos != len(trace) or not recovered:
         raise RuntimeError('incomplete retry trace')
+    elapsed = replay(images, parts, requests, frames, routes, metrics['prefixes'])
     print(f'PASS: {pos} calls, retry cap {cap} after {after}, {baseline+recovered} native, '
-          f'{pos-baseline-recovered} local, {len(requests)} handoffs, {metrics["wire"]} bytes')
-    return baseline+recovered, len(requests)
+          f'{pos-baseline-recovered} local, {len(requests)} handoffs, {metrics["wire"]} bytes, '
+          f'{elapsed:.0f} ns native replay')
+    return (baseline+recovered, len(requests)), metrics["seconds"], elapsed
 
 
 def check_chain_trace():
