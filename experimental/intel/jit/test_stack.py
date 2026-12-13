@@ -3,7 +3,9 @@ import random
 import struct
 import subprocess
 
-from handoff import FRAME, RAM_OFFSET
+from handoff import STACK_FRAME as FRAME
+
+RAM_OFFSET = FRAME - 256
 
 # The wire order differs from the ModRM numbering.
 REGS = (0, 1, 2, 3, 8, 9, 6, 7)
@@ -78,7 +80,46 @@ def check_locals():
     print(f'PASS: {len(cases)} local access and red-zone boundary cases')
 
 
+def check_frame_pointer():
+    # Deliberately vary incoming RBP, including values that miss the RAM window.
+    # The top sixteen bytes below the saved PC are allocated data slots.
+    rng = random.Random(106)
+    requests, cases = bytearray(), []
+    for width in (4, 8):
+        rex = bytes([0x4c if width == 8 else 0x44])
+        for disp in (-128, -8, 0, 127):
+            code = (b'\x50\x50' + rex + bytes([0x89, 0x45, disp & 255])
+                    + rex + bytes([0x8b, 0x4d, disp & 255]) + b'\x58\x58\xc3')
+            previous = None
+            for addr in [*range(0x6078, 0x6108), 0, (1 << 64)-1, 0xffffffff00006080]:
+                frame = bytearray(rng.getrandbits(8) for _ in range(FRAME))
+                struct.pack_into('<Q', frame, 0, 0xad7)
+                struct.pack_into('<Q', frame, 72, (addr - disp) & ((1 << 64)-1))
+                requests.extend(struct.pack('<BQ', len(code), 0x9000) + frame + code)
+                if 0x6080 <= addr < 0x60f8 and addr % width == 0:
+                    frame[-24:-8] = frame[8:16] * 2
+                    offset = RAM_OFFSET + addr - 0x6000
+                    frame[offset:offset+width] = frame[40:40+width]
+                    frame[48:56] = frame[40:40+width] + bytes(8-width)
+                    frame[8:16] = frame[-16:-8]
+                    response = (b'H' if previous else b'C') + frame
+                else:
+                    response = b'F'
+                previous = code
+                cases.append((addr, disp, width, response))
+    output = subprocess.check_output(['./jit', '--stack'], input=requests, timeout=10)
+    position = 0
+    for addr, disp, width, response in cases:
+        if output[position:position+len(response)] != response:
+            raise RuntimeError(f'RBP mismatch at {addr:#x}, displacement {disp}, width {width}')
+        position += len(response)
+    if position != len(output):
+        raise RuntimeError('unexpected extra frame-pointer output')
+    print(f'PASS: {len(cases)} RBP accesses across alignment and address boundaries')
+
+
 def main():
+    check_frame_pointer()
     check_locals()
     rng = random.Random(106)
     requests = bytearray()

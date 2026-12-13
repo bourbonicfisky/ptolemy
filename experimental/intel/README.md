@@ -157,7 +157,7 @@ PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin PT_JIT_CPU=apple-m1 sh test
 The script exits on the first failure. Check the final comparison counts,
 the per-guest continuation checks and the cache assertions separately.
 The Python reference and QEMU cases overlap. Do not sum them as independent
-tests. Each invocation also compares 315 cooperative continuations against
+tests. Each invocation also compares 351 cooperative continuations against
 QEMU-only controls. These use the same physical Mac for both build targets.
 
 ### How to read the measurements
@@ -198,7 +198,7 @@ the following medians of the three per-run medians, in milliseconds.
 ### Cooperative routine handoff
 
 `test-jit.sh` boots a three-sector guest for each single routine. The guest
-sends its own code and a 392-byte frame over COM1. The frame contains
+sends its own code and a 392-byte frame over COM1 by default. The frame contains
 RFLAGS, eight GPRs, four XMM registers and the 256-byte memory window.
 A persistent JIT worker runs a private copy. The host compares all 256
 returned RAM bytes with the input. When they match, the guest receives
@@ -302,9 +302,12 @@ range invalidation, the final byte of the address space and wrapping images.
 
 ### Local calls and returns
 
-The opt-in `--stack` worker uses the addressed request format and accepts
+The opt-in `--stack` worker extends the addressed request format with
+RBP after RDI. Both ends use a 400-byte frame and 144-byte register
+section in this mode. Other workers retain their existing layouts.
+Stack mode accepts
 direct near CALL rel32 within one 192-byte image, RET and 64-bit register
-PUSH/POP for the eight modeled GPRs. Each call consumes one unit of the
+PUSH/POP for the original eight GPRs plus RBP. Each call consumes one unit of the
 same execution budget as a backward branch. The decoder checks target
 boundaries. Returns select only known continuations using direct ARM64
 branches. The guest stack holds full x86 return addresses.
@@ -348,9 +351,24 @@ allocation size, offset and width against an independent Python model.
 `jit/byref.c` passes a local variable to another function by address.
 Copying RSP to a modeled register produces a guest address. A 64-bit
 store through a plain base register in stack mode must point exactly
-at the current top data slot. Tests try each byte address in the window,
-a stale pointer after another push and a pointer to the outer return PC.
+at an aligned, allocated data slot in the current frame. Tests try each byte
+address in the window, a pointer after release and a pointer to the outer return PC.
 The callee reads its argument through the existing checked RAM path.
+
+### Frame pointers
+
+The stack worker supports the standard PUSH RBP and MOV RBP,RSP
+prologue, signed byte offsets for RBP-based loads, stores and LEA,
+and POP RBP. Frame access checks the full guest address, alignment and
+nearest return PC. A direct RBP reference may use the bounded red zone.
+Stores through a copied pointer require allocated space.
+
+`jit/frame_cases.py` pins nine Clang objects built with
+`-fno-omit-frame-pointer` and predicts the saved RBP chain and return
+addresses independently of QEMU. Tests cover nested calls, stack locals,
+by-reference arguments, array reductions and red-zone spills. The direct
+worker suite checks 1,176 RBP cases, including unaligned accesses, signed
+displacement limits and high addresses sharing the same low bits.
 
 ### Result-driven calls
 

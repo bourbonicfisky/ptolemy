@@ -128,6 +128,39 @@ static unsigned local_access(const uint8_t *p, unsigned i, unsigned len, unsigne
     return i;
 }
 
+// X13 holds a guest address. Validate its offset and alignment before
+// indexing RAM. The first set bit in X6 marks the nearest return PC.
+// Permit the red zone only for direct frame-relative accesses.
+static unsigned checked_slot(uint32_t *out, unsigned n, unsigned pc, int wide, int red_zone) {
+    out[n++] = 0xd14019ad; // SUB X13,X13,#0x6000
+    out[n++] = 0xd347fdae; // LSR X14,X13,#7
+    out[n++] = 0xd10005ce; // SUB X14,X14,#1
+    n = stack_guard(out, n, 0xb400006e, pc); // CBZ X14, offset in [128,255]
+    out[n++] = wide ? 0xd34009ae : 0xd34005ae; // UBFX low 3 or 2 bits
+    n = stack_guard(out, n, 0xb400006e, pc);
+    out[n++] = 0xcb0501ae; // SUB X14,X13,X5
+    if (!red_zone)
+        n = stack_guard(out, n, 0xb6f8006e, pc); // TBZ X14,#63
+    out[n++] = 0xdac000cc; // RBIT X12,X6
+    out[n++] = 0xdac0118c; // CLZ X12,X12
+    out[n++] = 0xcb0c0dce; // SUB X14,X14,X12,LSL #3
+    return stack_guard(out, n, 0xb7f8006e, pc); // TBNZ X14,#63, below return PC
+}
+
+static unsigned frame_access(uint32_t *out, unsigned n, unsigned pc, int disp,
+                             unsigned op, unsigned reg, int wide) {
+    out[n++] = 0xf940140d; // LDR X13,[X0,#40] (private guest RBP)
+    out[n++] = (disp < 0 ? 0xd10001ad : 0x910001ad) | ((unsigned)(disp < 0 ? -disp : disp) << 10);
+    if (op == 0x8d) {
+        out[n++] = 0xaa0d03e0 | reg; // LEA produces a guest address
+        return n;
+    }
+    n = checked_slot(out, n, pc, wide, 1);
+    unsigned access = op == 0x89 ? 0xb82d69e0 | reg : 0xb86d69ec;
+    out[n++] = access | (wide ? 0x40000000 : 0);
+    return n;
+}
+
 // Decode one scalar instruction. Writes are confined to checked stack slots.
 static unsigned function_scalar(const uint8_t *p, unsigned i, unsigned len,
                                 unsigned pc, uint32_t *out, unsigned *words, int stack) {
@@ -154,6 +187,12 @@ static unsigned function_scalar(const uint8_t *p, unsigned i, unsigned len,
     unsigned reg = group | ((rex & 4) << 1), rm = (m & 7) | ((rex & 1) << 3);
     unsigned n = *words, lhs = rm+1, rhs = reg+1, dst = lhs;
     unsigned wide = (rex & 8) ? 0x80000000u : 0;
+    if (stack && rex == 0x48 && op == 0x89 && m == 0xe5) {
+        out[n++] = 0x914018ac; // MOV RBP,RSP (guest address)
+        out[n++] = 0xf900140c; // STR X12,[X0,#40]
+        *words = n;
+        return i;
+    }
     // MOV r64,RSP exposes the guest address, never a pointer into State.
     if (stack && wide && op == 0x89 && m >= 192 && reg == 4 && supported(rm)) {
         out[n++] = 0x914018a0 | dst; // ADD Xdst,X5,#6,LSL #12
@@ -172,7 +211,16 @@ static unsigned function_scalar(const uint8_t *p, unsigned i, unsigned len,
     if (m < 192) {
         Insn load = {.wide = 1, .needed = NZCV, .src = 12};
         int local = stack && rm == 4 && !(rex & 2) && i < len && p[i] == 0x24;
-        if (local) {
+        int frame = stack && rm == 5 && (m >> 6) == 1;
+        if (frame) {
+            if (i == len || (!wide && (op == 0x8d || op == 0x1af)))
+                return 0;
+            n = frame_access(out, n, pc, (int8_t)p[i++], op, reg+1, wide != 0);
+            if (op == 0x89 || op == 0x8d) {
+                *words = n;
+                return i;
+            }
+        } else if (local) {
             if (op == 0x89)
                 return local_access(p, i, len, pc, m, reg+1, wide != 0, out, words);
             if (op == 0x8d || (op == 0x1af && !wide))
@@ -186,13 +234,10 @@ static unsigned function_scalar(const uint8_t *p, unsigned i, unsigned len,
         if (!i)
             return 0;
         if (stack && op == 0x89 && !local && m < 64 && (m & 7) != 4) {
-            // Clang -Oz copies RSP into a GPR before storing a local.
-            // Permit [base] only when it still names the top data slot.
-            n = check_slots(out, n, pc, 1, 0);
-            out[n++] = 0xd140180d | (load.base << 5);
-            out[n++] = 0xcb0501ad; // SUB X13,X13,X5
-            n = stack_guard(out, n, 0xb400006d, pc);
-            out[n++] = 0xf82569e0 | (reg+1);
+            // A copied pointer may address any live data slot in this frame.
+            out[n++] = 0xaa0003ed | (load.base << 16); // MOV X13,Xbase
+            n = checked_slot(out, n, pc, 1, 0);
+            out[n++] = 0xf82d69e0 | (reg+1);
             *words = n;
             return i;
         }
@@ -212,7 +257,7 @@ static unsigned function_scalar(const uint8_t *p, unsigned i, unsigned len,
         if (op != 0x8b && op != 0x1af && op != 3 && op != 0x2b &&
             op != 0x33 && op != 0x23 && op != 0x0b)
             return 0;
-        if (!local)
+        if (!local && !frame)
             n += memory(&load, pc, out+n);
         if (op == 0x1af) {
             // Only accept IMUL in a chain ending in a flag producer.
@@ -363,14 +408,19 @@ static unsigned emit_function(const uint8_t *p, unsigned len, uint32_t *out, int
             unsigned extended = op == 0x41 ? 8 : 0;
             i += !!extended;
             unsigned instr = p[i++], reg = (instr & 7) + extended;
-            if (!supported(reg))
+            if (!supported(reg) && reg != 5)
                 return 0;
+            unsigned host = reg == 5 ? 12 : reg+1;
             if (instr & 8) {
                 // A data pop cannot consume a return address or the sentinel.
                 n = stack_guard(out, n, 0x36000066, pc); // TBZ X6,#0
-                n = stack_pop(out, n, reg+1);
+                n = stack_pop(out, n, host);
+                if (reg == 5)
+                    out[n++] = 0xf900140c; // POP RBP
             } else {
-                n = stack_push(out, n, pc, reg+1, 0);
+                if (reg == 5)
+                    out[n++] = 0xf940140c; // PUSH RBP
+                n = stack_push(out, n, pc, host, 0);
             }
         } else if (op == 0xc3) {
             if (stack)

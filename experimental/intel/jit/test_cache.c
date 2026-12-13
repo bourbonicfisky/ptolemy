@@ -391,8 +391,8 @@ static void stack_locals(Cache *c) {
     assert(stack_run_at(c, pc, fractional, sizeof fractional, &s, &flags) < 0);
     assert(flags == 0xad7 && !memcmp(&s, &original, sizeof s));
 
-    // A stale copy of RSP must not address an older slot after another PUSH.
-    const uint8_t stale[] = {0x50,0x48,0x89,0xe0,0x51,0x48,0x89,0x38,0x59,0x58,0xc3};
+    // A copied address is stale once its slot has been released.
+    const uint8_t stale[] = {0x50,0x48,0x89,0xe0,0x59,0x48,0x89,0x38,0xc3};
     assert(stack_run_at(c, pc, stale, sizeof stale, &s, &flags) == 6);
     const uint8_t alias_pc[] = {0x48,0x89,0xe0,0x48,0x89,0x38,0xc3};
     assert(stack_run_at(c, pc, alias_pc, sizeof alias_pc, &s, &flags) == 4);

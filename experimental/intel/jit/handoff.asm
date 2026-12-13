@@ -1,8 +1,15 @@
 ; Included by guest.asm after long mode entry. This fixture cooperates with
 ; the host over COM1. The real installer and installed guest are never used.
 default abs
+%ifdef STACK
+%define frame 0x5f70
+%define frame_size 400
+%define response_reg r10d
+%else
+%define response_reg ebp
 %define frame 0x5f78
 %define frame_size 392
+%endif
     mov esp, 0x5000
     mov dx, 0x3fb
     mov al, 3
@@ -134,7 +141,7 @@ request:
     call send
 %endif
     call receive
-    movzx ebp, al
+    movzx response_reg, al
     cmp al, 'Q'
     je restore
     mov edi, frame
@@ -160,13 +167,16 @@ restore:
     pop r9
     pop rsi
     pop rdi
+%ifdef STACK
+    pop rbp
+%endif
     movdqu xmm0, [rsp]
     movdqu xmm1, [rsp+16]
     movdqu xmm2, [rsp+32]
     movdqu xmm3, [rsp+48]
     ; Select the continuation without disturbing guest arithmetic flags.
     mov r11, rcx
-    mov ecx, ebp
+    mov ecx, response_reg
     lea ecx, [rcx-'Q']
     jrcxz local_call
     mov rcx, r11
@@ -177,7 +187,7 @@ local_call:
     mov esp, 0x6100
     call r13
 stack_return:
-    mov esp, frame+72
+    mov esp, frame+80
     jmp resume
 %elifdef DISPATCH
     call r13
@@ -201,6 +211,9 @@ resume:
     movdqu [rsp+16], xmm1
     movdqu [rsp+32], xmm2
     movdqu [rsp+48], xmm3
+%ifdef STACK
+    push rbp
+%endif
     push rdi
     push rsi
     push r9
@@ -212,7 +225,7 @@ resume:
     push r11
     mov esp, 0x5000
     mov edx, 0x3f8
-    mov eax, ebp
+    mov eax, response_reg
     out dx, al
     mov esi, frame
     mov ecx, frame_size

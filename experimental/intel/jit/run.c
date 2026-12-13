@@ -6,17 +6,19 @@
 
 #include "jit.h"
 
-static int read_registers(State *s, int handoff) {
+static int read_registers(State *s, int handoff, int stack) {
     size_t vectors = handoff ? sizeof s->xmm : 3 * sizeof s->xmm[0];
     return fread(s->gpr, 8, 4, stdin) == 4 && fread(s->gpr + 8, 8, 2, stdin) == 2 &&
            (!handoff || fread(s->gpr + 6, 8, 2, stdin) == 2) &&
+           (!stack || fread(s->gpr + 5, 8, 1, stdin) == 1) &&
            fread(s->xmm, 1, vectors, stdin) == vectors;
 }
 
-static int write_state(const State *s, int handoff) {
+static int write_state(const State *s, int handoff, int stack) {
     size_t vectors = handoff ? sizeof s->xmm : 3 * sizeof s->xmm[0];
     return fwrite(s->gpr, 8, 4, stdout) == 4 && fwrite(s->gpr + 8, 8, 2, stdout) == 2 &&
            (!handoff || fwrite(s->gpr + 6, 8, 2, stdout) == 2) &&
+           (!stack || fwrite(s->gpr + 5, 8, 1, stdout) == 1) &&
            fwrite(s->xmm, 1, vectors, stdout) == vectors &&
            fwrite(s->ram, 1, RAM_SIZE, stdout) == RAM_SIZE;
 }
@@ -89,7 +91,7 @@ static int worker(Cache *cache, enum Mode mode) {
                 ((mode == DISPATCH || mode == STACK) && fread(&pc, 8, 1, stdin) != 1))
                 return 2;
         }
-        if (fread(&flags, 8, 1, stdin) != 1 || !read_registers(&state, 1) ||
+        if (fread(&flags, 8, 1, stdin) != 1 || !read_registers(&state, 1, mode == STACK) ||
             fread(state.ram, 1, RAM_SIZE, stdin) != RAM_SIZE ||
             (mode != RESIDENT && fread(bytes, 1, len, stdin) != (size_t)len))
             return 2;
@@ -108,7 +110,7 @@ static int worker(Cache *cache, enum Mode mode) {
             // The counter ends at zero. DEC preserves CF, SUB clears it.
             if (mode == HANDOFF)
                 flags = (flags & ~UINT64_C(0x8d5)) | 0x44 | state.carry;
-            if (fwrite(&flags, 8, 1, stdout) != 1 || !write_state(&state, 1))
+            if (fwrite(&flags, 8, 1, stdout) != 1 || !write_state(&state, 1, mode == STACK))
                 return 1;
         }
         if (fflush(stdout) || ferror(stdout))
@@ -120,7 +122,7 @@ static int worker(Cache *cache, enum Mode mode) {
 static int benchmark(Cache *cache) {
     State initial = {0}, state;
     uint8_t code[MAX_CODE + 1];
-    if (!read_registers(&initial, 0))
+    if (!read_registers(&initial, 0, 0))
         return 2;
     for (unsigned i = 0; i < RAM_SIZE; i++)
         initial.ram[i] = (uint8_t)i;
@@ -141,7 +143,7 @@ static int benchmark(Cache *cache) {
         if (i)
             printf("%" PRIu64 "\n", elapsed);
     }
-    return !write_state(&state, 0);
+    return !write_state(&state, 0, 0);
 }
 
 int main(int argc, char **argv) {

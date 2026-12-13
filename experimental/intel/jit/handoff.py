@@ -8,10 +8,12 @@ import subprocess
 import struct
 import time
 
+import frame_cases
 from bench import assemble, CASES, HERE, OUTPUT
 
 FRAME = OUTPUT + 40  # RFLAGS, RSI, RDI and XMM3 in addition to benchmark state
 RAM_OFFSET = FRAME - 256
+STACK_FRAME = FRAME + 8  # RBP follows RDI in stack mode
 
 
 def read_exact(pipe, size):
@@ -27,7 +29,8 @@ def read_exact(pipe, size):
     return bytes(data)
 
 
-def boot(calls, worker=None, directory=None):
+def boot(calls, worker=None, directory=None, size=FRAME):
+    ram_offset = size - 256
     args = ['./qemu', '-L', os.environ['QEMU_DATA'], '-machine', 'q35,accel=tcg',
             '-cpu', 'core2duo', '-m', '64', '-smp', '1', '-nodefaults',
             '-display', 'none', '-nic', 'none', '-no-reboot', '-monitor', 'none',
@@ -51,7 +54,7 @@ def boot(calls, worker=None, directory=None):
                     address = read_exact(guest.stdout, 8)
                     if address != struct.pack('<Q', pc):
                         raise RuntimeError(f'unexpected guest PC on call {turn}')
-                state = read_exact(guest.stdout, FRAME)
+                state = read_exact(guest.stdout, size)
                 if directory is None and read_exact(guest.stdout, len(code)) != code:
                     raise RuntimeError('guest routine differs from assembled code')
                 response = b'Q'
@@ -65,9 +68,9 @@ def boot(calls, worker=None, directory=None):
                         raise RuntimeError('incomplete JIT request')
                     route = read_exact(worker.stdout, 1).decode()
                     if route in ('C', 'H'):
-                        returned = read_exact(worker.stdout, FRAME)
-                        if returned[RAM_OFFSET:] == state[RAM_OFFSET:]:
-                            response = b'R' + returned[:RAM_OFFSET]
+                        returned = read_exact(worker.stdout, size)
+                        if returned[ram_offset:] == state[ram_offset:]:
+                            response = b'R' + returned[:ram_offset]
                         else:
                             response = b'N' + returned
                     elif route not in ('U', 'F'):
@@ -76,12 +79,12 @@ def boot(calls, worker=None, directory=None):
                     raise RuntimeError('incomplete command')
                 if read_exact(guest.stdout, 1) != response[:1]:
                     raise RuntimeError('incorrect continuation')
-                result = read_exact(guest.stdout, FRAME)
+                result = read_exact(guest.stdout, size)
                 # Both directions on COM1, including the handshake, PC,
                 # entry frame, reply, acknowledgement and continuation.
                 common = 2 + len(address) + len(state) + len(result)
                 wire += common + len(response) + (len(code) if directory is None else 0)
-                baseline += common + len(code) + 1 + (FRAME if route in 'CH' else 0)
+                baseline += common + len(code) + 1 + (size if route in 'CH' else 0)
                 frames.append((state, result))
                 routes += route
             if guest.wait(timeout=5) != 33:
@@ -109,15 +112,16 @@ def compile_leaf(name):
     return compile_text(source, defines, expected)
 
 
-def compile_text(source, defines, expected, scalar_o2=False, optimized=False):
+def compile_text(source, defines, expected, scalar_o2=False, optimized=False, frame_pointer=False):
     optimization = (['-O2', '-fno-unroll-loops', '-fno-vectorize', '-fno-slp-vectorize']
                     if scalar_o2 else ['-O2' if optimized else '-Oz'])
     subprocess.run(['clang', '-target', 'x86_64-apple-macos10.6', '-march=core2',
-                    *optimization, '-ffreestanding', '-fomit-frame-pointer',
+                    *optimization, '-ffreestanding',
+                    '-fno-omit-frame-pointer' if frame_pointer else '-fomit-frame-pointer',
                     *defines, '-c', HERE / source, '-o', 'leaf.o'], check=True)
     text = subprocess.check_output(['otool', '-t', 'leaf.o'], text=True)
     code = bytes.fromhex(' '.join(line.split(None, 1)[1] for line in text.splitlines()[2:]))
-    if (hashlib.sha256(code).digest() if optimized else code) != bytes.fromhex(expected):
+    if (hashlib.sha256(code).digest() if optimized or frame_pointer else code) != bytes.fromhex(expected):
         raise RuntimeError(f'unexpected {source} code generation: {code.hex()}')
     if optimized and expected == OPTIMIZED['and']:
         # Resolve the single Mach-O SIGNED1 relocation in SHUFPD. Place
@@ -305,11 +309,12 @@ def exercise(name, code, options, expected, directory=None):
         mode = '--resident'
     if '-DSTACK' in options:
         mode = '--stack'
-    control, _ = boot(calls, directory=directory)
+    size = STACK_FRAME if mode == '--stack' else FRAME
+    control, _ = boot(calls, directory=directory, size=size)
     with subprocess.Popen(['./jit', mode], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, bufsize=0) as worker:
         try:
-            resumed, routes = boot(calls, worker, directory)
+            resumed, routes = boot(calls, worker, directory, size)
             worker.stdin.close()
             if worker.wait(timeout=5):
                 raise RuntimeError('JIT worker failed')
@@ -481,9 +486,9 @@ def compile_array_caller(mode):
     return link_caller('array_caller.c', text, mode == 'O2', symbols, {2: '_sum'})
 
 
-def link_caller(source, text, optimized, expected_symbols, sites):
-    expected = hashlib.sha256(text).hexdigest() if optimized else text.hex()
-    code = bytearray(compile_text(source, [], expected, optimized=optimized))
+def link_caller(source, text, optimized, expected_symbols, sites, frame_pointer=False):
+    expected = text if frame_pointer else (hashlib.sha256(text).hexdigest() if optimized else text.hex())
+    code = bytearray(compile_text(source, [], expected, optimized=optimized, frame_pointer=frame_pointer))
     reloc = subprocess.check_output(['otool', '-rv', 'leaf.o'], text=True)
     symbols = subprocess.check_output(['nm', '-n', 'leaf.o'], text=True)
     offsets = {row[2]: int(row[0], 16) for row in map(str.split, symbols.splitlines())}
@@ -502,6 +507,8 @@ def link_caller(source, text, optimized, expected_symbols, sites):
 
 
 def exercise_stack():
+    ram_offset = STACK_FRAME - 256
+
     def run(name, code, expected, counts=(1, 1, 1, 1), array=False):
         pc = 0x9000
         Path('images.bin').write_bytes(code)
@@ -527,9 +534,9 @@ def exercise_stack():
             if rax != (((answer << 7) & mask) | answer >> 57) or rcx != arg:
                 raise RuntimeError('nested return or register restore mismatch')
             # Both top-level calls reuse one slot. The nested slot survives.
-            ram = bytearray(initial[RAM_OFFSET:])
+            ram = bytearray(initial[ram_offset:])
             struct.pack_into('<4Q', ram, 216, 0x9000 + wrap + 6, arg, 0x9000 + 14, arg)
-            if result[RAM_OFFSET:] != ram:
+            if result[ram_offset:] != ram:
                 raise RuntimeError('incorrect stack contents after return')
         history += routes
 
@@ -538,9 +545,9 @@ def exercise_stack():
             arg = struct.unpack_from('<Q', initial, 64)[0]
             b = (arg + 5) & mask
             answer = ((arg ^ b) + mix(arg)) & mask
-            ram = bytearray(initial[RAM_OFFSET:])
+            ram = bytearray(initial[ram_offset:])
             struct.pack_into('<4Q', ram, 216, 0x9017, mix(arg), b, arg)
-            if (result[RAM_OFFSET:] != ram or
+            if (result[ram_offset:] != ram or
                     struct.unpack_from('<Q', result, 8)[0] != ((answer << 7) & mask | answer >> 57)):
                 raise RuntimeError('local spill, return PC or reload mismatch')
         history += routes
@@ -551,9 +558,9 @@ def exercise_stack():
             arg = struct.unpack_from('<Q', initial, 64)[0]
             saved = (arg + 5) & mask
             answer = (int.from_bytes(saved.to_bytes(8, 'little'), 'big') + 7) & mask
-            ram = bytearray(initial[RAM_OFFSET:])
+            ram = bytearray(initial[ram_offset:])
             struct.pack_into('<QQ', ram, 232, 0x9000 + continuation, saved)
-            if (result[RAM_OFFSET:] != ram or struct.unpack_from('<Q', result, 64)[0] != 0x60f0
+            if (result[ram_offset:] != ram or struct.unpack_from('<Q', result, 64)[0] != 0x60f0
                     or struct.unpack_from('<QQ', result, 8) !=
                     (((answer << 7) & mask | answer >> 57), saved)):
                 raise RuntimeError('stack pointer, saved local or callee load mismatch')
@@ -564,13 +571,13 @@ def exercise_stack():
                              'CQHH', counts, array=True)
         for count, (initial, result) in zip(counts, frames):
             seed = struct.unpack_from('<Q', initial, 24)[0]
-            total = (seed + sum(struct.unpack_from('<16Q', initial, RAM_OFFSET)[:count])) & mask
+            total = (seed + sum(struct.unpack_from('<16Q', initial, ram_offset)[:count])) & mask
             answer = (int.from_bytes(total.to_bytes(8, 'little'), 'big') + 7) & mask
             saved = struct.unpack_from('<Q', initial, 8)[0]
-            ram = bytearray(initial[RAM_OFFSET:])
+            ram = bytearray(initial[ram_offset:])
             struct.pack_into('<QQ', ram, 232, 0x9006, saved)
             if (struct.unpack_from('<QQ', initial, 56) != (count, 0x6000)
-                    or result[RAM_OFFSET:] != ram
+                    or result[ram_offset:] != ram
                     or struct.unpack_from('<QQ', result, 8) !=
                     (((answer << 7) & mask | answer >> 57), saved)):
                 raise RuntimeError('array caller state mismatch')
@@ -581,11 +588,20 @@ def exercise_stack():
     for initial, result in frames:
         a = struct.unpack_from('<I', initial, 64)[0]
         b = (a + 5) & 0xffffffff
-        ram = bytearray(initial[RAM_OFFSET:])
+        ram = bytearray(initial[ram_offset:])
         struct.pack_into('<II', ram, 240, b, a)
-        if result[RAM_OFFSET:] != ram or struct.unpack_from('<Q', result, 8)[0] != (a ^ b) << 7:
+        if result[ram_offset:] != ram or struct.unpack_from('<Q', result, 8)[0] != (a ^ b) << 7:
             raise RuntimeError('32-bit red zone mismatch')
     history += routes
+
+    for (name, mode), (digest, symbols, sites) in frame_cases.CASES.items():
+        code = link_caller(name + '.c', digest, mode == 'O2', {'_caller': 0, **symbols},
+                           sites.copy(), frame_pointer=True)
+        counts = (16, 4, 13, 1)
+        frames, routes = run(f'{mode} RBP {name}', code, 'CQHH', counts, name == 'array_caller')
+        for count, (initial, result) in zip(counts, frames):
+            frame_cases.check(name, mode, initial, result, count)
+        history += routes
 
     # DEC RCX / JZ done / CALL self / ADD RAX,1 / done: RET.
     # The failed recursion must leave the cached image reusable.
@@ -596,10 +612,10 @@ def exercise_stack():
         arg, depth = struct.unpack_from('<QQ', initial, 8)
         value = (arg + count - 1) & mask
         rax, rcx = struct.unpack_from('<QQ', result, 8)
-        ram = bytearray(initial[RAM_OFFSET:])
+        ram = bytearray(initial[ram_offset:])
         ram[248-8*(count-1):248] = struct.pack('<Q', 0x900a) * (count-1)
         if (depth != count or rcx or rax != ((value << 7) & mask | value >> 57)
-                or result[RAM_OFFSET:] != ram):
+                or result[ram_offset:] != ram):
             raise RuntimeError('recursive result or saved PC mismatch')
     history += routes
 
