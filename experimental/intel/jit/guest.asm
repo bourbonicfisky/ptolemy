@@ -112,8 +112,7 @@ functions:
 %assign slot 0
 %rep 4
     dq images + slot * 256
-    dw 0
-    db LEN%[slot], 0
+    db LEN%[slot]
 %assign slot slot+1
 %endrep
 %elifdef DISPATCH

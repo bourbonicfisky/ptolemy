@@ -27,7 +27,7 @@ def read_exact(pipe, size):
     return bytes(data)
 
 
-def boot(calls, worker=None):
+def boot(calls, worker=None, directory=None):
     args = ['./qemu', '-L', os.environ['QEMU_DATA'], '-machine', 'q35,accel=tcg',
             '-cpu', 'core2duo', '-m', '64', '-smp', '1', '-nodefaults',
             '-display', 'none', '-nic', 'none', '-no-reboot', '-monitor', 'none',
@@ -35,6 +35,11 @@ def boot(calls, worker=None):
             '-device', 'isa-debug-exit,iobase=0xf4,iosize=1', '-serial', 'stdio']
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as guest:
         try:
+            if directory is not None:
+                if read_exact(guest.stdout, len(directory)) != directory:
+                    raise RuntimeError('resident code or directory mismatch')
+                if worker is not None and worker.stdin.write(directory) != len(directory):
+                    raise RuntimeError('incomplete resident registration')
             frames, routes = [], ''
             for turn, (pc, code) in enumerate(calls):
                 if read_exact(guest.stdout, 1) != b'H':
@@ -45,13 +50,15 @@ def boot(calls, worker=None):
                     if address != struct.pack('<Q', pc):
                         raise RuntimeError(f'unexpected guest PC on call {turn}')
                 state = read_exact(guest.stdout, FRAME)
-                if read_exact(guest.stdout, len(code)) != code:
+                if directory is None and read_exact(guest.stdout, len(code)) != code:
                     raise RuntimeError('guest routine differs from assembled code')
                 response = b'Q'
                 route = 'Q'
                 # Deliberately run the second invocation in QEMU.
                 if worker is not None and turn != 1:
-                    request = bytes([len(code)]) + address + state + code
+                    request = address + state
+                    if directory is None:
+                        request = bytes([len(code)]) + request + code
                     if worker.stdin.write(request) != len(request):
                         raise RuntimeError('incomplete JIT request')
                     route = read_exact(worker.stdout, 1).decode()
@@ -271,7 +278,7 @@ def check_leaf(frames, name):
             raise RuntimeError('compiled leaf result or carry mismatch')
 
 
-def exercise(name, code, options, expected):
+def exercise(name, code, options, expected, directory=None):
     subprocess.run(['nasm', '-DHANDOFF', *options, '-I', str(HERE) + '/', '-f', 'bin',
                     HERE / 'guest.asm', '-o', 'swap.img'], check=True)
     with Path('swap.img').open('ab') as image:
@@ -279,11 +286,13 @@ def exercise(name, code, options, expected):
     dispatch = '-DDISPATCH' in options
     calls = code if dispatch else [(None, code)] * 4
     mode = '--dispatch' if dispatch else '--function' if '-DOPTIMIZED' in options else '--handoff'
-    control, _ = boot(calls)
+    if directory is not None:
+        mode = '--resident'
+    control, _ = boot(calls, directory=directory)
     with subprocess.Popen(['./jit', mode], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, bufsize=0) as worker:
         try:
-            resumed, routes = boot(calls, worker)
+            resumed, routes = boot(calls, worker, directory)
             worker.stdin.close()
             if worker.wait(timeout=5):
                 raise RuntimeError('JIT worker failed')
@@ -360,6 +369,8 @@ def exercise_dynamic(images):
     names = ('sum', 'xor', 'subtract', 'swapped')
     leaves = [images[name] for name in names[:3]] + [bytes.fromhex('48 0f ca') + images['sum']]
     Path('images.bin').write_bytes(b''.join(code.ljust(256, bytes(1)) for code in leaves))
+    directory = bytes([len(leaves)]) + b''.join(
+        struct.pack('<QB', 0x8200 + i * 256, len(code)) + code for i, code in enumerate(leaves))
     rounds = 32
     options = ['-DREDUCE', '-DDISPATCH', '-DDYNAMIC', f'-DROUNDS={rounds}']
     options += [f'-DLEN{i}={len(code)}' for i, code in enumerate(leaves)]
@@ -385,11 +396,13 @@ def exercise_dynamic(images):
             raw, _ = reduce_reference(names[slot], seed, values[:count])
             seed = ((raw << 7) & ((1 << 64) - 1)) | (raw >> 57)
             struct.pack_into('<Q', ram, ((seed >> 10) & 31) * 8, raw)
+        print(f'Resident registration {len(directory)} bytes replaces '
+              f'{sum(len(code) for _, code in calls)} repeated code bytes')
         paths.append([pc for pc, _ in calls])
         if len(set(paths[-1])) != 4 or set(expected) != set('CQHF'):
             raise RuntimeError('dynamic path lost cache or fallback coverage')
         frames, routes = exercise(f'dynamic seed {start:#x}', calls,
-                                  options + [f'-DSEED={start:#x}'], expected)
+                                  options + [f'-DSEED={start:#x}'], expected, directory)
         for turn, ((name, arg, count, data), (initial, result)) in enumerate(zip(inputs, frames)):
             if (struct.unpack_from('<Q', initial, 24)[0] != arg or
                     initial[RAM_OFFSET:] != data or result[RAM_OFFSET:] != data):

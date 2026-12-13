@@ -8,7 +8,45 @@ from handoff import FRAME
 from test_function_flags import reference
 
 
+def check_resident():
+    def image(pc, code):
+        return struct.pack('<QB', pc, len(code)) + code
+
+    def request(pc):
+        return struct.pack('<Q', pc) + bytes(FRAME)
+
+    # Adjacent functions, a gap and the highest possible address. An
+    # unknown PC must consume its entire frame and leave existing hits intact.
+    first = image(0x8000, b'\x90\xc3')
+    last = image((1 << 64)-1, b'\xc3')
+    table = b'\x03' + first + image(0x8002, b'\xc3') + last
+    pcs = [0x8000, 0x8001, 0x8002, 0x8003, (1 << 64)-1, 0x8000]
+    payload = table + b''.join(request(pc) for pc in pcs)
+    output = subprocess.check_output(['./jit', '--resident'], input=payload, timeout=5)
+    expected = b''.join(bytes([route]) + (b'' if route == ord('U') else bytes(FRAME))
+                        for route in b'CUCUCH')
+    if output != expected:
+        raise RuntimeError('resident lookup, isolation or resynchronization failed')
+
+    bad = [
+        b'', b'\x00', b'\x05', b'\x01' + first[:-1],
+        b'\x01' + image(0, b''), b'\x01' + image(0, bytes(193)),
+        b'\x02' + first + first,
+        b'\x02' + first + image(0x8001, b'\xc3'),
+        b'\x02' + image(0x8001, b'\xc3') + first,
+        b'\x01' + image((1 << 64)-1, b'\x90\xc3'),
+        table + bytes(7), table + request(0x8000)[:-1],
+    ]
+    for index, payload in enumerate(bad):
+        result = subprocess.run(['./jit', '--resident'], input=payload, stdout=subprocess.PIPE,
+                                timeout=5)
+        if result.returncode != 2 or result.stdout:
+            raise RuntimeError(f'resident input {index} was not rejected cleanly')
+    print(f'PASS: {len(pcs)} resident lookups and {len(bad)} malformed inputs')
+
+
 def main():
+    check_resident()
     rng = random.Random(106)
     # Address pairs differ only in their high bits. The final leaf ends at
     # UINT64_MAX, exercising the inclusive last byte without wrapping.

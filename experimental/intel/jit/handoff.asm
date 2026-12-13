@@ -30,6 +30,20 @@ default abs
     mov qword [frame+48], 31
     mov qword [0x6100], 123 ; valid guest RAM outside JIT window
 %ifdef DYNAMIC
+    ; The four images stay fixed until reset. Publish each once.
+    mov al, 4
+    out dx, al
+    mov r12d, functions
+.publish:
+    mov rsi, r12
+    mov ecx, 9
+    call send
+    mov rsi, [r12]
+    movzx ecx, byte [r12+8]
+    call send
+    add r12, 9
+    cmp r12, functions+36
+    jne .publish
     mov r14, SEED
     mov r15d, ROUNDS
 %elifdef DISPATCH
@@ -51,7 +65,7 @@ request:
     mov [frame+24], r14
     mov eax, r14d
     and eax, 3
-    imul r12d, eax, 12
+    imul r12d, eax, 9
     add r12d, functions
     mov r13, [r12]
     mov eax, r14d
@@ -96,6 +110,7 @@ request:
     mov esi, frame
     mov ecx, frame_size
     call send
+%ifndef DYNAMIC
 %ifdef DISPATCH
     mov rsi, r13
     movzx ecx, byte [r12+10]
@@ -104,6 +119,7 @@ request:
     mov ecx, routine_end-routine
 %endif
     call send
+%endif
     call receive
     cmp al, 'Q'
     je .local

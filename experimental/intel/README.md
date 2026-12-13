@@ -305,6 +305,15 @@ of 32 array positions. Bits of the seed select the next function, element
 count and write position. The seeds differ by one bit. Both start with
 the same function and must choose different second calls.
 
+The fixed-image guest registers its four functions once per boot. The
+host checks the directory and code against the build before forwarding
+them to the `--resident` worker. Registration starts with a one-byte
+entry count. Each record holds a little-endian 64-bit PC, one-byte
+length and exact code. Overlapping and wrapping ranges are rejected.
+Requests then carry only the PC and input frame. Unknown addresses
+fall back to QEMU. This mode assumes immutable code until reset.
+The mixed guest continues to send current bytes on every call.
+
 Python predicts both 32-call paths independently. It checks each address,
 seed, element count, input array and return value. The guest receives no
 call schedule. Every entry and continuation frame is also compared with a

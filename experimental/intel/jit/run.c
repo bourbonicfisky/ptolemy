@@ -21,28 +21,87 @@ static int write_state(const State *s, int handoff) {
            fwrite(s->ram, 1, RAM_SIZE, stdout) == RAM_SIZE;
 }
 
-// One input frame per request. A failed translation or a memory fault
-// returns a status only. All speculative guest writes stay in this copy.
-static int worker(Cache *cache, int function, int dispatch) {
-    int len;
-    while ((len = getchar()) != EOF) {
+// Immutable for one worker lifetime. A guest that rewrites code must use
+// --dispatch and supply the current bytes on every call.
+typedef struct {
+    uint64_t pc;
+    unsigned len;
+    uint8_t code[MAX_FUNCTION];
+} Image;
+
+static int read_directory(Image *images) {
+    int count = getchar();
+    if (count < 1 || count > FUNCTION_SLOTS)
+        return 0;
+    for (int i = 0; i < count; i++) {
+        Image *image = &images[i];
+        if (fread(&image->pc, 8, 1, stdin) != 1)
+            return 0;
+        int len = getchar();
+        if (len < 1 || len > MAX_FUNCTION || (uint64_t)(len-1) > UINT64_MAX - image->pc)
+            return 0;
+        image->len = (unsigned)len;
+        for (int j = 0; j < i; j++) {
+            uint64_t other = images[j].pc;
+            if (image->pc >= other ? image->pc - other < images[j].len :
+                                     other - image->pc < image->len)
+                return 0;
+        }
+        if (fread(image->code, 1, image->len, stdin) != image->len)
+            return 0;
+    }
+    return count;
+}
+
+enum Mode { HANDOFF, FUNCTION, DISPATCH, RESIDENT };
+
+// Resident records contain only a PC and input frame. A partial PC is an
+// error even at EOF. Unknown PCs have no runnable image and fall back.
+static int worker(Cache *cache, enum Mode mode) {
+    Image images[FUNCTION_SLOTS];
+    int count = mode == RESIDENT ? read_directory(images) : 0;
+    if (mode == RESIDENT && !count)
+        return 2;
+    for (;;) {
         uint64_t flags, pc = 0;
         State state = {0};
-        uint8_t code[MAX_FUNCTION];
-        if (!len || len > (function ? MAX_FUNCTION : MAX_CODE) ||
-            (dispatch && fread(&pc, 8, 1, stdin) != 1) || fread(&flags, 8, 1, stdin) != 1 ||
-            !read_registers(&state, 1) || fread(state.ram, 1, RAM_SIZE, stdin) != RAM_SIZE ||
-            fread(code, 1, len, stdin) != (size_t)len)
+        uint8_t bytes[MAX_FUNCTION];
+        const uint8_t *code = bytes;
+        int len = 0;
+        if (mode == RESIDENT) {
+            size_t received = fread(&pc, 1, 8, stdin);
+            if (!received)
+                break;
+            if (received != 8)
+                return 2;
+            for (int i = 0; i < count; i++) {
+                if (images[i].pc == pc) {
+                    len = images[i].len;
+                    code = images[i].code;
+                    break;
+                }
+            }
+        } else {
+            len = getchar();
+            if (len == EOF)
+                break;
+            if (!len || len > (mode == HANDOFF ? MAX_CODE : MAX_FUNCTION) ||
+                (mode == DISPATCH && fread(&pc, 8, 1, stdin) != 1))
+                return 2;
+        }
+        if (fread(&flags, 8, 1, stdin) != 1 || !read_registers(&state, 1) ||
+            fread(state.ram, 1, RAM_SIZE, stdin) != RAM_SIZE ||
+            (mode != RESIDENT && fread(bytes, 1, len, stdin) != (size_t)len))
             return 2;
         Stats before = cache_stats(cache);
-        int fault = function ? function_run_at(cache, pc, code, len, &state, &flags) :
+        int fault = mode != HANDOFF ? function_run_at(cache, pc, code, len, &state, &flags) :
                                cache_run(cache, code, len, &state);
         if (fault) {
             putchar(fault < 0 ? 'U' : 'F');
         } else {
             putchar(cache_stats(cache).translations == before.translations ? 'H' : 'C');
             // The counter ends at zero. DEC preserves CF, SUB clears it.
-            if (!function)
+            if (mode == HANDOFF)
                 flags = (flags & ~UINT64_C(0x8d5)) | 0x44 | state.carry;
             if (fwrite(&flags, 8, 1, stdout) != 1 || !write_state(&state, 1))
                 return 1;
@@ -81,16 +140,25 @@ static int benchmark(Cache *cache) {
 }
 
 int main(int argc, char **argv) {
-    int dispatch = argc == 2 && !strcmp(argv[1], "--dispatch");
-    int function = dispatch || (argc == 2 && !strcmp(argv[1], "--function"));
-    if (!function && argc != 1 && (argc != 2 || strcmp(argv[1], "--handoff")))
+    enum Mode mode = HANDOFF;
+    if (argc == 2) {
+        if (!strcmp(argv[1], "--function"))
+            mode = FUNCTION;
+        else if (!strcmp(argv[1], "--dispatch"))
+            mode = DISPATCH;
+        else if (!strcmp(argv[1], "--resident"))
+            mode = RESIDENT;
+        else if (strcmp(argv[1], "--handoff"))
+            return 2;
+    } else if (argc != 1) {
         return 2;
+    }
     Cache *cache = cache_create();
     if (!cache) {
         perror("cache_create");
         return 1;
     }
-    int status = argc == 2 ? worker(cache, function, dispatch) : benchmark(cache);
+    int status = argc == 2 ? worker(cache, mode) : benchmark(cache);
     cache_destroy(cache);
     return status;
 }
