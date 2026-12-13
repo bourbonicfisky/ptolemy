@@ -1,6 +1,6 @@
 """QMP diagnostics for Snow Leopard 10A433 under UTM QEMU."""
 from collections import deque
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 import json
 import os
 from pathlib import Path
@@ -203,6 +203,18 @@ def observation_seconds(preview):
     return int(value)
 
 
+def monitor_closed(guest, duration):
+    # A failed buffered write can be retried by Popen.__exit__ and obscure
+    # the original shutdown status. Retire the pipe once, before unwinding.
+    with suppress(BrokenPipeError):
+        guest.stdin.close()
+    status = guest.wait(timeout=4)
+    if status:
+        raise SystemExit(f'QMP disconnected and QEMU exited with status {status}')
+    if duration is not None:
+        raise SystemExit('Guest exited before timed observation finished')
+
+
 def main(args):
     work = require_nonboot(Path(args[0]).parent)
     serial = work / 'serial'
@@ -305,9 +317,7 @@ def main(args):
                 with open(screenshot, 'xb') as output:
                     output.write(capture.read_bytes())
         except (EOFError, BrokenPipeError):
-            # The monitor can close during the QMP request at guest shutdown.
-            if duration is not None or guest.wait(timeout=4) != 0:
-                raise
+            monitor_closed(guest, duration)
         finally:
             if guest.poll() is None:
                 guest.terminate()

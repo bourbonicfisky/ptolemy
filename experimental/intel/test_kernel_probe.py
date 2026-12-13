@@ -2,6 +2,8 @@
 import os
 from pathlib import Path
 import runpy
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -13,6 +15,24 @@ probe = runpy.run_path(str(Path(__file__).with_name('kernel-probe.py')))
 
 
 class BootProbeTests(unittest.TestCase):
+    def test_monitor_disconnect_during_shutdown(self):
+        with subprocess.Popen([sys.executable, '-c', 'pass'], stdin=subprocess.PIPE) as guest:
+            guest.wait(timeout=4)
+            guest.stdin.write(b'pending QMP request')
+            with self.assertRaises(BrokenPipeError):
+                guest.stdin.flush()
+            probe['monitor_closed'](guest, None)
+            self.assertTrue(guest.stdin.closed)
+
+    def test_early_shutdown_never_passes_timed_probe(self):
+        guest = Mock()
+        guest.wait.return_value = 0
+        with self.assertRaisesRegex(SystemExit, 'before timed observation'):
+            probe['monitor_closed'](guest, 60)
+        guest.wait.return_value = 1
+        with self.assertRaisesRegex(SystemExit, 'status 1'):
+            probe['monitor_closed'](guest, None)
+
     def test_task_snapshot_stops_on_cycle_and_filters_names(self):
         monitor = object.__new__(probe['Monitor'])
         base = 0xffffff800a600000
