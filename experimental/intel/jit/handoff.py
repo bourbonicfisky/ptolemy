@@ -447,6 +447,17 @@ def compile_caller(mode):
     return link_caller('caller.c', text, optimized, symbols, sites), wrap
 
 
+def compile_locals(mode):
+    text = bytes.fromhex('48 83 ec 18 48 89 7c 24 10 48 8d 47 05 48 89 44 24 08 '
+                         'e8 00 00 00 00 48 89 04 24 48 8b 44 24 10 48 33 44 24 08 '
+                         '48 03 04 24 48 83 c4 18 c3')
+    if mode == 'O2':
+        text += bytes.fromhex('66 90')
+    symbols = {'_caller': 0, '_mix': len(text)}
+    text += bytes.fromhex('48 8d 47 11 48 0f c8 c3')
+    return link_caller('locals.c', text, mode == 'O2', symbols, {19: '_mix'})
+
+
 def compile_array_caller(mode):
     # Reuse the independently verified sum body from the leaf suite.
     text = bytes.fromhex('50 e800000000 480fc8 4883c007 59 c3')
@@ -509,6 +520,18 @@ def exercise_stack():
                 raise RuntimeError('incorrect stack contents after return')
         history += routes
 
+        frames, routes = run(f'{mode} stack locals', compile_locals(mode), 'CQHH')
+        for initial, result in frames:
+            arg = struct.unpack_from('<Q', initial, 64)[0]
+            b = (arg + 5) & mask
+            answer = ((arg ^ b) + mix(arg)) & mask
+            ram = bytearray(initial[RAM_OFFSET:])
+            struct.pack_into('<4Q', ram, 216, 0x9017, mix(arg), b, arg)
+            if (result[RAM_OFFSET:] != ram or
+                    struct.unpack_from('<Q', result, 8)[0] != ((answer << 7) & mask | answer >> 57)):
+                raise RuntimeError('local spill, return PC or reload mismatch')
+        history += routes
+
         counts = (16, 4, 13, 1)
         frames, routes = run(f'{mode} array caller', compile_array_caller(mode),
                              'CQHH', counts, array=True)
@@ -525,6 +548,17 @@ def exercise_stack():
                     (((answer << 7) & mask | answer >> 57), saved)):
                 raise RuntimeError('array caller state mismatch')
         history += routes
+
+    code = compile_text('redzone.c', [], '897c24fc83c705897c24f88b4424fc334424f8c3')
+    frames, routes = run('32-bit red zone', code, 'CQHH')
+    for initial, result in frames:
+        a = struct.unpack_from('<I', initial, 64)[0]
+        b = (a + 5) & 0xffffffff
+        ram = bytearray(initial[RAM_OFFSET:])
+        struct.pack_into('<II', ram, 240, b, a)
+        if result[RAM_OFFSET:] != ram or struct.unpack_from('<Q', result, 8)[0] != (a ^ b) << 7:
+            raise RuntimeError('32-bit red zone mismatch')
+    history += routes
 
     # DEC RCX / JZ done / CALL self / ADD RAX,1 / done: RET.
     # The failed recursion must leave the cached image reusable.

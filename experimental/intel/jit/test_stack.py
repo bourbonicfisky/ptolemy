@@ -38,7 +38,48 @@ def program(rng, depth, base, initial):
     return code, result
 
 
+def check_locals():
+    # Cross all frame sizes with all aligned disp8 positions. A positive
+    # displacement must stay below the return PC, a negative one above 0x6080.
+    rng = random.Random(106)
+    requests, cases = bytearray(), []
+    for size in range(0, 121, 8):
+        allocate = bytes([0x48, 0x83, 0xec, size]) if size else b''
+        release = bytes([0x48, 0x83, 0xc4, size]) if size else b''
+        for width in (4, 8):
+            for disp in range(-120, 120, width):
+                frame = bytearray(rng.getrandbits(8) for _ in range(FRAME))
+                struct.pack_into('<Q', frame, 0, 0xad7)
+                # Store R8 and load R9, with nonzero initial upper halves.
+                rex = 0x4c if width == 8 else 0x44
+                store = bytes([rex, 0x89, 0x44, 0x24, disp & 255])
+                load = bytes([rex, 0x8b, 0x4c, 0x24, disp & 255])
+                code = allocate + store + load + release + b'\xc3'
+                requests.extend(struct.pack('<BQ', len(code), 0x9000) + frame + code)
+                offset = 248 - size + disp
+                if offset < 128 or offset + width > 248:
+                    response = b'F'
+                else:
+                    frame[RAM_OFFSET+offset:RAM_OFFSET+offset+width] = frame[40:40+width]
+                    frame[48:56] = frame[40:40+width] + bytes(8-width)
+                    if size:
+                        # ADD RSP,size ends at 0x60f8. Only bit 1 and IF remain.
+                        struct.pack_into('<Q', frame, 0, 0x202)
+                    response = b'C' + frame
+                cases.append((size, width, disp, response))
+    output = subprocess.check_output(['./jit', '--stack'], input=requests, timeout=10)
+    pos = 0
+    for size, width, disp, expected in cases:
+        if output[pos:pos+len(expected)] != expected:
+            raise RuntimeError(f'local mismatch for frame {size}, width {width}, offset {disp}')
+        pos += len(expected)
+    if pos != len(output):
+        raise RuntimeError('unexpected extra stack output')
+    print(f'PASS: {len(cases)} local access and red-zone boundary cases')
+
+
 def main():
+    check_locals()
     rng = random.Random(106)
     requests = bytearray()
     expected = bytearray()

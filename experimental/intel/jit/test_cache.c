@@ -367,6 +367,37 @@ static void stack_calls(Cache *c) {
     assert(flags == 0xad7 && !memcmp(&s, &original, sizeof s));
 }
 
+static void stack_locals(Cache *c) {
+    const uint64_t pc = 0x9000;
+    State s = seed, original = s;
+    uint64_t flags = 0xad7;
+    // First store is valid. The second would overwrite the outer return.
+    const uint8_t overwrite[] = {0x48,0x83,0xec,8, 0x48,0x89,4,0x24,
+                                 0x48,0x89,0x44,0x24,8, 0x48,0x83,0xc4,8, 0xc3};
+    assert(stack_run_at(c, pc, overwrite, sizeof overwrite, &s, &flags) == 9);
+    // A child cannot reach through its saved PC into the caller's data.
+    const uint8_t cross[] = {0x50, 0xe8,2,0,0,0, 0x58,0xc3,
+                             0x48,0x8b,0x44,0x24,8, 0xc3};
+    assert(stack_run_at(c, pc, cross, sizeof cross, &s, &flags) == 9);
+    const uint8_t release_pc[] = {0xe8,1,0,0,0,0xc3, 0x48,0x83,0xc4,8,0xc3};
+    assert(stack_run_at(c, pc, release_pc, sizeof release_pc, &s, &flags) == 7);
+    const uint8_t overflow[] = {0x50,0x48,0x83,0xec,120,0xc3};
+    assert(stack_run_at(c, pc, overflow, sizeof overflow, &s, &flags) == 2);
+    const uint8_t misaligned[] = {0x48,0x8b,0x44,0x24,0xff,0xc3};
+    const uint8_t indexed[] = {0x48,0x89,0x44,0x04,8,0xc3};
+    const uint8_t fractional[] = {0x48,0x83,0xec,4,0xc3};
+    assert(stack_run_at(c, pc, misaligned, sizeof misaligned, &s, &flags) < 0);
+    assert(stack_run_at(c, pc, indexed, sizeof indexed, &s, &flags) < 0);
+    assert(stack_run_at(c, pc, fractional, sizeof fractional, &s, &flags) < 0);
+    assert(flags == 0xad7 && !memcmp(&s, &original, sizeof s));
+
+    // POP preserves the SUB flags. 0x60f8 - 16 = 0x60e8 (even parity).
+    const uint8_t sub[] = {0x48,0x83,0xec,16,0x58,0x59,0xc3};
+    assert(!stack_run_at(c, pc, sub, sizeof sub, &s, &flags));
+    assert(flags == 0x206);
+    assert(function_run_at(c, pc, sub, sizeof sub, &s, &flags) < 0);
+}
+
 int main(void) {
     function_addresses();
     puts("PASS: 64-bit guest PCs, function LRU and selective invalidation");
@@ -382,6 +413,7 @@ int main(void) {
     optimized_functions(c);
     puts("PASS: optimized functions, branches, fuel, vector bounds, literals and flags");
     stack_calls(c);
+    stack_locals(c);
     puts("PASS: local calls, high return PCs, stack guards, rollback and fuel");
     measure(c);
     cache_destroy(c);

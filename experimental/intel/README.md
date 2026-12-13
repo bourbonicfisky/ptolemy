@@ -157,7 +157,7 @@ PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin PT_JIT_CPU=apple-m1 sh test
 The script exits on the first failure. Check the final comparison counts,
 the per-guest continuation checks and the cache assertions separately.
 The Python reference and QEMU cases overlap. Do not sum them as independent
-tests. Each invocation also compares 295 cooperative continuations against
+tests. Each invocation also compares 307 cooperative continuations against
 QEMU-only controls. These use the same physical Mac for both build targets.
 
 ### How to read the measurements
@@ -331,6 +331,19 @@ and adds seven. The size-optimized build uses the scalar sum. The default
 Both use the first 128 bytes of the RAM window for the input array and the
 upper half for the stack. QEMU and Python check lengths 16, 4, 13 and 1.
 The guest makes one handoff for the entire caller and callee.
+
+### Stack locals
+
+Stack mode accepts positive multiples of eight up to 120 bytes for
+`SUB RSP,imm8` and `ADD RSP,imm8`. Aligned 32-bit and 64-bit accesses
+use RSP alone or a signed byte displacement. The stack tags prevent
+an access or release from crossing a saved return PC. Negative offsets
+can use the part of the x86-64 red zone within the same bounded window.
+
+`jit/locals.c` keeps three values on the stack across a nested call.
+`jit/redzone.c` uses adjacent 32-bit locations below RSP. The suite
+compares both fixtures with QEMU and checks 1,440 combinations of
+allocation size, offset and width against an independent Python model.
 
 ### Result-driven calls
 

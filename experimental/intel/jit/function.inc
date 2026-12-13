@@ -64,9 +64,73 @@ static unsigned function_vector(const uint8_t *p, unsigned i, unsigned len,
     return i;
 }
 
-// Decode one scalar instruction. Only the memory-source forms can touch RAM.
+// X5 indexes the private RAM window. X6 starts at 1 and shifts in a bit
+// per slot (1 for a return PC, 0 for data). The sentinel reaches bit 15
+// after filling [0x6080,0x60f8). Never use the host stack or link register.
+static unsigned stack_guard(uint32_t *out, unsigned n, unsigned test, unsigned pc) {
+    out[n++] = test; // skip fault return if valid
+    out[n++] = 0x52800000 | ((pc+1) << 5);
+    out[n++] = 0xd65f03c0;
+    return n;
+}
+
+// The low bits of X6 describe the current frame up to its first return PC
+// or sentinel. Require all accessed slots to be data. For space below RSP,
+// check that the sentinel would still fit after reserving those slots.
+static unsigned check_slots(uint32_t *out, unsigned n, unsigned pc, unsigned slots, int below) {
+    if (below)
+        out[n++] = 0xd340fccd | ((16-slots) << 16); // LSR X13,X6,#(16-slots)
+    else
+        out[n++] = 0xd34000cd | ((slots-1) << 10); // UBFX X13,X6,#0,#slots
+    return stack_guard(out, n, 0xb400006d, pc); // CBZ X13
+}
+
+static unsigned adjust_stack(uint32_t *out, unsigned n, unsigned pc, unsigned bytes, int sub) {
+    unsigned slots = bytes / 8;
+    n = check_slots(out, n, pc, slots, sub);
+    // X5 and RSP differ by 0x6000. Both stay positive and within the same
+    // low byte range, so flags and deferred parity/AF agree for valid moves.
+    out[n++] = 0xd280000c | (bytes << 5);
+    out[n++] = 0xca0c00b1; // EOR X17,X5,X12
+    out[n++] = sub ? 0xeb0c00a5 : 0xab0c00a5; // SUBS/ADDS X5,X5,X12
+    out[n++] = 0xca050231;
+    out[n++] = 0xaa0503eb; // MOV X11,X5
+    if (sub) {
+        out[n++] = 0xd34000c6 | ((64-slots) << 16) | ((63-slots) << 10); // LSL X6
+    } else {
+        out[n++] = 0xd500401f; // CFINV
+        out[n++] = 0xd340fcc6 | (slots << 16); // LSR X6
+    }
+    return n;
+}
+
+// Aligned [rsp + disp8] loads and stores, including the part of the
+// x86-64 red zone inside the fixture. No indexed or absolute addressing.
+static unsigned local_access(const uint8_t *p, unsigned i, unsigned len, unsigned pc,
+                             unsigned m, unsigned store_reg, int wide, uint32_t *out, unsigned *words) {
+    if (m >= 128 || i == len || p[i++] != 0x24)
+        return 0;
+    int disp = 0;
+    if (m >= 64) {
+        if (i == len)
+            return 0;
+        disp = (int8_t)p[i++];
+    }
+    if (disp < -120 || disp > (wide ? 112 : 116) || disp % (wide ? 8 : 4))
+        return 0;
+    unsigned slots = disp < 0 ? (unsigned)(7-disp)/8 : (unsigned)disp/8+1;
+    unsigned n = check_slots(out, *words, pc, slots, disp < 0);
+    out[n++] = 0x8b0501ed; // ADD X13,X15,X5
+    // Load operands into X12 for the ordinary scalar emitter.
+    unsigned base = store_reg ? 0xb80001a0 | store_reg : 0xb84001ac; // STUR/LDUR
+    out[n++] = base | (wide ? 0x40000000 : 0) | (((unsigned)disp & 511) << 12);
+    *words = n;
+    return i;
+}
+
+// Decode one scalar instruction. Writes are confined to checked stack slots.
 static unsigned function_scalar(const uint8_t *p, unsigned i, unsigned len,
-                                unsigned pc, uint32_t *out, unsigned *words) {
+                                unsigned pc, uint32_t *out, unsigned *words, int stack) {
     unsigned rex = (p[i] & 0xf0) == 0x40 ? p[i++] : 0;
     if (len - i < 2)
         return 0;
@@ -90,13 +154,30 @@ static unsigned function_scalar(const uint8_t *p, unsigned i, unsigned len,
     unsigned reg = group | ((rex & 4) << 1), rm = (m & 7) | ((rex & 1) << 3);
     unsigned n = *words, lhs = rm+1, rhs = reg+1, dst = lhs;
     unsigned wide = (rex & 8) ? 0x80000000u : 0;
+    if (stack && rex == 0x48 && op == 0x83 && (m == 0xec || m == 0xc4)) {
+        if (i == len || !p[i] || p[i] > 120 || p[i] % 8)
+            return 0;
+        *words = adjust_stack(out, n, pc, p[i], m == 0xec);
+        return i+1;
+    }
     int dec = op == 0xff;
     if ((!supported(reg) && op != 0x83) || (m >= 192 && !supported(rm)))
         return 0;
     if (m < 192) {
         Insn load = {.wide = 1, .needed = NZCV, .src = 12};
-        i = address(&load, rex, m, p, i, len);
-        if (!i || !wide)
+        int local = stack && rm == 4 && !(rex & 2) && i < len && p[i] == 0x24;
+        if (local) {
+            if (op == 0x89)
+                return local_access(p, i, len, pc, m, reg+1, wide != 0, out, words);
+            if (op == 0x8d || (op == 0x1af && !wide))
+                return 0;
+            i = local_access(p, i, len, pc, m, 0, wide != 0, out, &n);
+        } else {
+            if (!wide)
+                return 0;
+            i = address(&load, rex, m, p, i, len);
+        }
+        if (!i)
             return 0;
         lhs = dst = reg+1;
         rhs = 12;
@@ -114,7 +195,8 @@ static unsigned function_scalar(const uint8_t *p, unsigned i, unsigned len,
         if (op != 0x8b && op != 0x1af && op != 3 && op != 0x2b &&
             op != 0x33 && op != 0x23 && op != 0x0b)
             return 0;
-        n += memory(&load, pc, out+n);
+        if (!local)
+            n += memory(&load, pc, out+n);
         if (op == 0x1af) {
             // Only accept IMUL in a chain ending in a flag producer.
             // No branches can observe undefined flags after the multiply.
@@ -179,16 +261,6 @@ static unsigned function_scalar(const uint8_t *p, unsigned i, unsigned len,
     }
     *words = n;
     return i;
-}
-
-// X5 indexes the private RAM window. X6 starts at 1 and shifts in a bit
-// per slot (1 for a return PC, 0 for data). The sentinel reaches bit 15
-// after filling [0x6080,0x60f8). Never use the host stack or link register.
-static unsigned stack_guard(uint32_t *out, unsigned n, unsigned test, unsigned pc) {
-    out[n++] = test; // skip fault return if valid
-    out[n++] = 0x52800000 | ((pc+1) << 5);
-    out[n++] = 0xd65f03c0;
-    return n;
 }
 
 static unsigned stack_push(uint32_t *out, unsigned n, unsigned pc, unsigned reg, int call) {
@@ -313,7 +385,7 @@ static unsigned emit_function(const uint8_t *p, unsigned len, uint32_t *out, int
             i += 2;
         } else {
             i = (op == 0x66 || op == 0xf3) ? function_vector(p,i,len,pc,out,&n,&end) :
-                                             function_scalar(p,i,len,pc,out,&n);
+                                             function_scalar(p,i,len,pc,out,&n,stack);
             if (!i)
                 return 0;
         }
