@@ -97,15 +97,17 @@ def check_display(exe):
                         # Upper triangle in GL coordinates maps to the top image rows.
                         data = b''.join(struct.pack('<6f', x, y, 0, seq/3, 0, 0)
                                         for x, y in [(-.8, .1), (.8, .1), (0, .9)])
-                        sock.sendall(data.ljust(864, bytes(1)))
+                        origin = struct.pack('<ii', -seq, seq * 11)
+                        sock.sendall(data.ljust(864, bytes(1)) + origin)
                         assert sock.recv(4, socket.MSG_WAITALL) == struct.pack('<I', 0x80000000 | seq)
                         # The shared slot must already contain this frame before the ack.
-                        assert os.pread(overlay.fileno(), 4, (90*480+240)*4) == bytes([seq*85, 0, 0, 255])
+                        assert os.pread(overlay.fileno(), 8, 0) == origin
+                        assert os.pread(overlay.fileno(), 4, 8+(90*480+240)*4) == bytes([seq*85, 0, 0, 255])
                 assert host.wait(timeout=4) == 0
                 assert 'Rendered 3 guest batches, 12 response bytes' in host.stdout.read()
                 frames = capture.read_bytes()
                 assert len(frames) == 3 * 480 * 360 * 4
-                assert overlay.read() == frames[-480*360*4:]
+                assert overlay.read() == origin + frames[-480*360*4:]
                 for index in range(3):
                     top = (index * 360 * 480 + 90 * 480 + 240) * 4
                     bottom = top + 180 * 480 * 4

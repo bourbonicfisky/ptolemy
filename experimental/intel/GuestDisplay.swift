@@ -132,7 +132,7 @@ func frame(_ data: Data) -> CGImage? {
 // scaling. Never modify the guest framebuffer or write through its mapping.
 enum GLOverlay {
     static let width = 480, height = 360
-    static let length = width * height * 4
+    static let length = 8 + width * height * 4
     static let path = ProcessInfo.processInfo.environment["PT_GL_OVERLAY"].map {
         URL(fileURLWithPath: $0).appendingPathComponent("gl.rgba").path
     }
@@ -168,55 +168,29 @@ enum GLOverlay {
         return 0xff000000 | (b << 16) | (g << 8) | r
     }
 
-    // Packed RGBA on the little-endian host. Require at least two matching
-    // corners at their exact separation, so a covered corner is harmless.
-    static func origin(_ dst: UnsafeMutableBufferPointer<UInt32>, _ w: Int, _ h: Int) -> (Int, Int)? {
-        let top: UInt32 = 0xffff00ff, bottom: UInt32 = 0xffffff00
-        let dx = width - 3, dy = height - 3
-        func marker(_ x: Int, _ y: Int, _ color: UInt32) -> Bool {
-            if x < 0 || y < 0 || x + 3 > w || y + 3 > h { return false }
-            for row in y..<y+3 {
-                let i = row * w + x
-                if dst[i] != color || dst[i+1] != color || dst[i+2] != color { return false }
-            }
-            return true
-        }
-        for i in dst.indices where dst[i] == top || dst[i] == bottom {
-            let x = i % w, y = i / w
-            guard marker(x, y, dst[i]) else { continue }
-            let baseY = dst[i] == top ? y : y - dy
-            if marker(x+dx, y, dst[i]) && keyStrength(dst[i+3]) > 0 { return (x, baseY) }
-            if dst[i] == top {
-                if marker(x+dx, y+dy, bottom) { return (x, y) }
-                if marker(x-dx, y+dy, bottom) { return (x-dx, y) }
-            }
-            if dst[i] == top && marker(x, y+dy, bottom) {
-                if x+3 < w && keyStrength(dst[i+3]) > 0 { return (x, y) }
-                if x > 0 && keyStrength(dst[i-1]) > 0 { return (x-dx, y) }
-            }
-        }
-        return nil
-    }
-
     static func compose(_ desktop: CGImage) -> CGImage? {
         guard let data = snapshot() else { return nil }
+        // Explicit origin stays valid with every corner hidden. Validate
+        // intersection before forming any ranges or indexing guest pixels.
+        let (x, y) = data.withUnsafeBytes { raw in
+            (Int(raw.loadUnaligned(as: Int32.self)),
+             Int(raw.loadUnaligned(fromByteOffset: 4, as: Int32.self)))
+        }
         let w = desktop.width, h = desktop.height
+        guard x > -width, y > -height, x < w, y < h else { return nil }
         let flags = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
         guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
                                   bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(),
                                   bitmapInfo: flags), let raw = ctx.data else { return nil }
         ctx.draw(desktop, in: CGRect(x: 0, y: 0, width: w, height: h))
         let dst = UnsafeMutableBufferPointer(start: raw.assumingMemoryBound(to: UInt32.self), count: w*h)
-        guard let (x, y) = origin(dst, w, h) else { return nil }
         data.withUnsafeBytes { buffer in
-            let src = buffer.bindMemory(to: UInt32.self)
+            let src = UnsafeRawBufferPointer(rebasing: buffer[8...]).bindMemory(to: UInt32.self)
             for j in max(0, -y)..<min(height, h-y) {
                 for i in max(0, -x)..<min(width, w-x) {
                     let k = (y+j)*w + x+i
                     let pixel = dst[k]
-                    let corner = (i < 3 || i >= width-3) && (j < 3 || j >= height-3)
-                    let marker = corner && pixel == (j < 3 ? 0xffff00ff : 0xffffff00)
-                    let strength = marker ? 255 : keyStrength(pixel)
+                    let strength = keyStrength(pixel)
                     if strength > 0 { dst[k] = shade(src[j*width+i], strength) }
                 }
             }

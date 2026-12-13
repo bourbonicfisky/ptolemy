@@ -11,6 +11,10 @@
 enum { WIDTH = 480, HEIGHT = 360, VERTICES = 36 };
 typedef struct { float x, y, z, r, g, b; } Vertex;
 typedef struct { Vertex v[VERTICES]; } Batch;
+// The overlay demo also sends its signed, top-left desktop origin.
+typedef struct { int32_t x, y; } OverlayOrigin;
+typedef struct { Batch batch; OverlayOrigin origin; } OverlayBatch;
+_Static_assert(sizeof(OverlayBatch) == 872, "Unexpected overlay layout");
 _Static_assert(sizeof(Batch) == 864, "Unexpected vertex layout");
 
 static inline int transfer(int fd, void *buffer, size_t remaining, int writing) {

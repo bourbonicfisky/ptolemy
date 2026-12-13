@@ -65,7 +65,8 @@ Use `--offscreen` or `--host-display` to keep rendered images on the host
 and skip guest pixel submission. See [host presentation](EFI-TEST.md#host-presentation-and-offscreen-throughput)
 for the readback limitations and measurements. The opt-in
 [desktop overlay](EFI-TEST.md#desktop-overlay-for-the-opengl-demo) places
-the host image in the demo window on the guest preview. Metal hardware execution,
+the host image at the guest-reported window position, even when only
+part of the demo is visible. Metal hardware execution,
 visible host presentation and Quartz Extreme remain outstanding.
 
 The Intel experiment runs separately from the PowerPC launcher. No Apple

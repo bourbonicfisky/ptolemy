@@ -717,12 +717,13 @@ presentation and GPU throughput remain unverified.
 ### Desktop overlay for the OpenGL demo
 
 The opt-in preview combines the guest desktop with one host-rendered
-480×360 demo window before scaling. The library clears the guest drawable
-to a blue key with magenta and cyan corner markers after the host
-acknowledges each frame. The Swift preview locates a pair of markers
-and replaces only keyed pixels. A darkened key attenuates the host
-color to approximate a foreground window's black shadow. The raw guest
-framebuffer and guest screenshots contain the markers.
+480×360 demo window before scaling. The guest sends the top-left
+content position as two signed little-endian 32-bit integers after each
+864-byte geometry batch. This assumes one 1× guest screen. After host
+acknowledgment the library clears the guest drawable to a blue key.
+The Swift preview replaces keyed pixels within the clipped window bounds.
+A darkened key approximates a foreground window's black shadow. Raw
+guest screenshots still contain the blue key.
 
 In the Intel experiment directory, create a private directory on the
 external VM volume and note its absolute path.
@@ -744,23 +745,23 @@ python3 test-gl-bridge.py --reference --overlay --shapes
 
 The bridge exclusively creates gl.rgba in that directory and removes
 it when the launcher exits normally. The host and preview lock this
-single top-down RGBA slot during writes and reads. The preview samples
+single slot (eight origin bytes followed by top-down RGBA) during writes and reads. The preview samples
 the latest available frame at the desktop refresh cadence. Acknowledged
 frames can outnumber preview updates. A second publisher must use its
 own directory. Without --overlay, normal pixel return remains available.
 
-Limitations include key-colored foreground pixels, translucent windows
-and views with fewer than two visible markers. If tracking fails, the
-raw guest image can show through. This is a demo-specific host effect.
-It does not accelerate WindowServer, enable Quartz Extreme or provide
-OpenGL readback to guest applications.
+Key-colored foreground pixels and translucent windows can give incorrect
+results. Desktop capture and frame delivery are asynchronous, so a drag
+can briefly expose the key. This demo does not accelerate WindowServer,
+enable Quartz Extreme or provide OpenGL readback to guest applications.
 
-On the retail installer the CPU reference acknowledged 634 batches with
-2536 response bytes. The Swift compositor processed six paired desktop
-and host captures from that run without a physical display. Terminal
-covered part of the drawable at (272, 135). Dragging the demo brought
-it to the front at (420, 229), in top-left desktop coordinates. The
-foreground capture preserved 37967 covered pixels and shaded 9940.
-Synthetic cases in test-gl-overlay.py cover all four clipped edges,
-lost markers, missing and short frames, foreground coverage and shadows.
-Live AppKit presentation and Metal execution remain unverified.
+On the retail installer the CPU reference acknowledged 596 and 613
+batches in two runs (2384 and 2452 response bytes). The headless Swift
+compositor matched a separate pixel calculation on 14 paired captures,
+including two before the key appeared. At (272, 135), Terminal covered
+97089 pixels and shaded 15511. The demo moved to (420, 229) in the
+first run. In the second, at (639, 501), only the top-left corner was
+on screen. All 102770 fully keyed pixels were replaced. Synthetic tests
+also cover a visible interior with all four corners obscured, complete
+occlusion, invalid coordinates and short frames. Live AppKit presentation
+and Metal execution remain unverified.

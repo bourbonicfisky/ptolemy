@@ -39,14 +39,15 @@ static BOOL prepareDisplay(BOOL windowed) {
     return YES;
 }
 
-static BOOL presentFrame(void) {
+static BOOL presentFrame(OverlayOrigin origin) {
     // GL row zero is the bottom. Core Graphics images store the top row first.
     for (int y = 0; y < HEIGHT; ++y)
         memcpy(surface[y], pixels[HEIGHT-1-y], sizeof(surface[y]));
     if (overlayFD >= 0) {
         if (flock(overlayFD, LOCK_EX)) return NO;
-        ssize_t n = pwrite(overlayFD, surface, sizeof(surface), 0);
-        if (flock(overlayFD, LOCK_UN) || n != sizeof(surface)) return NO;
+        BOOL written = pwrite(overlayFD, &origin, sizeof(origin), 0) == sizeof(origin) &&
+                       pwrite(overlayFD, surface, sizeof(surface), sizeof(origin)) == sizeof(surface);
+        if (flock(overlayFD, LOCK_UN) || !written) return NO;
     }
     CGImageRef image = CGBitmapContextCreateImage(canvas);
     if (!image) return NO;

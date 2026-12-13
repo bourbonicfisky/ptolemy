@@ -213,13 +213,15 @@ int main(int argc, char **argv) {
             unsigned frames=0;
             while (displayReady(fd)) {
                 if (!transfer(fd, &batch, sizeof(batch), 0)) break;
+                OverlayOrigin origin = {0};
+                if (overlayFD >= 0 && !transfer(fd, &origin, sizeof(origin), 0)) return 1;
                 @autoreleasepool {
                     uint64_t start = mach_absolute_time();
                     if (!render(&batch,cpu)) return 1;
                     uint64_t rendered = mach_absolute_time();
                     renderTicks += rendered - start;
                     if (display) {
-                        if (!presentFrame()) return 1;
+                        if (!presentFrame(origin)) return 1;
                         if (capture) {
                             if (frames >= 3) return 1;
                             FILE *file = fopen(capture, frames ? "ab" : "wb");

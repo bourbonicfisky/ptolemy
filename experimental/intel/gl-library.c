@@ -110,23 +110,16 @@ static void verifyBackBuffer(void) {
     if (error || mismatches) exit(1);
 }
 
-// Mark the demo drawable only after a successful host acknowledgment.
-// Top corners are magenta, bottom corners cyan. The compositor needs
-// one unobscured pair to locate the window in the guest desktop.
-static void markOverlay(void) {
-    glPushAttrib(GL_COLOR_BUFFER_BIT | GL_SCISSOR_BIT);
-    glDisable(GL_SCISSOR_TEST);
-    glClearColor(0, .5f, 1, 1);
-    glClear(GL_COLOR_BUFFER_BIT);
-    glEnable(GL_SCISSOR_TEST);
-    for (int top = 0; top <= 1; ++top) {
-        glClearColor(top, 1-top, 1, 1);
-        for (int side = 0; side <= 1; ++side) {
-            glScissor(side * (WIDTH-3), top * (HEIGHT-3), 3, 3);
-            glClear(GL_COLOR_BUFFER_BIT);
-        }
-    }
-    glPopAttrib();
+static OverlayOrigin origin;
+
+void ptOverlayOrigin(int32_t x, int32_t y) {
+    origin = (OverlayOrigin){x, y};
+}
+
+static int submit(void) {
+    if (!overlay) return transfer(host, &batch, sizeof(batch), 1);
+    OverlayBatch message = {batch, origin};
+    return transfer(host, &message, sizeof(message), 1);
 }
 
 static void end(void) {
@@ -135,7 +128,7 @@ static void end(void) {
     uint32_t size;
     PixelRect rect = fullFrame ? (PixelRect){0, 0, WIDTH, HEIGHT} : boundsForBatch(&batch);
     uint64_t prepared = mach_absolute_time();
-    int received = transfer(host, &batch, sizeof(batch), 1) && transfer(host, &size, 4, 0);
+    int received = submit() && transfer(host, &size, 4, 0);
     if (received && !hostDisplay)
         received = size <= FRAME_BYTES && transfer(host, packet, size, 0);
     uint64_t arrived = mach_absolute_time();
@@ -151,7 +144,12 @@ static void end(void) {
     active = 0;
     glColor3fv(color);
     uint64_t decoded = mach_absolute_time();
-    if (overlay) markOverlay();
+    if (overlay) {
+        glPushAttrib(GL_COLOR_BUFFER_BIT);
+        glClearColor(0, .5f, 1, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glPopAttrib();
+    }
     if (!hostDisplay) pixelCount += drawHostPixels(rect, bands);
     drawTicks += mach_absolute_time() - decoded;
     geometryTicks += prepared - start;

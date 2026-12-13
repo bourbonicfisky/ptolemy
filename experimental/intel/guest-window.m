@@ -2,6 +2,7 @@
 #define GL_SILENCE_DEPRECATION
 #import <Cocoa/Cocoa.h>
 #import <OpenGL/gl.h>
+#include <dlfcn.h>
 
 #ifdef PT_GL_HOST
 #include "gl-client.h"
@@ -72,6 +73,11 @@ int main(void) {
 #endif
     if (getenv("PT_HOST_DISPLAY") && !strcmp(getenv("PT_HOST_DISPLAY"), "1"))
         [window setTitle:@"Ptolemy  |  Rendering on host"];
+    void (*setOrigin)(int32_t, int32_t) = NULL;
+    if (getenv("PT_OVERLAY") && !strcmp(getenv("PT_OVERLAY"), "1")) {
+        setOrigin = dlsym(RTLD_DEFAULT, "ptOverlayOrigin");
+        if (!setOrigin) { fputs("Missing overlay bridge\n", stderr); return 1; }
+    }
     glViewport(0, 0, 480, 360);
     glEnable(GL_DEPTH_TEST);
     glClearColor(.035, .055, .12, 1);
@@ -90,6 +96,11 @@ int main(void) {
             untilDate:benchmark ? [NSDate distantPast] : [NSDate dateWithTimeIntervalSinceNow:0.025]
             inMode:NSDefaultRunLoopMode dequeue:YES];
         if (event) [NSApp sendEvent:event];
+        if (setOrigin) {
+            // Single 1x display. The demo view fills its window content.
+            NSRect content = [window contentRectForFrameRect:[window frame]];
+            setOrigin(NSMinX(content), NSMaxY([[NSScreen mainScreen] frame]) - NSMaxY(content));
+        }
         [context makeCurrentContext];
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         glLoadIdentity();
