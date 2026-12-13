@@ -195,6 +195,9 @@ struct OpticsR300State;
 int optics_draw_build(OpticsDraw *, const uint32_t *reg, const struct OpticsR300State *, uint8_t opcode,
                       const uint32_t *payload, uint32_t words, const OpticsAos *, OpticsFetch, void *fetch_context,
                       const char **reason);
+int optics_draw_build_family(OpticsDraw *, const uint32_t *reg, const struct OpticsR300State *, uint8_t opcode,
+                      const uint32_t *payload, uint32_t words, const OpticsAos *, OpticsFetch, void *fetch_context,
+                      int r500, const char **reason);
 /* Apply the R200 unit 0 anisotropic filter after building its translated draw. */
 void optics_draw_r200_sampler(OpticsDraw *, uint32_t txfilter);
 /* The R200 driver's clear quad: its rectangle completed from three corners (draw.c). vf: the packet's VF_CNTL. */

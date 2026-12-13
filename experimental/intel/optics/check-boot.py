@@ -4,6 +4,25 @@ from pathlib import Path
 import re
 
 
+def boot_clocks(log):
+    """Decode the first driver reads, excluding the EFI writes."""
+    clocks = {}
+    index = None
+    for op, reg, size, value in re.findall(
+            r'^pt-x1600 [0-9]+ ([RW]) (0008|000c) ([124]) ([a-f0-9]{8})$', log, re.M):
+        word = int(value, 16)
+        if reg == '0008' and op == 'W':
+            index = word & 0xff
+        elif reg == '000c' and op == 'R' and size == '4' and index in (0, 4):
+            feedback = ((word >> 5) & 255) | 1
+            reference = ((word >> 2) & 7) + 1
+            post = 2
+            if index == 0:
+                post += ((word >> 16) & 15) + ((word >> 20) & 15)
+            clocks.setdefault(index, 27000 * (feedback + 1) // reference // post)
+    return clocks
+
+
 def check(log, primary=False):
     if 'panic(cpu' in log or 'Boot failure' in log:
         raise ValueError('Guest boot failed')
@@ -27,6 +46,9 @@ def check(log, primary=False):
             raise ValueError('Optics boot display not selected')
         if 'S18@3/ATY,Wormy@0/ATY_Wormy/display0/AppleDisplay' not in log:
             raise ValueError('No AppleDisplay attached to primary ATI framebuffer')
+        clocks = boot_clocks(log)
+        if clocks != {0: 486000, 4: 405000}:
+            raise ValueError(f'Unexpected RV530 system or memory clocks in kHz: {clocks}')
         # ReportCrash also runs on working installer boots. Require the GUI
         # to reach fontd and retain WindowServer in the final sample.
         samples = re.findall(r'^Startup processes observed: (.+)$', log, re.M)

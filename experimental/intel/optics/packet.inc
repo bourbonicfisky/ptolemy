@@ -9,8 +9,13 @@ packet:
 %macro reg 2
     dd (%1)>>2, %2
 %endmacro
+%ifdef X1600
+    reg 0x43e0, 0
+    reg 0x43e4, 63|(63<<13)
+%else
     reg 0x43e0, 1440|(1440<<13)
     reg 0x43e4, 1503|(1503<<13)
+%endif
     reg 0x2140, 1<<8
     reg 0x20b4, 4
     reg 0x2150, 3|(1<<13)

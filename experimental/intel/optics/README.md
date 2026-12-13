@@ -143,11 +143,16 @@ A Darwin mount alone says nothing about the GUI.
 With standard VGA and the secondary ATI device, the retail installer
 reaches the language chooser. The ATI driver submits commands and
 completes writebacks. Keep the CPU aperture little-endian from reset.
-Snow Leopard populates page tables before programming SURFACE_CNTL. The
-primary display still fails during WindowServer startup. CoreGraphics
-reports zero bits per pixel in bestBackingSize while creating the menu
-bar. The guest has yet to submit a verified accelerated draw. The R300
-shader tests do not establish RV530 shader compatibility.
+Snow Leopard populates page tables before programming SURFACE_CNTL. With
+the primary ATI display, initialize the shader and memory clocks before
+mode selection. The previous 27 MHz defaults prevented the driver from
+using the 65 MHz display mode. With 486 and 405 MHz clocks the retail
+installer gets past menu bar creation and submits draws to 1024-wide
+targets. RV530 uses unbiased scissor coordinates. The previous R300
+offset of 1440 discarded the entire rectangle. The next failure is
+fragment program decoding during an indirect command buffer. The PCI
+probe still uses synthetic R300 shader instructions and cannot validate
+the guest's R500 programs.
 
 ### Guest rendering checks
 

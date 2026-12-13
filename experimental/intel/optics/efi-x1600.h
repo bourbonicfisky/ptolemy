@@ -93,6 +93,21 @@ static struct {
 } propertyApi = {0x10000, noProperty, noProperty, noProperty, getProperties};
 
 
+#ifdef PT_RV_BOOT
+// The controller derives its mode limits from firmware PLL dividers.
+// 27 MHz reference, divide by two, feedback multipliers 36 and 30.
+// These are virtual board settings, independent of host GPU frequency.
+enum { rvSystemPLL = (36 - 1) << 5, rvMemoryPLL = (30 - 1) << 5 };
+static void rvClocks(volatile I *regs) {
+  I saved = regs[2];
+  regs[2] = 0x80;
+  regs[3] = rvSystemPLL;
+  regs[2] = 0x84;
+  regs[3] = rvMemoryPLL;
+  regs[2] = saved;
+}
+#endif
+
 #if defined(PT_RV_BOOT) && !defined(PT_HOST_TEST)
 static I rvConfig(I offset) {
   I value;
@@ -110,6 +125,7 @@ static void rvDisplay(Graphics *g) {
   if (!base || !regs) return;
   volatile I *r = (volatile I *)regs;
   r[0xb00/4] = 0;
+  rvClocks(r);
   r[0x6000/4] = 1343;
   r[0x6004/4] = (296u << 16) | 1320;
   r[0x6008/4] = 136u << 16;

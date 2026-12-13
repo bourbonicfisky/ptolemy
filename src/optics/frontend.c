@@ -2819,6 +2819,7 @@ static int run_draw(PtRadeon *d, uint8_t opcode, const uint32_t *payload, uint32
      * registers, which the R200 driver never writes, are mirrored into the register file for what reads them after the build. */
     const uint32_t *reg3 = d->reg;
     const struct OpticsR300State *st3 = d->r300;
+    int r500 = rd32le(d->pci) == 0x71c51002;
     int built = 0;
     if (payload && d->r200) {
         const uint32_t *rv = d->reg; /* what the translator reads: the register file, or a Radeon 7500's as an R200's */
@@ -2862,7 +2863,8 @@ static int run_draw(PtRadeon *d, uint8_t opcode, const uint32_t *payload, uint32
         } else
             memset(&draw, 0, sizeof draw); /* freed below with the payload, as a failed build is (u371: abort) */
     } else
-        built = payload && optics_draw_build(&draw, d->reg, d->r300, opcode, payload, words, &aos, fetch_gpu, d, &why);
+        built = payload && optics_draw_build_family(&draw, d->reg, d->r300, opcode, payload, words, &aos,
+                                                   fetch_gpu, d, r500, &why);
     uint64_t t1 = t0 ? mono_ns() : 0;
     d->rate_build += t1 - t0;
     draw.query = d->zpass_open ? d->zpass_query : 0;
@@ -2875,7 +2877,7 @@ static int run_draw(PtRadeon *d, uint8_t opcode, const uint32_t *payload, uint32
         if (result == OPTICS_EXEC_DONE) {
             OpticsDraw back;
             aos.faces = 2;
-            if (optics_draw_build(&back, reg3, st3, opcode, payload, words, &aos, fetch_gpu, d, &why)) {
+            if (optics_draw_build_family(&back, reg3, st3, opcode, payload, words, &aos, fetch_gpu, d, r500, &why)) {
                 if (d->r200)
                     optics_draw_r200_sampler(&back, d->reg[0x1c54 / 4]);
                 back.query = draw.query;

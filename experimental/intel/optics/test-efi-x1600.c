@@ -9,7 +9,20 @@ static I word(const B *p) {
     return p[0] | p[1] << 8 | p[2] << 16 | (I)p[3] << 24;
 }
 
+// Decode the RV530 feedback and reference fields as the guest does.
+static I clockKHz(I pll) {
+    I feedback = ((pll >> 5) & 255) | 1;
+    I reference = ((pll >> 2) & 7) + 1;
+    I post = 2 + ((pll >> 16) & 15) + ((pll >> 20) & 15);
+    return 27000 * (feedback + 1) / reference / post;
+}
+
 int main(void) {
+    I regs[4] = {0, 0, 0x34, 0};
+    rvClocks(regs);
+    assert(regs[2] == 0x34 && regs[3] == rvMemoryPLL);
+    assert(clockKHz(rvSystemPLL) == 486000);
+    assert(clockKHz(rvMemoryPLL) == 405000);
     B data[sizeof properties + 1];
     U size = 0;
     assert(getProperties(NULL, NULL, &size) == ((1ULL << 63) | 5));

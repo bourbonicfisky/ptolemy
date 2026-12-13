@@ -547,7 +547,7 @@ void optics_draw_r200_rect(OpticsDraw *d, uint32_t vf) {
  * programs, constants, textures, blending, depth and stencil, vertices and indices. 0: refused, with the reason. */
 static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR300State *st, uint8_t opcode,
                       const uint32_t *payload, uint32_t words, const OpticsAos *aos, OpticsFetch fetch,
-                      void *fetch_context, const char **reason) {
+                      void *fetch_context, int r500, const char **reason) {
     /* Constants are filled below; do not clear 4.5 KiB that this draw will not read. */
     memset(d, 0, offsetof(OpticsDraw, pvs_constant));
     memset((uint8_t *)d + offsetof(OpticsDraw, inputs), 0, sizeof *d - offsetof(OpticsDraw, inputs));
@@ -747,8 +747,10 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
     if (!d->cb_pitch)
         return refuse(reason, "zero colour pitch");
     uint32_t tl = R(SC_SCISSORS_TL), br = R(SC_SCISSORS_BR);
-    int32_t x0 = (int32_t)(tl & 0x1fff) - SCISSOR_OFFSET, y0 = (int32_t)(tl >> 13 & 0x1fff) - SCISSOR_OFFSET;
-    int32_t x1 = (int32_t)(br & 0x1fff) - SCISSOR_OFFSET + 1, y1 = (int32_t)(br >> 13 & 0x1fff) - SCISSOR_OFFSET + 1;
+    /* RV530 uses framebuffer coordinates without the R300 origin bias. */
+    int32_t bias = r500 ? 0 : SCISSOR_OFFSET;
+    int32_t x0 = (int32_t)(tl & 0x1fff) - bias, y0 = (int32_t)(tl >> 13 & 0x1fff) - bias;
+    int32_t x1 = (int32_t)(br & 0x1fff) - bias + 1, y1 = (int32_t)(br >> 13 & 0x1fff) - bias + 1;
     if (x0 < 0)
         x0 = 0;
     if (y0 < 0)
@@ -1795,7 +1797,12 @@ static int polyline(OpticsDraw *d, const uint32_t *reg, const OpticsAos *aos, co
 int optics_draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR300State *st, uint8_t opcode,
                       const uint32_t *payload, uint32_t words, const OpticsAos *aos, OpticsFetch fetch, void *context,
                       const char **reason) {
-    int ok = draw_build(d, reg, st, opcode, payload, words, aos, fetch, context, reason);
+    return optics_draw_build_family(d, reg, st, opcode, payload, words, aos, fetch, context, 0, reason);
+}
+int optics_draw_build_family(OpticsDraw *d, const uint32_t *reg, const struct OpticsR300State *st, uint8_t opcode,
+                      const uint32_t *payload, uint32_t words, const OpticsAos *aos, OpticsFetch fetch, void *context,
+                      int r500, const char **reason) {
+    int ok = draw_build(d, reg, st, opcode, payload, words, aos, fetch, context, r500, reason);
     if (ok && d->polyline)
         ok = polyline(d, reg, aos, reason);
     if (!ok)
