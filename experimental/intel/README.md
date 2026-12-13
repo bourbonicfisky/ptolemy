@@ -433,8 +433,11 @@ QEMU-only turn, tries a target beyond the directory, reads beyond the
 worker RAM window and replaces valid code with a QEMU-only instruction.
 
 All three runs must agree on every 400-byte input and continuation.
-Python independently checks the return sequence and both worker runs
-must follow the expected compile, cache hit, control and fallback routes.
+Starting with the first input, a Python model checks the arithmetic
+flags, registers, saved stack words and unchanged bytes in each result.
+It also predicts the entire next input. A mismatch reports its turn,
+phase, byte offset and differing eight-byte word. Both worker runs must
+follow the expected compile, cache hit, control and fallback routes.
 The 541 shorter continuation checks are separate.
 
 The compact guest sends a 64-bit little-endian mask followed by changed

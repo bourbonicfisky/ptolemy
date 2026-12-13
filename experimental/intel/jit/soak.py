@@ -6,6 +6,7 @@ import subprocess
 import time
 
 from handoff import HERE, STACK_FRAME, boot
+from test_function_flags import reference
 
 # CALL [RSI+RDX*8] with two registered targets and one QEMU-only target.
 # Index 32 reads a slot just beyond the JIT RAM window. The guest can
@@ -37,18 +38,39 @@ def verify(frames):
     previous = None
     for turn, (initial, result) in enumerate(frames):
         version, index = PLAN[turn % len(PLAN)]
-        arg = struct.unpack_from('<Q', initial, 64)[0]
-        if previous is not None and arg != previous:
-            raise RuntimeError(f'broken feedback at turn {turn}')
+        arg = struct.unpack_from('<Q', initial, 8)[0]
+        if previous is not None:
+            # The guest changes only RCX, RDX, RSI and RDI before the next call.
+            entry = bytearray(previous)
+            struct.pack_into('<QQ', entry, 16, index, index)
+            struct.pack_into('<QQ', entry, 56, 0x6000, struct.unpack_from('<Q', previous, 8)[0])
+            compare(turn, 'entry', entry, initial)
+        elif (struct.unpack_from('<QQ', initial, 56) != (0x6000, arg) or
+              struct.unpack_from('<3Q', initial, STACK_FRAME-256) != (0x9010, 0x9020, 0x90f0)):
+            raise RuntimeError('incorrect initial argument or callback table')
         if index in (0, 32):
             x = (arg + (17 if version == 0 else 23)) & mask
             x = (x << 1 | x >> 63) if version == 2 else int.from_bytes(x.to_bytes(8, 'little'), 'big')
         else:
             x = arg + (5 if index == 1 else 9)
-        x = (x + 7) & mask
-        previous = ((x << 7) & mask) | (x >> 57)
-        if struct.unpack_from('<Q', result, 8)[0] != previous:
-            raise RuntimeError(f'wrong callback result at turn {turn}')
+        # ADD defines all arithmetic flags. POP RCX retrieves the saved
+        # RAX. The QEMU continuation rotates the result and xors RDX.
+        flags, x = reference('add', x & mask, 7, 64, 2)
+        expected = bytearray(initial)
+        rotated = ((x << 7) & mask) | (x >> 57)
+        struct.pack_into('<4Q', expected, 0, flags, rotated, arg, index ^ 0x9010)
+        struct.pack_into('<QQ', expected, STACK_FRAME-24, 0x9004, arg)
+        compare(turn, 'continuation', expected, result)
+        previous = result
+
+
+def compare(turn, phase, expected, actual):
+    if expected != actual:
+        pos = next(i for i in range(STACK_FRAME) if expected[i] != actual[i])
+        offset = pos & ~7
+        want = expected[offset:offset+8].hex()
+        got = actual[offset:offset+8].hex()
+        raise RuntimeError(f'turn {turn} {phase} byte {pos}, word {offset//8}: {want} != {got}')
 
 
 def run(calls, native, delta=False):
@@ -85,11 +107,13 @@ def main():
     full, routes, stats = run(calls, True)
     compact, compact_routes, reduced = run(prepare(passes, True), True, True)
     expected = 'CQCHFHUHCHUCUFHH' + 'HQCHFHUHCHUCUFHH' * (passes-1)
-    if routes != expected or compact_routes != expected:
-        raise RuntimeError('unexpected long-run dispatch route')
-    for turn, (reference, normal, patched) in enumerate(zip(control, full, compact)):
-        if reference != normal or reference != patched:
-            raise RuntimeError(f'long-run frame mismatch at turn {turn}')
+    for turn, route in enumerate(expected):
+        if routes[turn] != route or compact_routes[turn] != route:
+            raise RuntimeError(f'unexpected dispatch at turn {turn}, expected {route}, '
+                               f'full {routes[turn]}, compact {compact_routes[turn]}')
+        for i, phase in enumerate(('entry', 'continuation')):
+            compare(turn, 'full ' + phase, control[turn][i], full[turn][i])
+            compare(turn, 'compact ' + phase, control[turn][i], compact[turn][i])
     if reduced['wire'] >= stats['wire'] or not reduced['compact']:
         raise RuntimeError('no frame traffic reduction')
     print(f'PASS: {len(full)} long-run QEMU continuations matched, '
