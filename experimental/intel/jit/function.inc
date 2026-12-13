@@ -221,6 +221,37 @@ static unsigned function_scalar(const uint8_t *p, unsigned i, unsigned len,
         *words = adjust_stack(out, n, pc, p[i], m == 0xec);
         return i+1;
     }
+    // Immediate shifts and rotates are safe here only when the next
+    // register instruction replaces every arithmetic flag. No branch,
+    // fault or return can observe the temporary flags.
+    if ((op == 0xc1 || op == 0xd1) && m >= 192 && supported(rm) && i < len) {
+        unsigned bits = wide ? 64 : 32;
+        unsigned amount = op == 0xd1 ? 1 : p[i++] & (bits - 1);
+        unsigned next = i;
+        if (next < len && (p[next] & 0xf0) == 0x40)
+            next++;
+        if (!amount || len - next < 2 || p[next+1] < 192)
+            return 0;
+        unsigned follow = p[next], ext = (p[next+1] >> 3) & 7;
+        if (follow != 1 && follow != 0x31 && follow != 0x39 &&
+            !(follow == 0x83 && (ext == 0 || ext == 4 || ext == 7)))
+            return 0;
+        if (group == 0 || group == 1) {
+            // ROR is EXTR with both source operands equal.
+            unsigned rotate = group ? amount : bits - amount;
+            out[n++] = (wide ? 0x93c00000 : 0x13800000) | (dst << 16) |
+                       (rotate << 10) | (dst << 5) | dst;
+        } else if (group == 4 || group == 5) {
+            unsigned immr = group == 4 ? bits - amount : amount;
+            unsigned imms = group == 4 ? bits - amount - 1 : bits - 1;
+            out[n++] = (wide ? 0xd3400000 : 0x53000000) | (immr << 16) |
+                       (imms << 10) | (dst << 5) | dst;
+        } else {
+            return 0;
+        }
+        *words = n;
+        return i;
+    }
     int dec = op == 0xff;
     if ((!supported(reg) && op != 0x83) || (m >= 192 && !supported(rm)))
         return 0;
@@ -311,7 +342,7 @@ static unsigned function_scalar(const uint8_t *p, unsigned i, unsigned len,
         out[n++] = 0x9a800000 | (rhs << 16) | (cc << 12) | (lhs << 5) | rhs;
         *words = n;
         return i;
-    } else if (op != 0x89 && op != 0x31 && op != 0x39) {
+    } else if (op != 0x89 && op != 0x31 && op != 0x39 && op != 1 && op != 0x21) {
         return 0;
     }
     unsigned args = wide | (rhs << 16) | (lhs << 5) | 11;
