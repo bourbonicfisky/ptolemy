@@ -514,6 +514,8 @@ def exercise_callbacks():
                      '55 4889e5 ffd6 4883c007 5d c3 0f1f4000'),
         'POINTER_SLOT': ('50 ff16 4883c007 59 c3 0f1f8000000000',
                          '55 4889e5 ff16 4883c007 5d c3 0f1f4000'),
+        'TABLE': ('50 ff14d6 4883c007 59 c3 660f1f440000',
+                  '55 4889e5 ff14d6 4883c007 5d c3 0f1f00'),
         'TAIL_CALL': ('ffe6 662e0f1f840000000000 0f1f4000',
                       '55 4889e5 5d ffe6 660f1f840000000000'),
         'SPILL': ('50 48893424 488b0424 ffd0 4883c007 59 c3 662e0f1f840000000000 0f1f440000',
@@ -526,17 +528,20 @@ def exercise_callbacks():
     for kind, variants in prefixes.items():
         for fp, prefix in enumerate(variants):
             first = len(bytes.fromhex(prefix))
-            sequence = (first, first+16, first+16, 240, first)
+            if kind == 'TABLE':
+                sequence, expected = (0, 1, 1, 2, 32, 0), 'CQHUFH'
+            else:
+                sequence, expected = (first, first+16, first+16, 240, first), 'CQHUH'
             digest = hashlib.sha256(bytes.fromhex(prefix + ' ' + targets[fp])).hexdigest()
             code = compile_text('callback.c', ['-D' + kind], digest, optimized=True, frame_pointer=fp)
             Path('images.bin').write_bytes(code)
             Path('schedule.bin').write_bytes(b''.join(
                 struct.pack('<QHBB', pc, 0, len(code), offset) for offset in sequence))
             options = ['-DDISPATCH', '-DSTACK', '-DCALLBACK']
-            if kind == 'POINTER_SLOT':
-                options.append('-DPOINTER_SLOT')
+            if kind in ('POINTER_SLOT', 'TABLE'):
+                options.append('-D' + kind)
             label = f'callback {kind} RBP={fp}'
-            frames, routes = exercise(label, [(pc, code)] * len(sequence), options, 'CQHUH')
+            frames, routes = exercise(label, [(pc, code)] * len(sequence), options, expected)
             for offset, (initial, result) in zip(sequence, frames):
                 check_callback(kind, fp, pc, first, offset, initial, result)
             history += routes
@@ -547,11 +552,17 @@ def check_callback(kind, fp, pc, first, offset, initial, result):
     mask = (1 << 64) - 1
     rsi, arg, rbp = struct.unpack_from('<QQQ', initial, 56)
     ram = bytearray(initial[-256:])
+    if kind == 'TABLE':
+        entries = (first, first + 16, 240)
+        if (rsi != 0x6000 or struct.unpack_from('<Q', initial, 24)[0] != offset or
+                struct.unpack_from('<3Q', ram) != tuple(pc + i for i in entries)):
+            raise RuntimeError('incorrect guest callback table or index')
+        offset = first if offset == 32 else entries[offset]
     pointer = pc + offset
     if kind == 'POINTER_SLOT':
         if rsi != 0x6000 or struct.unpack_from('<Q', ram)[0] != pointer:
             raise RuntimeError('incorrect guest pointer slot')
-    elif rsi != pointer:
+    elif kind != 'TABLE' and rsi != pointer:
         raise RuntimeError('incorrect guest function pointer')
     if offset == first:
         answer = int.from_bytes(((arg + 17) & mask).to_bytes(8, 'little'), 'big')
@@ -566,7 +577,7 @@ def check_callback(kind, fp, pc, first, offset, initial, result):
         if kind == 'SPILL':
             struct.pack_into('<Q', ram, 232 if fp else 240, pointer)
         slot = 216 if fp and kind == 'SPILL' else 232
-        continuation = (11, 18) if kind == 'SPILL' else (3, 6)
+        continuation = {'SPILL': (11, 18), 'TABLE': (4, 7)}.get(kind, (3, 6))
         struct.pack_into('<Q', ram, slot, pc + continuation[fp])
         if fp and offset != 240:
             struct.pack_into('<Q', ram, slot-8, 0x60f0)

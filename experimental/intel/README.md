@@ -157,7 +157,7 @@ PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin PT_JIT_CPU=apple-m1 sh test
 The script exits on the first failure. Check the final comparison counts,
 the per-guest continuation checks and the cache assertions separately.
 The Python reference and QEMU cases overlap. Do not sum them as independent
-tests. Each invocation also compares 399 cooperative continuations against
+tests. Each invocation also compares 411 cooperative continuations against
 QEMU-only controls. These use the same physical Mac for both build targets.
 
 ### How to read the measurements
@@ -326,9 +326,14 @@ dispatcher compares the guest offset against decoded instruction starts
 and branches directly to matching ARM64 code. Unmatched targets fall back
 to QEMU with the original frame. Indirect jumps also consume branch fuel.
 
-`jit/callback.c` tests register, pointer-slot, tail and spilled callbacks
+`jit/callback.c` tests register, pointer-slot, indexed, tail and spilled callbacks
 with and without frame pointers. The guest changes targets between cache
 hits and tries a QEMU-only target before returning to local code.
+The indexed test also reads the first slot outside the worker window.
+QEMU can read that slot and resume the guest. The Python stack oracle
+checks 6,144 indirect calls and jumps across all eight supported base and
+index registers, four scales and three displacement sizes. Each encoding
+uses two valid targets, a mid-instruction target and an invalid load.
 Cache tests cover 95 indirect call sites, truncated encodings, malformed
 destinations, stack-relative operands and rollback after faults.
 

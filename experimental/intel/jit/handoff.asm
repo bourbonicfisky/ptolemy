@@ -62,6 +62,9 @@ default abs
     ; Valid QEMU-only target outside the submitted image: LEA RAX,[RDI+9] / RET.
     mov dword [0x90f0], 0x09478d48
     mov byte [0x90f4], 0xc3
+%ifdef TABLE
+    call init_table
+%endif
 %endif
 %endif
 %else
@@ -114,7 +117,12 @@ request:
 %ifdef STACK
     mov [frame+16], rax
 %ifdef CALLBACK
+%ifdef TABLE
+    mov [frame+24], rax
+    mov eax, 0x6000
+%else
     add rax, r13
+%endif
 %ifdef POINTER_SLOT
     mov [0x6000], rax
     mov eax, 0x6000

@@ -141,7 +141,63 @@ def check_epilogues():
     print('PASS: 180 frame teardown cases across 15 stack depths')
 
 
+def check_indirect_tables():
+    # CALL/JMP [base + index*scale + disp]. Try a valid target, an interior
+    # byte, an out-of-window load, then a second valid target on a cache hit.
+    requests, cases = bytearray(), []
+    rng = random.Random(106)
+    pc = 0xffffffff00009000
+    for base in REGS:
+        for index in REGS:
+            for shift in range(4):
+                scale = 1 << shift
+                sib = (shift << 6) | ((index & 7) << 3) | (base & 7)
+                rex = 0x40 | ((index >> 3) << 1) | (base >> 3)
+                prefix = bytes([rex]) if rex != 0x40 else b''
+                for mode, disp in enumerate((0, -73, 8192)):
+                    displacement = disp.to_bytes((0, 1, 4)[mode], 'little', signed=True)
+                    for group in (2, 4):
+                        pc += 256
+                        modrm = (mode << 6) | (group << 3) | 4
+                        branch = prefix + bytes([0xff, modrm, sib]) + displacement
+                        # RET / MOV RAX,RDX / RET
+                        code = branch + bytes.fromhex('c3 4889d0 c3')
+                        target = pc + len(branch) + 1
+                        for route, address in ((b'C', target), (b'U', target+1),
+                                               (b'F', target), (b'H', target+3)):
+                            frame = bytearray(rng.randbytes(FRAME))
+                            struct.pack_into('<Q', frame, 0, 0xad7)
+                            start = (0x6100 if route == b'F' else 0x6000) - disp
+                            # When both operands alias, use the first reachable
+                            # address. Otherwise force 64-bit wrapping arithmetic.
+                            idx = ((start + scale) // (scale + 1) if base == index
+                                   else rng.getrandbits(64))
+                            val = idx if base == index else (start - idx * scale) % (1 << 64)
+                            struct.pack_into('<Q', frame, 8+8*REGS.index(base), val)
+                            struct.pack_into('<Q', frame, 8+8*REGS.index(index), idx)
+                            if route != b'F':
+                                offset = (val + idx * scale - start) % (1 << 64)
+                                struct.pack_into('<Q', frame, RAM_OFFSET + offset, address)
+                            requests.extend(struct.pack('<BQ', len(code), pc) + frame + code)
+                            if group == 2:
+                                struct.pack_into('<Q', frame, RAM_OFFSET + 240, pc + len(branch))
+                            if address == target:
+                                frame[8:16] = frame[24:32]
+                            expected = route + frame if route in (b'C', b'H') else route
+                            cases.append((code, route, expected))
+    output = subprocess.check_output(['./jit', '--stack'], input=requests, timeout=30)
+    pos = 0
+    for code, route, expected in cases:
+        if output[pos:pos+len(expected)] != expected:
+            raise RuntimeError(f'indirect table mismatch for {code.hex()} on {route!r}')
+        pos += len(expected)
+    if pos != len(output):
+        raise RuntimeError('unexpected extra callback output')
+    print(f'PASS: {len(cases)} indexed indirect call and jump cases')
+
+
 def main():
+    check_indirect_tables()
     check_epilogues()
     check_frame_pointer()
     check_locals()

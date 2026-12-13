@@ -2,7 +2,11 @@
 typedef unsigned long long Word;
 typedef Word (*Callback)(Word);
 
-#ifdef POINTER_SLOT
+#ifdef TABLE
+Word caller(Word x, Callback *slot, Word index) {
+    return slot[index](x) + 7;
+}
+#elif defined(POINTER_SLOT)
 Word caller(Word x, Callback *slot) {
     return (*slot)(x) + 7;
 }
