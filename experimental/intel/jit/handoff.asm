@@ -3,6 +3,8 @@
 default abs
 %ifdef RETRY
 %define pending 0x6411
+%define retry_window 0x6412
+%define empty_runs 0x6413
 %endif
 %ifdef STACK
 %define frame 0x5f70
@@ -161,6 +163,8 @@ request:
     jnz .width
     mov al, [r12+11]
     mov [pending], al
+    mov byte [retry_window], 1
+    mov byte [empty_runs], 0
 .width:
 %else
     mov al, [r12+11]

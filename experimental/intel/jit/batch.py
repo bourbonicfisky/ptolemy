@@ -29,14 +29,14 @@ PARTS = [(0, 27), (32, 40), (48, 53)]
 MASK = (1 << 64) - 1
 
 
-def prepare(plan, passes, images=IMAGES, chain=False, retry=False):
+def prepare(plan, passes, images=IMAGES, chain=False, retry=0, after=1):
     offsets = [sum(map(len, images[:i])) for i in range(len(images))]
     Path('images.bin').write_bytes(b''.join(images))
     Path('schedule.bin').write_bytes(b''.join(
         struct.pack('<QHBB', 0x9000, offsets[version], len(images[version]), count) for version, count in plan))
     subprocess.run(['nasm', '-DHANDOFF', '-DDISPATCH', '-DSTACK', '-DCALLBACK', '-DTABLE',
                     '-DREUSE', '-DBATCH', *(['-DCHAIN'] if chain else []),
-                    *(['-DRETRY'] if retry else []), '-DDELTA', f'-DSOAK={passes}', '-I', str(HERE) + '/',
+                    *([f'-DRETRY={retry}', f'-DAFTER={after}'] if retry else []), '-DDELTA', f'-DSOAK={passes}', '-I', str(HERE) + '/',
                     '-f', 'bin', HERE / 'guest.asm', '-o', 'swap.img'], check=True)
     with Path('swap.img').open('ab') as image:
         image.truncate(1024 * 1024)
@@ -202,49 +202,83 @@ def check_retry():
     passes = 4
     _, original = check(plan, passes, chain=True)
     images, parts = chain_images()
-    prepare(plan, passes, images, chain=True, retry=True)
+    fixed = compare_retry(plan, passes, images, parts, original)
+    if fixed[1][0] != fixed[2][0] or fixed[2][1] >= fixed[1][1]:
+        raise RuntimeError('adaptive retry lost coverage or did not reduce handoffs')
+
+    # Start at the beginning of a fault cluster. A wide last window
+    # deliberately crosses back into supported calls.
+    edge = compare_retry([(0, 4), (1, 12), (2, 16), (2, 8)], 2, images, parts)
+    if edge[4][0] >= edge[1][0]:
+        raise RuntimeError('missed the backoff coverage tradeoff')
+
+    # A load outside the native window on every call, followed by
+    # intermittent faults and a fully native row. Exercise cap and reset.
+    images.append(images[1].replace(bytes.fromhex('e0000000'), bytes.fromhex('00010000')))
+    stress = [(4, 64), (4, 3), (1, 17), (2, 33), (0, 11)]
+    dense = compare_retry(stress, 2, images, parts)
+    if dense[8][1] >= dense[1][1] // 2:
+        raise RuntimeError('no sustained miss reduction')
+
+
+def compare_retry(plan, passes, images, parts, original=None):
+    # Keep instruction addresses identical for all caps. The guest-only
+    # run always uses one local invocation per request.
+    prepare(plan, passes, images, chain=True, retry=1)
     singles = [(v, n) for v, width in plan for n in range(width, 0, -1)]
     trace, _, _ = run(singles, passes, False, images, parts, chain=True)
+    results = {}
+    for cap, after in ((1, 1), (2, 1), (4, 1), (8, 1), (8, 4)):
+        prepare(plan, passes, images, chain=True, retry=cap, after=after)
+        key = cap if after == 1 else 'delayed'
+        results[key] = verify_retry(plan, passes, images, parts, trace, cap, after, original)
+    if results['delayed'][0] != results[1][0]:
+        raise RuntimeError('delayed retry lost supported calls in fixture')
+    return results
 
+
+def verify_retry(plan, passes, images, parts, trace, cap, after, original):
     requests, stops = [], []
     baseline = recovered = pos = 0
     for version, width in plan * passes:
         left = width
+        empty = 0
         while left:
             requests.append((version, left))
             done = 0
             while done < left:
                 index = trace[pos+done][0][24]
-                if (version == 1 and index >= 4) or (version == 2 and index == 5):
+                if version == 4 or (version == 1 and index >= 4) or (version == 2 and index == 5):
                     break
                 done += 1
             if left == width:
                 baseline += done
             else:
                 recovered += done
-            stops.append(done)
-            consumed = min(left, done+1)
-            pos += consumed
-            left -= consumed
+            empty = 0 if done else empty + 1
+            local = min(left-done, cap, 1 << max(0, empty-after))
+            stops.append((done, local))
+            pos += done + local
+            left -= done + local
 
     frames, routes, metrics = run(requests, 1, True, images, parts, chain=True)
     pos = 0
-    for turn, ((version, limit), expected, (done, returned)) in enumerate(
+    for turn, ((version, limit), (expected, local), (done, returned)) in enumerate(
             zip(requests, stops, metrics['prefixes'], strict=True)):
-        if done != expected or (done < limit and routes[turn] != ('F' if version == 1 else 'U')):
+        if done != expected or (done < limit and routes[turn] != ('U' if version == 2 else 'F')):
             raise RuntimeError(f'incorrect retry at {turn}: {routes[turn]}/{done}, expected {expected}')
         compare(turn, 'retry input', trace[pos][0], frames[turn][0])
         if done:
             compare(turn, 'retry prefix', trace[pos+done-1][1], returned)
-        pos += min(limit, done+1)
+        pos += done + local
         compare(turn, 'retry result', trace[pos-1][1], frames[turn][1])
-    if baseline != sum(n for n, _ in original['prefixes']):
+    if original and baseline != sum(n for n, _ in original['prefixes']):
         raise RuntimeError('initial native runs differ from whole-remainder fallback')
     if pos != len(trace) or not recovered:
         raise RuntimeError('incomplete retry trace')
-    print(f'PASS: {pos} calls, {baseline} native before retry, {recovered} recovered, '
-          f'{pos-baseline-recovered} local, {len(original["prefixes"])} vs {len(requests)} handoffs, '
-          f'{original["wire"]} vs {metrics["wire"]} bytes')
+    print(f'PASS: {pos} calls, retry cap {cap} after {after}, {baseline+recovered} native, '
+          f'{pos-baseline-recovered} local, {len(requests)} handoffs, {metrics["wire"]} bytes')
+    return baseline+recovered, len(requests)
 
 
 def check_chain_trace():

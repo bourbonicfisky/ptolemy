@@ -550,6 +550,18 @@ Handoffs increased from 24 to 92 and COM1 traffic from 4,836 to 11,300
 bytes. This exercises recovery at the cost of more serial round trips.
 The fixture leaves the original whole-remainder policy available.
 
+The retry fixture can also double its local window up to a configured
+cap of 1, 2, 4 or 8. A new row or any native progress resets the window.
+`AFTER` sets how many consecutive empty replies precede the first
+doubling. Each run is clamped to the remaining calls. All policies use
+the same guest layout so the outer return address stays comparable.
+
+For sustained misses the eight-call cap cut 164 handoffs to 52. In a
+separate 80-call trace where support resumes mid-window, native coverage
+fell from 58 to 52 calls. Waiting for four empty replies retained all
+58 and still cut the sustained case to 62 handoffs. These thresholds
+are test cases. No guest-independent optimum is assumed.
+
 ### In-process execution and timing
 
 `linked_slice` lets a single-threaded native caller run a resident entry

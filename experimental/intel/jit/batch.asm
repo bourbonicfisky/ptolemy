@@ -1,6 +1,9 @@
 ; The fixture calls one entry repeatedly. Each completed invocation
 ; prepares its own successor's arguments and returns with a balanced RSP.
 %define remaining 0x6410
+%ifndef AFTER
+%define AFTER 1
+%endif
 init_batch:
 %ifdef RETRY
     mov qword [last_row], 0
@@ -25,7 +28,7 @@ init_batch:
     mov qword [0x6040+5*8], 0x90f0
     ret
 
-; A zero prefix runs entirely in the guest. A partial prefix carries
+; A zero prefix starts locally. A partial prefix carries
 ; the last committed frame. Never replay its writes in QEMU.
 read_batch:
     call receive
@@ -38,14 +41,29 @@ read_batch:
     ja fail
     sub cl, al
 %ifdef RETRY
-    ; Run just the first unfinished call locally. The next request
-    ; starts with its result and can return to either native caller.
+    ; Any native progress resets the local run to one call. Consecutive
+    ; empty prefixes double the next window, capped by RETRY (1,2,4,8).
+    mov ch, 1
+    test al, al
+    jz .empty
+    mov byte [empty_runs], 0
+    mov [retry_window], ch
+    jmp .split
+.empty:
+    inc byte [empty_runs]
+    mov ch, [retry_window]
+    cmp ch, RETRY
+    jae .split
+    cmp byte [empty_runs], AFTER
+    jb .split
+    shl byte [retry_window], 1
+.split:
     mov byte [pending], 0
-    cmp cl, 1
+    cmp cl, ch
     jbe .ready
-    dec cl
+    sub cl, ch
     mov [pending], cl
-    mov cl, 1
+    mov cl, ch
 .ready:
 %endif
     mov [remaining], cl
