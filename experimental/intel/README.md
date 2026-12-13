@@ -39,7 +39,13 @@ PT_NETWORK=isolated enables Intel Ethernet with private DHCP. The
 default is no NIC. PT_VIDEO=ramfb enables a verified shared framebuffer
 at 1024x768 and tries Metal for host presentation. Guest drawing remains
 software-rendered. See [EFI-TEST.md](EFI-TEST.md) for the isolated echo test,
-outbound NAT and GPU verification. The retail installer ran a visible
+outbound NAT and GPU verification. Double-click `Test-Metal-NAT.command`
+on an Apple silicon Mac with UTM and Xcode to require the hardware tests
+and save a log in a new external VM test directory. It does not open an
+installed disk. This checks host Metal and a local NAT challenge. Guest
+Internet access and Quartz Extreme require separate guest tests.
+
+The retail installer ran a visible
 OpenGL 2.1 cube through Apple Software Renderer. Run `sh test-guest-gl.sh`
 to check a new guest driver for Quartz Extreme and accelerated pixel formats.
 
@@ -51,7 +57,11 @@ The [web proxy and graphics bridge tests](EFI-TEST.md#public-web-access-through-
 cover public GET requests through a host proxy and a cube that sends OpenGL
 quads to the host. With a disposable NAT installer, run
 `python3 -B test-guest-http.py` to verify a CFNetwork download against
-the host's SHA-256 digest. Use `python3 test-gl-bridge.py --reference --guest --library`
+the host's SHA-256 digest. Add `--native` to test guest DNS and HTTPS
+without this proxy. For a persistent guest proxy setting, start the VM
+with `PT_NETWORK=nat PT_WEB_HOSTS=chatgpt.com PT_WEB_PORT=51525` and
+set the guest HTTP proxy to 10.0.2.2 on port 51525. This only supports
+public HTTP GETs to listed hosts. Use `python3 test-gl-bridge.py --reference --guest --library`
 for the standalone cube with an optional per-process library. Use
 `--compare` for [paired draw measurements](EFI-TEST.md#measuring-guest-pixel-submission)
 or `--verify` for guest RGB readback. The library trims blank columns in

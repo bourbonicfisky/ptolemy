@@ -43,8 +43,11 @@ private func scaledFrame(_ image: CIImage, size: CGSize) -> CIImage {
 private func calibrationImage() -> CGImage? {
     let red: [UInt8] = [0, 0, 255, 0]
     let blue: [UInt8] = [255, 0, 0, 0]
-    let row = red + red + blue + blue
-    guard let provider = CGDataProvider(data: Data(row + row) as CFData) else { return nil }
+    let green: [UInt8] = [0, 255, 0, 0]
+    let white: [UInt8] = [255, 255, 255, 0]
+    let top = red + red + blue + blue
+    let bottom = green + green + white + white
+    guard let provider = CGDataProvider(data: Data(top + bottom) as CFData) else { return nil }
     let info = CGBitmapInfo.byteOrder32Little.union(CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue))
     return CGImage(width: 4, height: 2, bitsPerComponent: 8, bitsPerPixel: 32,
                    bytesPerRow: 16, space: CGColorSpace(name: CGColorSpace.sRGB)!,
@@ -52,20 +55,31 @@ private func calibrationImage() -> CGImage? {
                    shouldInterpolate: true, intent: .defaultIntent)
 }
 
-private func calibrated(_ bytes: [UInt8]) -> Bool {
-    Array(bytes[0..<4]) == [0, 0, 255, 255] && Array(bytes[60..<64]) == [255, 0, 0, 255]
+// Check both axes and all channels. Texture row zero must be the visible top.
+private func calibrated(_ bytes: [UInt8], flipped: Bool = false) -> Bool {
+    guard bytes.count == 16 * 8 * 4 else { return false }
+    let top = flipped ? 7 * 64 : 0, bottom = 7 * 64 - top
+    func pixel(_ offset: Int) -> [UInt8] { Array(bytes[offset..<(offset + 4)]) }
+    return pixel(top) == [0, 0, 255, 255] && pixel(top + 60) == [255, 0, 0, 255]
+        && pixel(bottom) == [0, 255, 0, 255] && pixel(bottom + 60) == [255, 255, 255, 255]
 }
 
 final class MetalDisplay {
     let surface = CAMetalLayer()
     private let queue: MTLCommandQueue
     private let context: CIContext
+    private(set) var overlay: MetalOverlay?
+    private var flipVertical = false
     private let color = CGColorSpace(name: CGColorSpace.sRGB)!
 
     init?() {
         guard let device = MTLCreateSystemDefaultDevice(), let commands = device.makeCommandQueue() else { return nil }
         queue = commands
         context = CIContext(mtlCommandQueue: commands, options: [.cacheIntermediates: false])
+        if GLOverlay.path != nil && ProcessInfo.processInfo.environment["PT_METAL_OVERLAY"] == "1" {
+            overlay = MetalOverlay(commands)
+            fputs(overlay == nil ? "Using CPU overlay fallback\n" : "Metal overlay ready\n", stderr)
+        }
         surface.device = device
         surface.colorspace = color
         surface.pixelFormat = .bgra8Unorm
@@ -76,7 +90,7 @@ final class MetalDisplay {
 
     func render(_ image: CIImage, to texture: MTLTexture, using command: MTLCommandBuffer) {
         let size = CGSize(width: texture.width, height: texture.height)
-        let scaled = scaledFrame(image, size: size)
+        let scaled = scaledFrame(flipVertical ? image.oriented(.downMirrored) : image, size: size)
         context.render(scaled, to: texture, commandBuffer: command,
                        bounds: CGRect(origin: .zero, size: size), colorSpace: color)
     }
@@ -96,20 +110,29 @@ final class MetalDisplay {
         return true
     }
 
-    func check() -> Bool {
+    private func calibrationReadback() -> [UInt8]? {
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 16, height: 8, mipmapped: false)
         desc.storageMode = .shared
         desc.usage = [.shaderRead, .shaderWrite, .renderTarget]
         guard let texture = queue.device.makeTexture(descriptor: desc),
-              let command = queue.makeCommandBuffer() else { return false }
-        guard let image = calibrationImage() else { return false }
+              let command = queue.makeCommandBuffer() else { return nil }
+        guard let image = calibrationImage() else { return nil }
         render(CIImage(cgImage: image), to: texture, using: command)
         command.commit()
         command.waitUntilCompleted()
-        guard command.status == .completed else { return false }
-        var row = [UInt8](repeating: 0, count: 64)
-        texture.getBytes(&row, bytesPerRow: 64, from: MTLRegionMake2D(0, 4, 16, 1), mipmapLevel: 0)
-        return calibrated(row)
+        guard command.status == .completed else { return nil }
+        var bytes = [UInt8](repeating: 0, count: 16 * 8 * 4)
+        texture.getBytes(&bytes, bytesPerRow: 64, from: MTLRegionMake2D(0, 0, 16, 8), mipmapLevel: 0)
+        return bytes
+    }
+
+    func check() -> Bool {
+        guard let pixels = calibrationReadback() else { return false }
+        if calibrated(pixels) { return true }
+        guard calibrated(pixels, flipped: true) else { return false }
+        flipVertical.toggle()
+        guard let corrected = calibrationReadback() else { return false }
+        return calibrated(corrected)
     }
 }
 
@@ -126,6 +149,82 @@ func frame(_ data: Data) -> CGImage? {
                    bytesPerRow: w*3, space: CGColorSpaceCreateDeviceRGB(),
                    bitmapInfo: [], provider: provider, decode: nil,
                    shouldInterpolate: false, intent: .defaultIntent)
+}
+
+// Use exact integer math so the reference and GPU paths can be compared
+// byte for byte. Each thread owns one demo pixel and at most one desktop pixel.
+final class MetalOverlay {
+    private let queue: MTLCommandQueue
+    private let pipeline: MTLComputePipelineState
+    private let source: MTLBuffer
+    var failed = false
+    private static let shader = """
+    #include <metal_stdlib>
+    using namespace metal;
+    kernel void composite(device uchar4 *desktop [[buffer(0)]],
+                          const device uchar4 *demo [[buffer(1)]],
+                          constant int4 &geometry [[buffer(2)]],
+                          uint2 uv [[thread_position_in_grid]]) {
+        int2 xy = geometry.xy + int2(uv);
+        if (any(xy < int2(0)) || any(xy >= geometry.zw)) return;
+        uint index = uint(xy.y) * uint(geometry.z) + uint(xy.x);
+        uchar4 key = desktop[index];
+        if (key.r != 0 || key.b < 96 || abs(2 * int(key.g) - int(key.b)) > 2) return;
+        uint3 rgb = uint3(demo[uv.y * 480u + uv.x].rgb);
+        desktop[index] = uchar4(uchar3((rgb * uint(key.b) + 127u) / 255u), 255);
+    }
+    """
+
+    init?(_ queue: MTLCommandQueue) {
+        self.queue = queue
+        let device = queue.device
+        guard let source = device.makeBuffer(length: GLOverlay.length - 8, options: .storageModeShared)
+        else { return nil }
+        self.source = source
+        do {
+            let library = try device.makeLibrary(source: Self.shader, options: nil)
+            guard let kernel = library.makeFunction(name: "composite") else { return nil }
+            pipeline = try device.makeComputePipelineState(function: kernel)
+        } catch {
+            fputs("Metal overlay compilation failed: \(error)\n", stderr)
+            return nil
+        }
+    }
+
+    // A CGImage can outlive this draw. Retain its unified-memory surface
+    // until Core Graphics releases it, including on the AppKit fallback path.
+    func compose(_ desktop: CGImage, data: Data, x: Int, y: Int) -> CGImage? {
+        let w = desktop.width, h = desktop.height
+        guard let dst = queue.device.makeBuffer(length: w*h*4, options: .storageModeShared)
+        else { return nil }
+        let owner = Unmanaged.passRetained(dst as AnyObject)
+        let flags = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let ctx = CGContext(data: dst.contents(), width: w, height: h, bitsPerComponent: 8,
+                                  bytesPerRow: w*4, space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: flags, releaseCallback: { info, _ in
+                                      if let info { Unmanaged<AnyObject>.fromOpaque(info).release() }
+                                  }, releaseInfo: owner.toOpaque()) else {
+            owner.release()
+            return nil
+        }
+        ctx.draw(desktop, in: CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.flush()
+        guard let command = queue.makeCommandBuffer(),
+              let encoder = command.makeComputeCommandEncoder() else { return nil }
+        data.copyBytes(to: source.contents().assumingMemoryBound(to: UInt8.self), from: 8..<data.count)
+        var geometry = SIMD4<Int32>(Int32(x), Int32(y), Int32(ctx.width), Int32(ctx.height))
+        encoder.setComputePipelineState(pipeline)
+        encoder.setBuffer(dst, offset: 0, index: 0)
+        encoder.setBuffer(source, offset: 0, index: 1)
+        encoder.setBytes(&geometry, length: MemoryLayout.size(ofValue: geometry), index: 2)
+        encoder.dispatchThreads(MTLSize(width: GLOverlay.width, height: GLOverlay.height, depth: 1),
+                                threadsPerThreadgroup: MTLSize(width: 16, height: 8, depth: 1))
+        encoder.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else { return nil }
+        return ctx.makeImage()
+    }
 }
 
 // One opt-in host-rendered drawable. Compose at guest resolution before
@@ -168,7 +267,7 @@ enum GLOverlay {
         return 0xff000000 | (b << 16) | (g << 8) | r
     }
 
-    static func compose(_ desktop: CGImage) -> CGImage? {
+    static func compose(_ desktop: CGImage, gpu: MetalOverlay? = nil, strict: Bool = false) -> CGImage? {
         guard let data = snapshot() else { return nil }
         // Explicit origin stays valid with every corner hidden. Validate
         // intersection before forming any ranges or indexing guest pixels.
@@ -178,6 +277,12 @@ enum GLOverlay {
         }
         let w = desktop.width, h = desktop.height
         guard x > -width, y > -height, x < w, y < h else { return nil }
+        if let gpu = gpu, !gpu.failed {
+            if let image = gpu.compose(desktop, data: data, x: x, y: y) { return image }
+            gpu.failed = true
+            if strict { return nil }
+            fputs("Metal overlay failed, using CPU composition\n", stderr)
+        }
         let flags = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
         guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
                                   bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(),
@@ -305,7 +410,15 @@ if CommandLine.arguments[1] == "--geometry-test" {
 }
 let url = URL(fileURLWithPath: CommandLine.arguments[1])
 if let output = ProcessInfo.processInfo.environment["PT_OVERLAY_TEST"] {
-    guard let source = frame(try Data(contentsOf: url)), let result = GLOverlay.compose(source)
+    let strict = ProcessInfo.processInfo.environment["PT_OVERLAY_METAL_TEST"] == "1"
+    var gpu: MetalOverlay?
+    if strict {
+        guard let device = MTLCreateSystemDefaultDevice() else { exit(77) }
+        guard let queue = device.makeCommandQueue(), let overlay = MetalOverlay(queue) else { exit(2) }
+        gpu = overlay
+    }
+    guard let source = frame(try Data(contentsOf: url)),
+          let result = GLOverlay.compose(source, gpu: gpu, strict: strict)
     else { exit(1) }
     let target = URL(fileURLWithPath: output)
     if target.pathExtension == "rgba", let bytes = result.dataProvider?.data {
@@ -330,8 +443,10 @@ if CommandLine.arguments[1] == "--reference-test" {
                                   bitmapInfo: info) else { exit(1) }
     context.draw(image, in: CGRect(x: 0, y: 0, width: 16, height: 8))
     guard let data = context.data else { exit(1) }
-    let row = UnsafeRawBufferPointer(start: data.advanced(by: 4 * 64), count: 64)
-    guard calibrated(Array(row)) else { print("Reference readback failed", Array(row)); exit(1) }
+    let pixels = Array(UnsafeRawBufferPointer(start: data, count: 8 * 64))
+    let flipped = (0..<8).reversed().flatMap { pixels[($0 * 64)..<(($0 + 1) * 64)] }
+    guard calibrated(pixels), !calibrated(flipped), calibrated(flipped, flipped: true),
+          !calibrated(pixels, flipped: true) else { print("Reference orientation failed"); exit(1) }
     print("PASS: Core Graphics reference for scaling and BGRA channel order")
     exit(0)
 }
@@ -404,7 +519,7 @@ func nextFrame() -> CGImage? {
 Timer.scheduledTimer(withTimeInterval: direct ? 1.0/30 : 0.1, repeats: true) { _ in
     if getppid() != parent || (!window.isVisible && !window.isMiniaturized) { exit(0) }
     guard !window.isMiniaturized, let desktop = nextFrame() else { return }
-    let image = GLOverlay.compose(desktop) ?? desktop
+    let image = GLOverlay.compose(desktop, gpu: metal?.overlay) ?? desktop
     if view.image?.width != image.width || view.image?.height != image.height {
         window.title = "Ptolemy • Snow Leopard • \(image.width)×\(image.height)"
     }

@@ -9,6 +9,10 @@ import subprocess
 import sys
 
 
+# Exercise the same guest protocol on the reference and real GPU backends.
+backend = [] if sys.argv[2:] == ['--metal'] else ['--reference']
+
+
 def read_frame(stream, packed):
     size = 480 * 360 * 4
     if not packed:
@@ -35,9 +39,9 @@ def read_frame(stream, packed):
 
 
 def check(exe, invalid=False, packed=False, compare=None):
-    args = [exe, '--reference'] + (['--packed'] if packed else []) + ['--serve']
+    args = [exe, *backend] + (['--packed'] if packed else []) + ['--serve']
     if compare:
-        args.insert(2, compare)
+        args.insert(1 + len(backend), compare)
     with subprocess.Popen(args, stdout=subprocess.PIPE, text=True) as host:
         try:
             assert host.stdout.readline().startswith('PASS')
@@ -87,7 +91,7 @@ def check_display(exe):
     with tempfile.TemporaryDirectory() as root, tempfile.TemporaryFile() as overlay:
         capture = Path(root) / 'capture'
         env = dict(os.environ, PT_DISPLAY_CAPTURE=str(capture), PT_OVERLAY_FD=str(overlay.fileno()))
-        with subprocess.Popen([exe, '--reference', '--offscreen', '--serve'],
+        with subprocess.Popen([exe, *backend, '--offscreen', '--serve'],
                               stdout=subprocess.PIPE, text=True, env=env, pass_fds=(overlay.fileno(),)) as host:
             try:
                 assert host.stdout.readline().startswith('PASS')
@@ -119,6 +123,8 @@ def check_display(exe):
 
 
 if __name__ == '__main__':
+    if len(sys.argv) != 2 and sys.argv[2:] != ['--metal']:
+        raise SystemExit('usage: test-gl-wire.py HOST [--metal]')
     check_display(sys.argv[1])
     check(sys.argv[1])
     check(sys.argv[1], packed=True)

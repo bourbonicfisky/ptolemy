@@ -51,9 +51,17 @@ unavailable=0
 check_metal() {
     if "$@"; then return 0; else result=$?; fi
     if [ "$result" -ne 77 ]; then exit "$result"; fi
-    echo "SKIP: $1 has no host Metal device"
+    echo "SKIP: no Metal device for $*"
     unavailable=1
 }
 check_metal "$tmp/display" --metal-test
-check_metal "$tmp/gl-host"
+check_metal python3 -B test-gl-overlay.py "$tmp/display" --metal
+if "$tmp/gl-host"; then
+    python3 -B test-gl-wire.py "$tmp/gl-host" --metal
+else
+    result=$?
+    if [ "$result" -ne 77 ]; then exit "$result"; fi
+    echo "SKIP: Metal bridge and wire tests have no host Metal device"
+    unavailable=1
+fi
 if [ "$unavailable" = 1 ] && [ "${PT_REQUIRE_METAL:-0}" = 1 ]; then exit 77; fi

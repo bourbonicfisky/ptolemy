@@ -364,9 +364,10 @@ The direct preview attempts host Metal scaling and presentation. Set
 `PT_METAL=0` for AppKit or `PT_METAL=1` to try Metal with the standard VGA
 preview. A failed offscreen texture readback or missing device selects
 AppKit. The test suite skips unavailable devices unless `PT_REQUIRE_METAL=1`
-is set. The Core Graphics reference and Metal test use the same red and blue
-BGRX swatches with zero padding. The Metal test scales them into a 16x8
-texture and checks BGRA values at both ends of a row.
+is set. The Core Graphics reference and Metal test scale four distinct
+BGRX corners with zero padding into a 16×8 BGRA image. A vertical inversion
+triggers a second readback with the correction applied. Any remaining
+mismatch disables GPU presentation.
 It does not test a visible window. Guest drawing is still software-based.
 Snow Leopard has no accelerated graphics driver for this framebuffer.
 Quartz Extreme, guest Core Image acceleration and guest OpenGL acceleration
@@ -768,6 +769,21 @@ command printed by the bridge.
 export PT_GL_OVERLAY="/absolute/path/printed/above"
 python3 test-gl-bridge.py --reference --overlay --shapes
 ```
+
+For the experimental GPU path set `PT_METAL=1 PT_METAL_OVERLAY=1`
+on the preview launcher. Omit `--reference` on the bridge for Metal
+triangle drawing. The two flags control host presentation and keyed
+composition respectively. Composition uses a shared Metal buffer and
+waits for the compute pass before the preview draws the image. A failed
+compute pass falls back to CPU composition. This is still a host overlay.
+
+Run `PT_REQUIRE_METAL=1 PT_TEST_NAT=1 sh test-utm.sh` to require hardware.
+The suite checks the display, then compares GPU output with byte-exact
+expected images for clipping, occlusion and shadows. It also exercises
+the triangle bridge protocol on Metal, including packed pixel returns and
+overlay publication. Missing hardware returns 77. A shader build error or
+incorrect pixels fail the test. These GPU checks have not yet run on a
+visible device.
 
 The bridge exclusively creates gl.rgba in that directory and removes
 it when the launcher exits normally. The host and preview lock this

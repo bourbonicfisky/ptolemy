@@ -6,6 +6,9 @@ import sys
 import struct
 import tempfile
 
+if sys.argv[2:] not in ([], ['--metal']):
+    raise SystemExit('usage: test-gl-overlay.py DISPLAY [--metal]')
+metal = sys.argv[2:] == ['--metal']
 W, H = 520, 390
 KEY = bytes((0, 127, 255))
 BG = bytes((12, 34, 56))
@@ -29,7 +32,10 @@ def check(root, desktop, expected=None):
     src.write_bytes(f'P6\n{W} {H}\n255\n'.encode() + desktop)
     output.unlink(missing_ok=True)
     result = subprocess.run([sys.argv[1], src], timeout=10,
-                            env=dict(os.environ, PT_GL_OVERLAY=str(root), PT_OVERLAY_TEST=str(output)))
+                            env=dict(os.environ, PT_GL_OVERLAY=str(root), PT_OVERLAY_TEST=str(output),
+                                     PT_OVERLAY_METAL_TEST='1' if metal else '0'))
+    if metal and result.returncode == 77:
+        raise SystemExit(77)
     if expected is None:
         assert result.returncode == 1 and not output.exists()
     else:
@@ -45,6 +51,18 @@ with tempfile.TemporaryDirectory() as folder:
     check(root, desktop)
     path.write_bytes(struct.pack("<ii", 10, 15) + SOURCE)
     check(root, DESKTOP, (BG + b"\xff") * (W*H))
+    check(root, desktop, expected)
+    # The near-blue foreground, darkest supported shadow and threshold
+    # boundaries must agree exactly across CPU and Metal implementations.
+    keys = [(1,127,255), (0,126,255), (0,128,255), (0,47,95), (0,48,96), (0,49,96), (0,50,96)]
+    for index, rgb in enumerate(keys):
+        a = 15*W + 10 + index
+        desktop[a*3:a*3+3] = bytes(rgb)
+        if index in (2, 4, 5):
+            color = bytes((v*rgb[2]+127)//255 for v in SOURCE[index*4:index*4+3])
+        else:
+            color = bytes(rgb)
+        expected[a*4:a*4+3] = color
     check(root, desktop, expected)
     # Cover lower left corner with an opaque foreground window and shadow.
     for y in range(200, H):
@@ -72,4 +90,4 @@ with tempfile.TemporaryDirectory() as folder:
     for offset in [(-480, 0), (520, 0), (0, -360), (0, 390), (-2**31, 2**31-1)]:
         path.write_bytes(struct.pack('<ii', *offset) + SOURCE)
         check(root, desktop)
-    print('PASS: desktop placement, clipping, foreground coverage, shadow and missing overlay')
+    print('Metal' if metal else 'CPU', 'PASS: desktop placement, clipping, foreground coverage, shadow and missing overlay')
