@@ -1,5 +1,5 @@
-// Opt-in Snow Leopard library for the unmodified, single-threaded cube binary.
-// Only the four calls used by this sample are translated. No system changes.
+// Opt-in Snow Leopard library for the unmodified, single-threaded demo binaries.
+// Only the listed immediate-mode calls are translated. No system changes.
 #define GL_SILENCE_DEPRECATION
 #define PT_GL_LIBRARY
 #include <OpenGL/gl.h>
@@ -13,12 +13,12 @@ static int active, connected;
 static unsigned frames;
 static int fullFrame;
 static uint64_t start, geometryTicks, exchangeTicks, decodeTicks, drawTicks, pixelCount;
-static GLubyte rgb[3], savedColor[24][3];
-static GLfloat savedPoint[24][3];
+static GLfloat savedColor[VERTICES][3];
+static GLfloat savedPoint[VERTICES][3];
 static uint8_t packet[FRAME_BYTES];
 
 static void begin(GLenum mode) {
-    if (mode == GL_QUADS && connected != -1) {
+    if (vertexLimit(mode) && connected != -1) {
         GLint viewport[4];
         glGetIntegerv(GL_VIEWPORT, viewport);
         if (!viewport[0] && !viewport[1] && viewport[2] == WIDTH && viewport[3] == HEIGHT) {
@@ -30,7 +30,7 @@ static void begin(GLenum mode) {
             if (connected == 1) {
                 start = mach_absolute_time();
                 active = 1;
-                beginQuads(mode);
+                beginPrimitive(mode);
                 return;
             }
             fputs("Host unavailable, using local OpenGL\n", stderr);
@@ -41,19 +41,25 @@ static void begin(GLenum mode) {
 
 static void paint(const GLubyte *value) {
     if (!active) { glColor3ubv(value); return; }
-    memcpy(rgb, value, sizeof(rgb));
     setColor(value);
+}
+
+static void paintFloat(GLfloat r, GLfloat g, GLfloat b) {
+    if (!active) { glColor3f(r, g, b); return; }
+    color[0] = r;
+    color[1] = g;
+    color[2] = b;
 }
 
 // Replay the original calls if the submitted batch cannot be translated.
 static void replay(void) {
     active = 0;
-    glBegin(GL_QUADS);
+    glBegin(primitive);
     for (int i = 0; i < count; i++) {
-        glColor3ubv(savedColor[i]);
+        glColor3fv(savedColor[i]);
         glVertex3fv(savedPoint[i]);
     }
-    glColor3ubv(rgb);
+    glColor3fv(color);
 }
 
 static void vertex(const GLfloat *point) {
@@ -65,7 +71,15 @@ static void vertex(const GLfloat *point) {
         return;
     }
     memcpy(savedPoint[index], point, sizeof(savedPoint[index]));
-    memcpy(savedColor[index], rgb, sizeof(rgb));
+    memcpy(savedColor[index], color, sizeof(color));
+}
+
+static void point3(GLfloat x, GLfloat y, GLfloat z) {
+    vertex((const GLfloat[]){x, y, z});
+}
+
+static void point2(GLfloat x, GLfloat y) {
+    point3(x, y, 0);
 }
 
 // This diagnostic synchronizes with GL. Keep it out of normal timing runs.
@@ -92,7 +106,7 @@ static void verifyBackBuffer(void) {
 
 static void end(void) {
     if (!active) { glEnd(); return; }
-    if (count != 24) { replay(); glEnd(); return; }
+    if (!assemble(&batch, primitive, input, count)) { replay(); glEnd(); return; }
     uint32_t size;
     PixelRect rect = fullFrame ? (PixelRect){0, 0, WIDTH, HEIGHT} : boundsForBatch(&batch);
     uint64_t prepared = mach_absolute_time();
@@ -108,7 +122,7 @@ static void end(void) {
         return;
     }
     active = 0;
-    glColor3ubv(rgb);
+    glColor3fv(color);
     uint64_t decoded = mach_absolute_time();
     drawHostPixels(rect);
     drawTicks += mach_absolute_time() - decoded;
@@ -136,5 +150,6 @@ __attribute__((destructor)) static void finish(void) {
 
 __attribute__((used, section("__DATA,__interpose")))
 static const struct { const void *replacement, *original; } bindings[] = {
-    {begin, glBegin}, {paint, glColor3ubv}, {vertex, glVertex3fv}, {end, glEnd}
+    {begin, glBegin}, {paint, glColor3ubv}, {paintFloat, glColor3f},
+    {vertex, glVertex3fv}, {point3, glVertex3f}, {point2, glVertex2f}, {end, glEnd}
 };

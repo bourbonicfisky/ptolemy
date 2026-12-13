@@ -239,12 +239,13 @@ delivers that executable and a separate dylib to /var/tmp. Only the
 sample invocation loads the library. Keep it scoped to this one test
 process. It does not modify the guest's frameworks or WindowServer.
 
-The library handles the cube's four immediate-mode calls and retains
-the vertices for local replay. It assumes a single GL context, one
-opaque flat-shaded six-quad draw, the demo's clear color, orthographic
+The library handles glBegin, glEnd, glColor3ubv, glColor3f, glVertex3fv,
+glVertex2f and glVertex3f. It keeps vertices for local replay. Each frame
+assumes a single GL context, one opaque draw (up to twelve triangles
+from quads, triangle lists, fans or strips), the demo's clear color, orthographic
 projection and a 480x360 viewport. Applications with other GL state,
 textures or additional entry points are outside this experiment. The
-window title reports the local GL context. Check the guest library's
+cube window title reports the local GL context. Check the guest library's
 received frame count against the host count to verify offloading.
 
 Only library mode uses length-prefixed RGBA runs. Four-byte run counts
@@ -510,3 +511,35 @@ loaded boot.efi, mach_kernel and Extensions.mkext from the HFS+ partition,
 mounted disk0s2 and reached the Setup Assistant country selector with 4 GiB
 RAM and compatible AppleSMC configuration. No desktop login was tested.
 Server has only been tested through the installer UI.
+
+
+### Smooth triangle parity
+
+Boot a disposable NAT guest and open the installer Terminal as above.
+Run one host command at a time and enter the printed command in the guest.
+
+```sh
+python3 test-gl-bridge.py --reference --parity
+python3 test-gl-bridge.py --reference --guest --library --shapes --verify
+```
+
+The first command runs the same executable twice, first locally and then
+with the bridge. Each run streams three 480×360 RGBA back buffers through
+descriptor 3 over NAT. This avoids filling the DVD's small RAM disk.
+The check requires three distinct gradients, exactly three host batches
+and at most one level of difference per RGB channel at every pixel.
+Alpha is unspecified. Omit --reference to exercise Metal on a GPU-visible
+host. The startup test checks depth and the vertical orientation of a
+gradient before serving any requests.
+
+The retail DVD with Apple Software Renderer and the CPU reference passed
+all 518,400 pixels across the octahedron, star fan and strip. The largest
+channel difference was one. The host sent 641,460 bytes for three batches.
+
+The second command animates the scenes for 20 guest seconds and checks
+the first returned frame against the guest back buffer. An exploratory
+run including three captures per process presented 447 local frames and
+270 bridged frames. Guest pixel submission averaged 33.64 ms compared
+with 0.20 ms of host CPU rendering. These are single samples with event
+waits and extra verification on the bridged side. They establish neither
+a speedup nor Metal or Quartz Extreme support.

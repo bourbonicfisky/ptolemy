@@ -1,4 +1,4 @@
-"""Build and run the fixed-function cube bridge on an Apple silicon host."""
+"""Build and run the fixed-function OpenGL bridge on an Apple silicon host."""
 import argparse
 import os
 from pathlib import Path
@@ -9,12 +9,47 @@ import tempfile
 from vm_storage import vm_root
 
 
-def deliver(work, port, library, compare, verify):
-    guest = work / 'cube'
+FRAME = 480 * 360 * 4
+
+
+def compare_scenes(local, remote):
+    for data in (local, remote):
+        if len(data) != 3 * FRAME:
+            raise ValueError(f"Expected three RGBA captures, got {len(data)} bytes")
+    seen = set()
+    for i, name in enumerate(("triangles", "fan", "strip")):
+        a, b = (buf[i*FRAME:(i+1)*FRAME] for buf in (local, remote))
+        rgb = a[0::4] + a[1::4] + a[2::4]
+        if rgb in seen:
+            raise ValueError(f"{name}: repeated scene")
+        seen.add(rgb)
+        colors = {a[j:j+3] for j in range(0, FRAME, 4)}
+        if len(colors) < 1000:
+            raise ValueError(f"{name}: missing gradient")
+        # The guest pixel format has no guaranteed alpha channel.
+        errors = [max(abs(a[j+k] - b[j+k]) for k in range(3))
+                  for j in range(0, FRAME, 4)]
+        bad = sum(e > 1 for e in errors)
+        print(f"{name}: {bad}/{len(errors)} pixels outside tolerance, max RGB delta {max(errors)}")
+        if bad:
+            raise ValueError(f"{name}: RGB delta above one")
+
+
+def receive(sender):
+    with sender.accept()[0] as client:
+        client.settimeout(30)
+        with client.makefile("rb") as stream:
+            return stream.read(3 * FRAME + 1)
+
+
+def deliver(work, port, library, compare, verify, shapes, parity):
+    name = "pt-shapes" if shapes else "pt-cube"
+    guest = work / name
     subprocess.run(['clang', '-arch', 'x86_64', '-mmacosx-version-min=10.6',
                     '-nostdlib', '-Wl,-e,_start', '-Wl,-no_pie', '-Wall', '-O2',
                     '-lSystem', '-framework', 'Cocoa', '-framework', 'OpenGL',
-                    '-lobjc', *([] if library else [f'-DPT_GL_HOST={port}']), 'guest-window.m', 'guest-start.s',
+                    '-lobjc', *(['-DPT_SHAPES'] if shapes else []),
+                    *([] if library else [f'-DPT_GL_HOST={port}']), 'guest-window.m', 'guest-start.s',
                     '-o', guest], check=True)
     files = [guest]
     if library:
@@ -29,9 +64,12 @@ def deliver(work, port, library, compare, verify):
         sender.settimeout(210)
         print('Run in the disposable installer Terminal within three minutes', flush=True)
         source = f"/dev/tcp/10.0.2.2/{sender.getsockname()[1]}"
-        command = f"cd /var/tmp && cat < {source} > pt-cube && chmod +x pt-cube && "
+        command = f"cd /var/tmp && cat < {source} > {name} && chmod +x {name} && "
         if library:
-            command += f"cat < {source} > pt.dylib && DYLD_INSERT_LIBRARIES=./pt.dylib "
+            command += f"cat < {source} > pt.dylib && "
+            if parity:
+                command += f"PT_CAPTURE=1 ./{name} 3>{source} && PT_CAPTURE=1 "
+            command += "DYLD_INSERT_LIBRARIES=./pt.dylib "
         if verify:
             command += "PT_GL_VERIFY=1 "
         if compare:
@@ -39,24 +77,35 @@ def deliver(work, port, library, compare, verify):
             # the order in the second pair to reduce warm-up bias.
             setup, _, launch = command.rpartition(' && ')
             print(setup + ' && for f in 1 0 0 1; do PT_GL_FULL=$f ' +
-                  launch + './pt-cube; done', flush=True)
+                  launch + f'./{name}; done', flush=True)
         else:
-            print(command + "./pt-cube", flush=True)
+            print(command + f"./{name}" + (f" 3>{source}" if parity else ""), flush=True)
         for file in files:
             client, _ = sender.accept()
             with client:
                 client.settimeout(8)
                 client.sendall(file.read_bytes())
+        if parity:
+            sender.settimeout(45)
+            compare_scenes(receive(sender), receive(sender))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--reference', action='store_true', help='Use CPU rasterization instead of Metal')
-    parser.add_argument('--guest', action='store_true', help='Serve the cube to a running NAT guest')
+    parser.add_argument('--guest', action='store_true', help='Serve the demo to a running NAT guest')
     parser.add_argument('--library', action='store_true', help='Use a separate GL library and compressed frames')
     parser.add_argument('--compare', action='store_true', help='Compare full and bounded pixel draws in four runs')
     parser.add_argument('--verify', action='store_true', help='Compare the first guest back buffer to the host pixels')
+    parser.add_argument('--shapes', action='store_true', help='Run smooth triangles, fan and strip scenes')
+    parser.add_argument('--parity', action='store_true', help='Compare three local and bridged scenes')
     options = parser.parse_args()
+    if options.parity:
+        if options.compare:
+            parser.error('--parity cannot run with --compare')
+        options.library = options.guest = options.shapes = True
+    if options.shapes and not options.library:
+        parser.error('--shapes requires --library')
     if options.verify and not options.library:
         parser.error('--verify requires --library')
     if options.compare and not options.library:
@@ -79,11 +128,17 @@ def main():
             args.append('--packed')
         with subprocess.Popen(args + ['--serve'], stdout=subprocess.PIPE, text=True) as host:
             try:
+                rendered = 0
                 for line in host.stdout:
                     if line.startswith('PORT '):
-                        deliver(work, int(line.split()[1]), options.library, options.compare, options.verify)
+                        deliver(work, int(line.split()[1]), options.library, options.compare,
+                                options.verify, options.shapes, options.parity)
                     else:
+                        if line.startswith('Rendered '):
+                            rendered += int(line.split()[1])
                         print(line, end='', flush=True)
+                if options.parity and rendered != 3:
+                    raise RuntimeError(f"Expected three host batches, received {rendered}")
                 return host.wait()
             finally:
                 if host.poll() is None:

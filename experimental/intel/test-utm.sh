@@ -21,7 +21,7 @@ clang -O2 -Wall -Werror test_display.c -o "$tmp/test-display"
 swiftc -O -module-cache-path "$tmp/swift-cache" GuestDisplay.swift -o "$tmp/display"
 "$tmp/display" --geometry-test
 "$tmp/display" --reference-test
-python3 -B -m unittest test_kernel_probe test_devices test_guest_web
+python3 -B -m unittest test_kernel_probe test_devices test_guest_web test_gl_parity
 python3 - "$tmp" <<'PY'
 from pathlib import Path
 import sys
@@ -30,6 +30,11 @@ directory = Path(sys.argv[1])
 (directory / 'guest.ram').write_bytes(bytes(4096) + b'\x00\x00\xff\x00' * (1024 * 768))
 PY
 PT_SHARED_TEST=1 PT_CHECK_RED=1 "$tmp/display" "$tmp"
+clang -Wall -Werror -O2 test-gl-primitives.c -o "$tmp/gl-primitives"
+"$tmp/gl-primitives"
+clang -arch x86_64 -mmacosx-version-min=10.6 -nostdlib -Wl,-e,_start -Wl,-no_pie \
+    -Wall -Werror -O2 -lSystem -framework Cocoa -framework OpenGL -lobjc -DPT_SHAPES \
+    guest-window.m guest-start.s -o "$tmp/guest-shapes"
 clang -Wall -Werror -O2 test-gl-runs.c -o "$tmp/gl-runs"
 "$tmp/gl-runs"
 clang -arch x86_64 -mmacosx-version-min=10.6 -dynamiclib -Wall -Werror -O2 -framework OpenGL \

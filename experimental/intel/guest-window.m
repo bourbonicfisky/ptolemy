@@ -7,6 +7,10 @@
 #include "gl-client.h"
 #endif
 
+#ifdef PT_SHAPES
+#include <math.h>
+#include "guest-shapes.h"
+#else
 static void cube(void) {
     static const GLfloat points[8][3] = {
         {-1,-1,-1}, {1,-1,-1}, {1,1,-1}, {-1,1,-1},
@@ -26,7 +30,14 @@ static void cube(void) {
     glEnd();
 }
 
+#endif
+
 int main(void) {
+#ifdef PT_SHAPES
+    unsigned previous = 3;
+    FILE *capture = getenv("PT_CAPTURE") ? fdopen(3, "wb") : NULL;
+    if (getenv("PT_CAPTURE") && !capture) { perror("capture"); return 1; }
+#endif
 #ifdef PT_GL_HOST
     if (!openHost(PT_GL_HOST)) { perror("connect"); return 1; }
 #endif
@@ -55,6 +66,9 @@ int main(void) {
 #else
     [window setTitle:[NSString stringWithFormat:@"Ptolemy  |  OpenGL  |  %s", renderer]];
 #endif
+#ifdef PT_SHAPES
+    [window setTitle:@"Ptolemy  |  Smooth triangles"];
+#endif
     glViewport(0, 0, 480, 360);
     glEnable(GL_DEPTH_TEST);
     glClearColor(.035, .055, .12, 1);
@@ -72,19 +86,45 @@ int main(void) {
         [context makeCurrentContext];
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         glLoadIdentity();
+#ifdef PT_SHAPES
+        double seconds = -[start timeIntervalSinceNow];
+        unsigned scene = capture ? frames : seconds < 7 ? 0 : seconds < 14 ? 1 : 2;
+        BOOL first = previous != scene;
+        float angle = first ? 0 : (seconds - scene * 7) * 45;
+        if (scene == 0) {
+            glRotatef(20, 1, 0, 0);
+            glRotatef(25 + angle, 0, 1, 0);
+        } else {
+            glRotatef(angle, 0, 0, 1);
+        }
+        shape(scene);
+        if (first && capture) {
+            static GLubyte pixels[360][480][4];
+            glReadPixels(0, 0, 480, 360, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+            if (fwrite(pixels, 1, sizeof(pixels), capture) != sizeof(pixels)) return 1;
+        }
+        previous = scene;
+#else
         glRotatef(25, 1, 0, 0);
         glRotatef(30 - 45 * [start timeIntervalSinceNow], 0, 1, 0);
         cube();
+#endif
         [context flushBuffer];
         if (glGetError()) { puts("Window draw failed"); return 1; }
         ++frames;
         [frame drain];
+#ifdef PT_SHAPES
+        if (capture && frames == 3) break;
+#endif
     } while ([start timeIntervalSinceNow] > -20);
 #ifdef PT_GL_HOST
     close(host);
     printf("Received %u frames from the host\n", frames);
 #else
     printf("Presented %u frames using %s\n", frames, renderer);
+#endif
+#ifdef PT_SHAPES
+    if (capture && fclose(capture)) return 1;
 #endif
     [window orderOut:nil];
     [view release];

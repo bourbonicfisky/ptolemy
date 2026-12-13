@@ -52,7 +52,9 @@ cover public GET requests through a host proxy and a cube that sends OpenGL
 quads to the host. Use `python3 test-gl-bridge.py --reference --guest --library`
 for the standalone cube with an optional per-process library. Use
 `--compare` for [paired draw measurements](EFI-TEST.md#measuring-guest-pixel-submission)
-or `--verify` for guest RGB readback. The CPU reference path works end to end.
+or `--verify` for guest RGB readback. Run
+`python3 test-gl-bridge.py --reference --parity` to compare three smooth
+triangle scenes against Snow Leopard's local renderer.
 Metal hardware execution and Quartz Extreme remain outstanding.
 
 The Intel experiment runs separately from the PowerPC launcher. No Apple

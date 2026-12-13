@@ -1,5 +1,6 @@
-// Single-context immediate mode subset shared by the two cube clients.
+// Single-context immediate mode subset shared by the demo clients.
 #include "gl-bounds.h"
+#include "gl-primitives.h"
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <math.h>
@@ -9,7 +10,8 @@ static int host;
 static Batch batch;
 static int count;
 static float model[16], projection[16], color[3];
-static Vertex quad[4];
+static Vertex input[VERTICES];
+static GLenum primitive;
 static unsigned char pixels[HEIGHT][WIDTH][4];
 
 static int openHost(int port) {
@@ -31,9 +33,12 @@ static int openHost(int port) {
     return 0;
 }
 
-static void beginQuads(GLenum mode) {
-    if (mode != GL_QUADS) abort();
+static void beginPrimitive(GLenum mode) {
+    primitive = mode;
     count = 0;
+    GLfloat current[4];
+    glGetFloatv(GL_CURRENT_COLOR, current);
+    for (int i = 0; i < 3; ++i) color[i] = current[i];
     glGetFloatv(GL_MODELVIEW_MATRIX, model);
     glGetFloatv(GL_PROJECTION_MATRIX, projection);
 }
@@ -44,7 +49,9 @@ static void setColor(const GLubyte *rgb) {
 
 static int tryVertex(const GLfloat *point) {
     float eye[4], clip[4];
-    if (count >= 24) return 0;
+    if (count >= vertexLimit(primitive)) return 0;
+    for (int i = 0; i < 3; ++i)
+        if (!(color[i] >= 0 && color[i] <= 1)) return 0;
     for (int i = 0; i < 4; i++)
         eye[i] = model[i]*point[0] + model[i+4]*point[1] + model[i+8]*point[2] + model[i+12];
     for (int i = 0; i < 4; i++)
@@ -52,12 +59,7 @@ static int tryVertex(const GLfloat *point) {
                   projection[i+8]*eye[2] + projection[i+12]*eye[3];
     if (clip[3] != 1.f || !(fabsf(clip[0]) <= 1 && fabsf(clip[1]) <= 1 &&
                              fabsf(clip[2]) <= 1)) return 0;
-    quad[count%4] = (Vertex){clip[0], clip[1], clip[2], color[0], color[1], color[2]};
-    if (++count % 4 == 0) {
-        const int indices[] = {0, 1, 2, 0, 2, 3};
-        for (int i = 0; i < 6; ++i)
-            batch.v[(count/4-1)*6+i] = quad[indices[i]];
-    }
+    input[count++] = (Vertex){clip[0], clip[1], clip[2], color[0], color[1], color[2]};
     return 1;
 }
 
@@ -78,7 +80,7 @@ static void emitVertex(const GLfloat *point) {
 }
 
 static void presentHost(void) {
-    if (count != 24 || !transfer(host, &batch, sizeof(batch), 1) ||
+    if (!assemble(&batch, primitive, input, count) || !transfer(host, &batch, sizeof(batch), 1) ||
         !transfer(host, pixels, sizeof(pixels), 0)) {
         fputs("Host frame transfer failed\n", stderr);
         exit(1);
@@ -86,7 +88,7 @@ static void presentHost(void) {
     drawHostPixels(boundsForBatch(&batch));
 }
 
-#define glBegin beginQuads
+#define glBegin beginPrimitive
 #define glColor3ubv setColor
 #define glVertex3fv emitVertex
 #define glEnd presentHost

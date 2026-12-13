@@ -88,6 +88,7 @@ static void referenceFrame(Batch batch) {
     }
     for (int i=0; i<VERTICES; i+=3) {
         Vertex a=batch.v[i], b=batch.v[i+1], c=batch.v[i+2];
+        BOOL flat = a.r==b.r && a.g==b.g && a.b==b.b && a.r==c.r && a.g==c.g && a.b==c.b;
         float det=(b.y-c.y)*(a.x-c.x)+(c.x-b.x)*(a.y-c.y);
         if (fabsf(det)<1e-6f) continue;
         int left=fminf(a.x,fminf(b.x,c.x)), right=ceilf(fmaxf(a.x,fmaxf(b.x,c.x)));
@@ -101,7 +102,11 @@ static void referenceFrame(Batch batch) {
             float z=u*a.z+v*b.z+w*c.z;
             if (z >= depths[y][x]) continue;
             depths[y][x]=z;
-            memcpy(pixels[y][x], (uint8_t[]){roundf(a.r*255),roundf(a.g*255),roundf(a.b*255),255},4);
+            // Orthographic projection keeps w=1 for every vertex.
+            float red = flat ? a.r : u*a.r + v*b.r + w*c.r;
+            float green = flat ? a.g : u*a.g + v*b.g + w*c.g;
+            float blue = flat ? a.b : u*a.b + v*b.b + w*c.b;
+            memcpy(pixels[y][x], (uint8_t[]){roundf(red*255),roundf(green*255),roundf(blue*255),255},4);
         }
     }
 }
@@ -156,7 +161,19 @@ int main(int argc, char **argv) {
         }
         if (!render(&batch,cpu) || memcmp(pixels[180][240],(uint8_t[]){255,0,0,255},4) ||
             memcmp(pixels[359][0],(uint8_t[]){9,14,31,255},4)) return 1;
-        printf("PASS: %s depth and RGBA readback\n",cpu ? "CPU reference" : "Metal");
+        // An upside-down or flat-shaded triangle can pass the depth test.
+        // Check two off-center samples against their expected barycentric RGB.
+        batch.v[1].r = batch.v[2].r = 0;
+        batch.v[1].g = batch.v[2].b = 1;
+        if (!render(&batch,cpu)) return 1;
+        for (int y=108; y<=252; y+=144) {
+            float blue = (y + .5f - 36) / 288;
+            float green = (1 - blue) / 2 + .5f / 384;
+            float rgb[] = {1 - green - blue, green, blue};
+            for (int c=0; c<3; ++c)
+                if (fabsf(pixels[y][240][c] - 255 * rgb[c]) > 1) return 1;
+        }
+        printf("PASS: %s depth, gradient orientation and RGBA readback\n",cpu ? "CPU reference" : "Metal");
         if (argc<2 || strcmp(argv[argc-1],"--serve")) return 0;
         signal(SIGPIPE,SIG_IGN);
         BOOL compare = argc >= 4 && !strcmp(argv[argc-3], "--compare");

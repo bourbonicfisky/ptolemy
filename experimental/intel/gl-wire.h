@@ -1,5 +1,5 @@
 // Private fixed-size protocol between little-endian x86-64 and Apple silicon.
-// Only the opaque, flat-shaded, orthographic cube demo is supported.
+// Up to twelve opaque orthographic triangles per draw.
 #pragma once
 #include <stdint.h>
 #include <sys/socket.h>
