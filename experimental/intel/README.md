@@ -158,7 +158,21 @@ The script exits on the first failure. Check the final comparison counts,
 the per-guest continuation checks and the cache assertions separately.
 The Python reference and QEMU cases overlap. Do not sum them as independent
 tests. Each invocation also compares 541 cooperative continuations against
-QEMU-only controls. These use the same physical Mac for both build targets.
+QEMU-only controls. Both builds run on the same physical Mac.
+
+For an extended run with 8,192 calls per guest and 250,000 randomized
+worker requests, use the same command with these environment variables.
+
+```sh
+PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin PT_JIT_PASSES=512 PT_JIT_REQUESTS=250000 sh test-jit.sh
+```
+
+`PT_JIT_PASSES` selects 1–4,096 repetitions of a 16-call schedule.
+The default is 16 passes, or 256 calls per guest. `PT_JIT_REQUESTS`
+selects 1–1,000,000 requests through one resident worker, default 2,048.
+The model streams one request at a time to keep memory use bounded.
+The two workloads are independent. The guest tests include serial I/O
+and are slower than the worker-only tests.
 
 ### How to read the measurements
 
@@ -406,6 +420,40 @@ nanoseconds per invocation across 31 samples of 10,000 calls in rotating
 order. It includes lookup and private state copies. It excludes initial
 translation, serial traffic and QEMU. The test checks equal final states
 and verifies that no path retranslates or relinks during timing.
+
+### Long runs and selective frame transfer
+
+`jit/soak.py` boots the same schedule three times. The first run uses
+only QEMU. The second uses the resident worker with complete input and
+continuation frames. The third enables selective transfer over COM1.
+Each boot retains the guest registers and RAM across schedule wraps.
+Each native run retains its worker and cache. The previous rotated return
+value feeds the next invocation. The schedule changes a callee on a
+QEMU-only turn, tries a target beyond the directory, reads beyond the
+worker RAM window and replaces valid code with a QEMU-only instruction.
+
+All three runs must agree on every 400-byte input and continuation.
+Python independently checks the return sequence and both worker runs
+must follow the expected compile, cache hit, control and fallback routes.
+The 541 shorter continuation checks are separate.
+
+The compact guest sends a 64-bit little-endian mask followed by changed
+eight-byte words in ascending order. Bits 0–49 cover flags, registers,
+vectors and RAM. The first input and every 64th call thereafter send
+all words. The reference is always the last frame sent by the guest.
+The host may send a `D` reply relative to the current entry frame if it
+is shorter than the normal reply. Neither applying a reply nor falling
+back changes the reference until the guest sends its continuation.
+
+`jit/test_frame_delta.py` exercises all 50 positions, empty updates,
+random changes and full refreshes against an independent encoder.
+The test guest returns both the compact representation and its actual
+frame bytes. The frame stays data throughout this test.
+
+The wire counts include both serial directions, headers and code.
+The worker pipe still carries full state. The printed elapsed times
+include QEMU startup, serial I/O and Python coordination. They measure
+this test harness only.
 
 ### Stack locals
 

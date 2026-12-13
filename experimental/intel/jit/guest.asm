@@ -144,6 +144,10 @@ publish_code:
 %ifdef TABLE
 init_table:
     default abs
+%ifdef SOAK
+    mov r15d, SOAK
+    xor r14d, r14d
+%endif
     mov qword [0x6000], 0x9010
     mov qword [0x6008], 0x9020
     mov qword [0x6010], 0x90f0
@@ -162,6 +166,9 @@ handoff_entry:
 times 1536-($-$$) db 0
 %ifdef DISPATCH
 images: incbin "images.bin"
+%ifdef SOAK
+%include "soak.asm"
+%endif
 times 3584-($-$$) db 0
 %endif
 %endif

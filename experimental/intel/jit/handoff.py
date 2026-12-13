@@ -9,6 +9,7 @@ import struct
 import time
 
 import frame_cases
+import frame_delta
 from bench import assemble, CASES, HERE, OUTPUT
 
 FRAME = OUTPUT + 40  # RFLAGS, RSI, RDI and XMM3 in addition to benchmark state
@@ -29,14 +30,18 @@ def read_exact(pipe, size):
     return bytes(data)
 
 
-def boot(calls, worker=None, directory=None, size=FRAME, segments=None, reuse=False):
-    ram_offset = size - 256
-    args = ['./qemu', '-L', os.environ['QEMU_DATA'], '-machine', 'q35,accel=tcg',
+def guest_args():
+    return ['./qemu', '-L', os.environ['QEMU_DATA'], '-machine', 'q35,accel=tcg',
             '-cpu', 'core2duo', '-m', '64', '-smp', '1', '-nodefaults',
             '-display', 'none', '-nic', 'none', '-no-reboot', '-monitor', 'none',
             '-drive', 'if=ide,format=raw,file=swap.img,snapshot=on',
             '-device', 'isa-debug-exit,iobase=0xf4,iosize=1', '-serial', 'stdio']
-    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as guest:
+
+
+def boot(calls, worker=None, directory=None, size=FRAME, segments=None, reuse=False,
+         period=None, metrics=None, delta=False):
+    ram_offset = size - 256
+    with subprocess.Popen(guest_args(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as guest:
         try:
             if directory is not None:
                 if read_exact(guest.stdout, len(directory)) != directory:
@@ -48,6 +53,14 @@ def boot(calls, worker=None, directory=None, size=FRAME, segments=None, reuse=Fa
             baseline = 0
             published = registered = None
             code_bytes = 0
+            previous = None
+            compact = 0
+
+            def read_frame(prior, refresh):
+                if delta:
+                    return frame_delta.receive(lambda n: read_exact(guest.stdout, n), prior, refresh)
+                return read_exact(guest.stdout, size), size
+
             for turn, (pc, code) in enumerate(calls):
                 if read_exact(guest.stdout, 1) != b'H':
                     raise RuntimeError('missing handshake')
@@ -56,7 +69,7 @@ def boot(calls, worker=None, directory=None, size=FRAME, segments=None, reuse=Fa
                     address = read_exact(guest.stdout, 8)
                     if address != struct.pack('<Q', pc):
                         raise RuntimeError(f'unexpected guest PC on call {turn}')
-                state = read_exact(guest.stdout, size)
+                state, entry_bytes = read_frame(previous, turn % 64 == 0)
                 sent = len(code) if directory is None else 0
                 if reuse:
                     sent = read_exact(guest.stdout, 1)[0]
@@ -72,7 +85,7 @@ def boot(calls, worker=None, directory=None, size=FRAME, segments=None, reuse=Fa
                 response = b'Q'
                 route = 'Q'
                 # Deliberately run the second invocation in QEMU.
-                if worker is not None and turn != 1:
+                if worker is not None and (turn % period if period else turn) != 1:
                     request = address + state
                     if segments:
                         # The guest supplied and verified the entire image above.
@@ -96,22 +109,30 @@ def boot(calls, worker=None, directory=None, size=FRAME, segments=None, reuse=Fa
                             response = b'R' + returned[:ram_offset]
                         else:
                             response = b'N' + returned
+                        if delta:
+                            patch = b'D' + frame_delta.encode(state, returned)
+                            if len(patch) < len(response):
+                                response = patch
+                                compact += 1
                     elif route not in ('U', 'F'):
                         raise RuntimeError('bad JIT status')
                 if guest.stdin.write(response) != len(response):
                     raise RuntimeError('incomplete command')
                 if read_exact(guest.stdout, 1) != response[:1]:
                     raise RuntimeError('incorrect continuation')
-                result = read_exact(guest.stdout, size)
+                result, result_bytes = read_frame(state, False)
+                previous = result
                 # Both directions on COM1, including the handshake, PC,
                 # entry frame, reply, acknowledgement and continuation.
                 common = 2 + len(address) + len(state) + len(result)
-                wire += common + len(response) + sent + int(reuse)
+                wire += 2 + len(address) + entry_bytes + result_bytes + len(response) + sent + int(reuse)
                 baseline += common + len(code) + 1 + (size if route in 'CH' else 0)
                 frames.append((state, result))
                 routes += route
             if guest.wait(timeout=5) != 33:
                 raise RuntimeError('guest did not finish')
+            if metrics is not None:
+                metrics.update(wire=wire, code=code_bytes, compact=compact)
             if reuse and worker is not None:
                 full = sum(len(code) for _, code in calls)
                 if code_bytes >= full:

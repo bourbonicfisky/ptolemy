@@ -15,6 +15,9 @@ default abs
     mov al, 3
     out dx, al
     mov edx, 0x3f8
+%ifdef PROBE
+    jmp probe
+%endif
     ; Guest constructs the input including RAM distinct from the benchmark.
     mov ecx, frame_size
 .seed:
@@ -147,9 +150,13 @@ request:
     mov ecx, 8
     call send
 %endif
+%ifdef SOAK
+    call send_frame
+%else
     mov esi, frame
     mov ecx, frame_size
     call send
+%endif
 %ifdef REUSE
     call publish_code
     times 9 nop ; keep stack_return identical to full publication
@@ -167,6 +174,9 @@ request:
     movzx response_reg, al
     cmp al, 'Q'
     je restore
+%ifdef SOAK
+    call apply_reply
+%else
     mov edi, frame
     mov ecx, frame_size
     cmp al, 'N'
@@ -179,6 +189,7 @@ request:
     call receive
     stosb
     loop .read
+%endif
 restore:
     mov esp, frame
     popfq
@@ -250,9 +261,13 @@ resume:
     mov edx, 0x3f8
     mov eax, response_reg
     out dx, al
+%ifdef SOAK
+    call send_frame
+%else
     mov esi, frame
     mov ecx, frame_size
     call send
+%endif
 %ifdef DYNAMIC
     ; Feed the raw result back into RAM after reporting the continuation.
     mov rax, [frame+8]
@@ -262,6 +277,8 @@ resume:
     mov [0x6000+rcx*8], r14
     mov r14, rax
     dec r15d
+%elifdef SOAK
+    call next_row
 %elifdef DISPATCH
     add r12, 12
     cmp r12, schedule_end
