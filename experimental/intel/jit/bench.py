@@ -51,7 +51,11 @@ def native(state, code):
     return result[-OUTPUT:], list(map(int, result[:-OUTPUT].splitlines()))
 
 
+oracle_runs = 0
+
+
 def oracle(state):
+    global oracle_runs
     Path('initial.bin').write_bytes(state)
     subprocess.run(['nasm', '-f', 'bin', HERE / 'guest.asm', '-o', 'boot.img'], check=True)
     with open('boot.img', 'ab') as image:
@@ -74,6 +78,7 @@ def oracle(state):
         finally:
             if guest.poll() is None:
                 guest.kill()
+    oracle_runs += 1
     return result, [b - a for a, b in zip(stamps[1:], stamps[2:])]
 
 
@@ -248,6 +253,12 @@ def check_memory():
             comparisons += 1
 
     cases = [
+        (base, ['add eax, [rbx+1]', 'jb short end', 'mov r9, rbx', 'end:']),
+        (base, ['xor rdx, [rbx+248]', 'jp short end', 'mov r9, rdx', 'end:']),
+        (base, ['xor ebx, [rbx+252]']),
+        (base, ['add rbx, [rbx+r8*4]']),
+        (base-8192, ['add r9, [rbx+8192]']),
+        (base+8192, ['xor r8d, [rbx-8192]']),
         # Stores may read RCX. A load may overwrite its own base.
         (base, ['mov [rbx+8], rcx', 'mov rbx, [rbx+8]']),
         (base+128, ['mov [rbx-128], rdx', 'mov r9d, [rbx-125]']),
@@ -275,7 +286,8 @@ def check_memory():
     # to QEMU, whose address space extends beyond this test buffer.
     faults = 0
     for width, reg in ((4, 'eax'), (8, 'rax')):
-        for op in (f'mov {reg}, [rbx]', f'mov [rbx], {reg}'):
+        for op in (f'mov {reg}, [rbx]', f'mov [rbx], {reg}',
+                   f'add {reg}, [rbx]', f'xor {reg}, [rbx]'):
             code = assemble(['xor edx, edx', op])
             for address in (0, base-1, base+257-width, base+256, MASK, base+(1 << 32)):
                 regs = SEED.copy()
@@ -297,11 +309,11 @@ def check_memory():
         raise RuntimeError('last valid stores differ')
     faults += 1
     comparisons += 1
-    for op in ('mov rcx, [rbx]', 'mov ecx, [rbx]', 'mov [rsp], rax',
+    for op in ('add rcx, [rbx]', 'xor ecx, [rbx]', 'mov rcx, [rbx]', 'mov ecx, [rbx]', 'mov [rsp], rax',
                'mov eax, [rel start]', 'mov [rbx+r10*4], eax'):
         if subprocess.run(['./jit'], input=pack(SEED) + assemble([op]), timeout=2).returncode != 2:
             raise RuntimeError(f'accepted unsupported memory operation: {op}')
-    print(f'PASS: {comparisons} RAM comparisons, {faults} faults and 5 rejections', flush=True)
+    print(f'PASS: {comparisons} RAM comparisons, {faults} faults and 7 rejections', flush=True)
 
 
 def check_links():
@@ -352,6 +364,7 @@ def main():
         j, q = statistics.median(jit), statistics.median(tcg)
         print(f'  JIT {j/1e6:.2f} ms, TCG {q/1e6:.2f} ms, TCG/JIT {q/j:.2f}x', flush=True)
         print('  samples (ns)', jit, tcg, flush=True)
+    print(f'PASS: {oracle_runs} QEMU state comparisons across the differential suite')
 
 
 if __name__ == '__main__':

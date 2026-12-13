@@ -116,7 +116,8 @@ measures translation reuse for this short program.
 
 The harness maps guest bytes 0x6000 through 0x60ff to a 256-byte array
 initialized to 0 through 255 before every run. The translator accepts
-32-bit and 64-bit MOV loads and stores using a supported base GPR, an
+32-bit and 64-bit MOV loads and stores and ADD/XOR with a memory source.
+The address uses a supported base GPR, an
 optional scaled index (1, 2, 4 or 8) and a signed 8-bit or 32-bit
 displacement. It allows unaligned transfers. RIP-relative and absolute
 addresses, narrower operands and vector memory operations are unsupported.
@@ -132,14 +133,29 @@ This is a subset of the Core 2 instruction set. Full RFLAGS,
 floating point, 32-bit execution mode and OS support are still missing.
 Using 32-bit operands in long mode tests zero extension only.
 
+### Verification
+
+From this directory run both compiler targets on a Mac with UTM and NASM.
+
+```sh
+PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin sh test-jit.sh
+PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin PT_JIT_CPU=apple-m1 sh test-jit.sh
+```
+
+The script exits on the first failure. Check the final comparison counts,
+the per-guest continuation checks and the cache assertions separately.
+The Python reference and QEMU cases overlap. Do not sum them as independent
+tests. Each invocation also compares 60 cooperative continuations against
+QEMU-only controls. These use the same physical Mac for both build targets.
+
 ### How to read the measurements
 
 NASM assembles each loop once. The runner translates the resulting bytes
 and a bare-metal guest includes the same bytes verbatim in long mode.
 The harness compares all six final registers against a Python reference
 for 64 reproducible programs, including eight also run in QEMU. It checks
-20 invalid inputs and 25 out-of-window accesses. QEMU comparisons cover
-92 flag and branch cases, 31 vector cases, 29 memory cases, 15 linked cases and each of
+22 invalid inputs and 49 out-of-window accesses. QEMU comparisons cover
+92 flag and branch cases, 31 vector cases, 35 memory cases, 15 linked cases and each of
 seven benchmarks at 1, 31 and 20 million iterations. The guest returns
 six GPRs, three XMM registers and all 256 memory bytes for comparison.
 
@@ -185,13 +201,16 @@ resets RCX for each call and carries the other results forward. The worker
 reconstructs the arithmetic flags of the final decrement from one to
 zero. DEC preserves the previous carry, while SUB clears it.
 
-The harness also compiles `jit/mix.c` for x86-64 macOS 10.6 with Clang
+The harness also compiles `jit/mix.c` and `jit/fold.c` for x86-64 macOS 10.6 with Clang
 and runs the original Mach-O text bytes. It checks the expected encoding
 before use. The first two arguments are intentionally unused. The guest
 handles the CALL/RET boundary and the translator recognizes a terminal
 RET only for this bounded leaf form. There is no general stack emulation.
 A Python calculation independently checks the returned value after the
-guest continuation and the arithmetic flags for two step sizes.
+guest continuation and the arithmetic flags for two step sizes. The fold
+cases use a pointer in R8 to sum or XOR 32 words from guest RAM. Each
+function is compiled for Core 2 with size optimization. Code generation
+changes may require reviewing the fixture against newer Clang output.
 
 This requires explicit cooperation from the test guest. The COM1 round
 trip is for checking correctness. It does not intercept Snow Leopard,

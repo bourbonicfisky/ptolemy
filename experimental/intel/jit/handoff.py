@@ -66,38 +66,55 @@ def boot(code, worker=None):
                 guest.kill()
 
 
-def compile_leaf():
+def compile_leaf(name):
+    fold = name.startswith('fold')
+    source = 'fold.c' if fold else 'mix.c'
+    defines = ['-DFOLD_XOR'] if name == 'fold xor' else []
     subprocess.run(['clang', '-target', 'x86_64-apple-macos10.6', '-march=core2',
                     '-Oz', '-ffreestanding', '-fomit-frame-pointer',
-                    '-c', HERE / 'mix.c', '-o', 'mix.o'], check=True)
-    text = subprocess.check_output(['otool', '-t', 'mix.o'], text=True)
+                    *defines, '-c', HERE / source, '-o', 'leaf.o'], check=True)
+    text = subprocess.check_output(['otool', '-t', 'leaf.o'], text=True)
     code = bytes.fromhex(' '.join(line.split(None, 1)[1] for line in text.splitlines()[2:]))
     # The fixture accepts only this known function shape. Fail clearly when
     # a toolchain update changes it instead of modifying the compiled bytes.
-    if code != bytes.fromhex('48 89 d0 48 31 c8 4c 01 c0 48 ff c9 75 f5 c3'):
-        raise RuntimeError(f'unexpected mix.o code generation: {code.hex()}')
+    expected = '48 89 d0 48 31 c8 4c 01 c0 48 ff c9 75 f5 c3'
+    if fold:
+        op = '33' if defines else '03'
+        expected = f'48 89 d0 49 {op} 44 c8 f8 48 ff c9 75 f6 c3'
+    if code != bytes.fromhex(expected):
+        raise RuntimeError(f'unexpected {source} code generation: {code.hex()}')
     Path('loop.bin').write_bytes(code)
     return code
 
 
-def check_leaf(frames, large):
+def check_leaf(frames, name):
     mask = (1 << 64) - 1
     for initial, result in frames:
         _, _, count, x, _, step, _ = struct.unpack_from('<7Q', initial)
-        if count != 37 or step != (0xf000000000000011 if large else 17):
-            raise RuntimeError('unexpected guest arguments')
-        for n in range(count, 0, -1):
-            total = (x ^ n) + step
-            x = total & mask
+        if name.startswith('fold'):
+            if count != 32 or step != 0x6000:
+                raise RuntimeError('unexpected guest array')
+            for value in reversed(struct.unpack_from('<32Q', initial, 104)):
+                total = x ^ value if name == 'fold xor' else x + value
+                x = total & mask
+        else:
+            large = name.endswith('carry')
+            if count != 37 or step != (0xf000000000000011 if large else 17):
+                raise RuntimeError('unexpected guest arguments')
+            for n in range(count, 0, -1):
+                total = (x ^ n) + step
+                x = total & mask
         flags, rax, rcx = struct.unpack_from('<3Q', result)
         # The QEMU continuation rotates the return value left by seven.
         if rax != ((x << 7) & mask | x >> 57) or rcx or (flags & 0x8d5) != (0x44 | (total >> 64)):
-            raise RuntimeError('compiled mix result or carry mismatch')
+            raise RuntimeError('compiled leaf result or carry mismatch')
 
 
 def main():
     programs = [(key, body, "CQHH") for key, body in CASES.items()]
     programs += [
+        ('fold sum', None, 'CQHH'),
+        ('fold xor', None, 'CQHH'),
         ('Clang mix', None, 'CQHH'),
         ('Clang mix carry', None, 'CQHH'),
         ('linked', ['cmp rax, rbx', 'jb short low', 'add rax, rdx', 'jmp short start',
@@ -107,10 +124,13 @@ def main():
         ('late fault', ['add rbx, r8', 'jmp short start', 'start: mov [rbx], rax',
                         'mov rax, [rbx+190]'], 'CQHF'),
     ]
+    history = ''
     for name, body, expected in programs:
         options = []
         if body is None:
-            code = compile_leaf()
+            code = compile_leaf(name)
+            if name.startswith('fold'):
+                options.append('-DFOLD')
             options.append('-DLEAF')
             if name.endswith('carry'):
                 options.append('-DLARGE_STEP')
@@ -134,8 +154,13 @@ def main():
         if routes != expected or control != resumed:
             raise RuntimeError((name, routes, expected, 'state match', control == resumed))
         if body is None:
-            check_leaf(resumed, name.endswith('carry'))
+            check_leaf(resumed, name)
+        history += routes
         print(f'PASS: {name} {routes}, four QEMU continuations matched', flush=True)
+
+    print(f'PASS: {len(history)} continuations, {history.count("C")} compiled, '
+          f'{history.count("H")} cached, {history.count("Q")} controls, '
+          f'{history.count("F") + history.count("U")} fallbacks')
 
 
 if __name__ == '__main__':

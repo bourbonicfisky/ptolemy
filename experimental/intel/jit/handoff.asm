@@ -17,7 +17,9 @@ default abs
     loop .seed
     mov qword [frame], 2
     mov qword [frame+32], 0x6000
-%ifdef LARGE_STEP
+%ifdef FOLD
+    mov qword [frame+40], 0x6000
+%elifdef LARGE_STEP
     mov rax, 0xf000000000000011
     mov [frame+40], rax
 %else
@@ -27,7 +29,11 @@ default abs
     mov qword [0x6100], 123 ; valid guest RAM outside JIT window
     mov r10d, 4
 request:
+%ifdef FOLD
+    mov qword [frame+16], 32
+%else
     mov qword [frame+16], 37
+%endif
     mov al, 'H'
     out dx, al
     mov esi, frame

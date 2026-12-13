@@ -12,7 +12,7 @@ enum { NZCV = 1, CARRY = 2, PARITY = 4 };
 typedef struct {
     unsigned next, target, op, dst, src, wide;
     unsigned live, needed, offset, vector;
-    unsigned base, index, scale;
+    unsigned base, index, scale, memory_source;
     int32_t displacement;
 } Insn;
 
@@ -82,7 +82,7 @@ static unsigned address(Insn *ins, unsigned rex, unsigned modrm,
 // X15 points at the RAM array. On fault return the guest byte offset + 1.
 static unsigned memory(const Insn *ins, unsigned pc, uint32_t *out) {
     unsigned n = 0;
-    if (ins->needed & NZCV)
+    if (!ins->memory_source && (ins->needed & NZCV))
         out[n++] = 0xd53b420e; // MRS X14,NZCV
     out[n++] = 0xd140180d | (ins->base << 5); // SUB X13,Xbase,#6,LSL #12
     if (ins->index)
@@ -100,9 +100,9 @@ static unsigned memory(const Insn *ins, unsigned pc, uint32_t *out) {
     out[n++] = 0x54000069; // B.LS past fault return
     out[n++] = 0x52800000 | ((pc + 1) << 5);
     out[n++] = 0xd65f03c0;
-    if (ins->needed & NZCV)
+    if (!ins->memory_source && (ins->needed & NZCV))
         out[n++] = 0xd51b420e; // MSR NZCV,X14
-    unsigned op = ins->op == 0x8b ? 0xb86d69e0 : 0xb82d69e0; // LDR/STR
+    unsigned op = ins->op == 0x89 ? 0xb82d69e0 : 0xb86d69e0; // LDR/STR
     out[n++] = op | (ins->wide ? 0x40000000 : 0) | ins->src;
     return n;
 }
@@ -156,10 +156,20 @@ static int decode(const uint8_t *p, unsigned *limit, Insn *block, unsigned *vect
             unsigned modrm = p[i++];
             unsigned src = ((modrm >> 3) & 7) | ((rex & 4) << 1);
             if ((modrm & 0xc0) != 0xc0) {
-                if ((ins->op != 0x89 && ins->op != 0x8b) || !supported(src) ||
-                    (ins->op == 0x8b && src == 1))
+                if (!supported(src) || (ins->op != 0x89 && src == 1))
                     return 0;
-                ins->src = src + 1;
+                if (ins->op == 0x03 || ins->op == 0x33) {
+                    // ADD/XOR reg,[mem]. Load into X12 after address generation,
+                    // then use the ordinary ALU path, including flag handling.
+                    ins->op -= 2;
+                    ins->memory_source = 1;
+                    ins->dst = src + 1;
+                    ins->src = 12;
+                } else if (ins->op == 0x89 || ins->op == 0x8b) {
+                    ins->src = src + 1;
+                } else {
+                    return 0;
+                }
                 i = address(ins, rex, modrm, p, i, end);
                 if (!i)
                     return 0;
@@ -196,7 +206,7 @@ static int decode(const uint8_t *p, unsigned *limit, Insn *block, unsigned *vect
             if (pair == 2 || pair == 6)
                 use |= CARRY;
             ins->live = use | ins->needed | block[ins->target].live;
-        } else if (ins->base || ins->vector || ins->op == 0x89) {
+        } else if (ins->op == 0x8b || ins->vector || ins->op == 0x89) {
             ins->live = ins->needed;
         }
     }
@@ -220,7 +230,7 @@ static unsigned condition(uint32_t *out, unsigned n, unsigned op) {
 }
 
 // Caller bounds RCX. The only back edge is SUB RCX,1 followed by JNZ to 0.
-// All body instructions consume >=2 bytes and emit at most 12 words.
+// All body instructions consume >=2 bytes and emit at most 14 words.
 // A nonzero prefix limit stops at the next known guest block boundary.
 // The decoder can end earlier at a forward branch.
 Layout translate_block(const uint8_t *p, unsigned len, unsigned pc, unsigned prefix,
@@ -278,7 +288,8 @@ Layout translate_block(const uint8_t *p, unsigned len, unsigned pc, unsigned pre
         }
         if (ins->base) {
             n += memory(ins, pc + i, out + n);
-            continue;
+            if (!ins->memory_source)
+                continue;
         }
         if (ins->vector) {
             unsigned op = ins->vector;
