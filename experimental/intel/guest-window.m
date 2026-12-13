@@ -75,12 +75,16 @@ int main(void) {
     glMatrixMode(GL_PROJECTION);
     glOrtho(-3, 3, -2.25, 2.25, -5, 5);
     glMatrixMode(GL_MODELVIEW);
+    // Fixed-work comparison: identical angles and no deliberate event wait.
+    const char *option = getenv("PT_BENCH");
+    BOOL benchmark = option && !strcmp(option, "1");
+    enum { samples = 240, perScene = samples / 3 };
     NSDate *start = [NSDate date];
     unsigned frames = 0;
     do {
         NSAutoreleasePool *frame = [[NSAutoreleasePool alloc] init];
         NSEvent *event = [NSApp nextEventMatchingMask:NSAnyEventMask
-            untilDate:[NSDate dateWithTimeIntervalSinceNow:0.025]
+            untilDate:benchmark ? [NSDate distantPast] : [NSDate dateWithTimeIntervalSinceNow:0.025]
             inMode:NSDefaultRunLoopMode dequeue:YES];
         if (event) [NSApp sendEvent:event];
         [context makeCurrentContext];
@@ -88,9 +92,11 @@ int main(void) {
         glLoadIdentity();
 #ifdef PT_SHAPES
         double seconds = -[start timeIntervalSinceNow];
-        unsigned scene = capture ? frames : seconds < 7 ? 0 : seconds < 14 ? 1 : 2;
+        unsigned scene = capture ? frames : benchmark ? frames / perScene :
+                         seconds < 7 ? 0 : seconds < 14 ? 1 : 2;
         BOOL first = previous != scene;
         float angle = first ? 0 : (seconds - scene * 7) * 45;
+        if (benchmark) angle = (frames % perScene) * (360.f / perScene);
         if (scene == 0) {
             glRotatef(20, 1, 0, 0);
             glRotatef(25 + angle, 0, 1, 0);
@@ -106,7 +112,8 @@ int main(void) {
         previous = scene;
 #else
         glRotatef(25, 1, 0, 0);
-        glRotatef(30 - 45 * [start timeIntervalSinceNow], 0, 1, 0);
+        float angle = benchmark ? frames * (360.f / samples) : -45 * [start timeIntervalSinceNow];
+        glRotatef(30 + angle, 0, 1, 0);
         cube();
 #endif
         [context flushBuffer];
@@ -116,7 +123,11 @@ int main(void) {
 #ifdef PT_SHAPES
         if (capture && frames == 3) break;
 #endif
-    } while ([start timeIntervalSinceNow] > -20);
+    } while (benchmark ? frames < samples : [start timeIntervalSinceNow] > -20);
+    if (benchmark) {
+        glFinish();
+        fprintf(stderr, "Benchmark %u frames in %.6f seconds\n", frames, -[start timeIntervalSinceNow]);
+    }
 #ifdef PT_GL_HOST
     close(host);
     printf("Received %u frames from the host\n", frames);

@@ -183,7 +183,9 @@ int main(int argc, char **argv) {
         signal(SIGPIPE,SIG_IGN);
         BOOL compareRuns = argc >= 4 && !strcmp(argv[argc-3], "--compare-runs");
         BOOL compare = compareRuns || (argc >= 4 && !strcmp(argv[argc-3], "--compare"));
-        alarm(compare ? 540 : 300);
+        BOOL benchmark = argc >= 4 && !strcmp(argv[argc-3], "--benchmark");
+        int runs = benchmark ? 2 : compare ? 4 : 1;
+        alarm(compare || benchmark ? 540 : 300);
         int server=socket(AF_INET,SOCK_STREAM,0);
         struct sockaddr_in address={.sin_family=AF_INET,.sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
         socklen_t len=sizeof(address);
@@ -191,7 +193,7 @@ int main(int argc, char **argv) {
             getsockname(server,(void *)&address,&len)) return 1;
         printf("PORT %d\n",ntohs(address.sin_port));
         fflush(stdout);
-        for (int run=0; run < (compare ? 4 : 1); ++run) {
+        for (int run=0; run < runs; ++run) {
             int fd=accept(server,NULL,NULL);
             if (fd<0) return 1;
             BOOL literals = !compareRuns || run == 1 || run == 2;

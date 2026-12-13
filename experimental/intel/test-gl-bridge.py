@@ -43,7 +43,7 @@ def receive(sender):
             return stream.read(3 * FRAME + 1)
 
 
-def read_timings(sender, runs=False):
+def read_report(sender):
     # The guest writes the four runs to one stream with stderr merged.
     sender.settimeout(60)
     with sender.accept()[0] as client:
@@ -52,7 +52,32 @@ def read_timings(sender, runs=False):
             data = stream.read(16385)
     if len(data) > 16384:
         raise ValueError("Oversized timing report")
-    log = data.decode('ascii')
+    return data.decode('ascii')
+
+
+def benchmark_report(log):
+    # Native, bridge, bridge, native. Require successful presentation and
+    # all host frames for the two offloaded runs before reporting results.
+    reports = log.split("Benchmark ")
+    if len(reports) != 5 or "Host disconnected" in log or "Host unavailable" in log:
+        raise ValueError("Incomplete benchmark or local fallback")
+    rows = []
+    for mode, part in zip(("local", "bridge", "bridge", "local"), reports[1:]):
+        match = re.match(r"240 frames in (\d+\.\d+) seconds\n", part)
+        received = re.findall(r"^Ptolemy received (\d+) host frames$", part, re.M)
+        if (not match or float(match[1]) <= 0 or
+                part.count("Presented 240 frames using ") != 1 or
+                received != (["240"] if mode == "bridge" else [])):
+            raise ValueError("Invalid benchmark frame count, mode or time")
+        seconds = float(match[1])
+        rows.append(f"{mode},240,{seconds:.6f},{240/seconds:.3f}")
+    print("mode,frames,guest_seconds,frames_per_guest_second")
+    print("\n".join(rows))
+    return [240, 240]
+
+
+def read_timings(sender, runs=False):
+    log = read_report(sender)
     received = re.findall(r'^Ptolemy received (\d+) host frames$', log, re.M)
     presented = re.findall(r'^Presented (\d+) frames using ', log, re.M)
     timings = re.findall(r'^Mean ms geometry (\d+\.\d+) exchange (\d+\.\d+) decode (\d+\.\d+) '
@@ -98,7 +123,12 @@ def deliver(work, port, options):
             command += "PT_GL_BANDS=1 "
         if options.verify:
             command += "PT_GL_VERIFY=1 "
-        if options.compare:
+        if options.benchmark:
+            setup, _, launch = command.rpartition(' && ')
+            local = f"PT_BENCH=1 ./{name}"
+            remote = f"PT_BENCH=1 {launch}./{name}"
+            print(f"{setup} && ( {local} && {remote} && {remote} && {local} ) >{source} 2>&1", flush=True)
+        elif options.compare:
             # Each process gets the same library and GL workload. Reverse
             # the order in the second pair to reduce warm-up bias.
             setup, _, launch = command.rpartition(' && ')
@@ -116,6 +146,8 @@ def deliver(work, port, options):
             with client:
                 client.settimeout(8)
                 client.sendall(file.read_bytes())
+        if options.benchmark:
+            return benchmark_report(read_report(sender))
         if options.compare and (options.bands or options.compare_runs):
             return read_timings(sender, options.compare_runs)
         if options.parity:
@@ -136,7 +168,13 @@ def main():
                         help='Trim empty columns per band, or compare against a single rectangle')
     parser.add_argument('--compare-runs', action='store_true',
                         help='Compare plain runs with mixed literal and run encoding over four runs')
+    parser.add_argument('--benchmark', action='store_true',
+                        help='Time 240 identical frames locally and through the bridge without event waits')
     options = parser.parse_args()
+    if options.benchmark:
+        if options.compare or options.compare_runs or options.bands or options.verify or options.parity:
+            parser.error('--benchmark only accepts --shapes and renderer selection')
+        options.guest = options.library = True
     if options.compare_runs:
         if options.compare or options.bands:
             parser.error('--compare-runs cannot be combined with --compare or --bands')
@@ -165,6 +203,8 @@ def main():
         args = [exe] + (['--reference'] if options.reference else [])
         if not options.guest:
             return subprocess.run(args, timeout=30).returncode
+        if options.benchmark:
+            args.append('--benchmark')
         if options.compare:
             args.append('--compare-runs' if options.compare_runs else '--compare')
         if options.library:

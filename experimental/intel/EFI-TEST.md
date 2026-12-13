@@ -619,3 +619,53 @@ unchanged. Guest and host counts agreed in every run. The separate
 `--reference --parity --verify` check passed with a maximum RGB delta of
 one across all three scenes. These samples measure the CPU reference
 bridge. GPU execution remains unverified.
+
+### Guest texture upload experiment
+
+The [texture tests](GL-BLIT.csv) used Apple Software Renderer on the
+retail DVD. Both prototypes updated an RGBA8 texture with glTexSubImage2D
+and used glBlitFramebufferEXT with nearest filtering to copy it into the
+guest back buffer. Both passed the three-scene RGB comparison and first
+frame readback. Each experiment used two 20-second runs per mode with
+the existing event waits, in control, prototype, prototype, control order.
+
+| Upload strategy | Mean control frames | Mean texture frames | Mean control draw | Mean texture draw |
+| --- | ---: | ---: | ---: | ---: |
+| Single projected rectangle | 364 | 271 | 18.97 ms | 37.76 ms |
+| Same bands as control | 365 | 201 | 19.11 ms | 62.76 ms |
+
+The first variant submitted roughly twice the control's pixels. The
+second variant matched its area closely but added many separate texture
+updates and copies. Both were slower, so the library keeps banded
+glDrawPixels. The CSV records the discarded prototypes for reference.
+
+### Fixed-work OpenGL comparison
+
+Run each command separately and enter its printed command on the guest.
+
+```sh
+python3 test-gl-bridge.py --reference --benchmark --shapes
+python3 test-gl-bridge.py --reference --benchmark
+```
+
+Each process presents 240 frames from the same executable. The shape
+workload rotates each scene for 80 frames. The cube makes one revolution.
+The guest polls for events without the 25 ms wait, times the draw loop
+through a final glFinish and reports guest elapsed time. The order is
+local, bridge, bridge, local. The host checks both bridge counts against
+the guest reports. All rates use guest seconds and include buffer swaps
+and first-frame connection costs. They do not measure host display refresh.
+
+The [fixed-work samples](GL-FIXED.csv) used the 2 GiB retail DVD guest
+and the CPU reference renderer. Each workload transferred exactly the
+same number of bytes in both bridged runs.
+
+| Workload | Local frames per guest second | Bridged frames per guest second |
+| --- | ---: | ---: |
+| Smooth scenes | 54.59, 55.05 | 33.82, 33.82 |
+| Cube | 31.97, 32.18 | 32.98, 32.59 |
+
+Local rendering was faster for the smooth scenes. The small difference
+on the cube needs more samples before drawing conclusions. These tests
+measure the full round trip, including guest presentation. They do not
+establish a GPU speedup or system-wide acceleration.

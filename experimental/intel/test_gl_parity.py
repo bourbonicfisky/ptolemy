@@ -69,3 +69,23 @@ class TimingTests(ReportTest):
                      self.report.replace(b'302', b'0') * 4, b'x' * 16385):
             with self.assertRaises(ValueError):
                 self.read(data)
+
+
+class BenchmarkTests(ReportTest):
+    local = "Benchmark 240 frames in 6.000000 seconds\nPresented 240 frames using Apple Software Renderer\n"
+    remote = local + "Ptolemy received 240 host frames\n"
+
+    def test_fixed_work(self):
+        log = self.local + self.remote * 2 + self.local
+        self.assertEqual(bridge['benchmark_report'](log), [240, 240])
+        rows = self.output.getvalue().splitlines()[1:]
+        self.assertEqual([row.split(',')[0] for row in rows], ['local', 'bridge', 'bridge', 'local'])
+        self.assertTrue(all(row.endswith(',40.000') for row in rows))
+
+    def test_incomplete_or_fallback(self):
+        valid = self.local + self.remote * 2 + self.local
+        for bad in (self.local * 4, self.remote * 4, valid + self.local,
+                    valid.replace('received 240', 'received 239'),
+                    valid.replace('6.000000', '0.000000'), valid + 'Host disconnected'):
+            with self.assertRaises(ValueError):
+                bridge['benchmark_report'](bad)

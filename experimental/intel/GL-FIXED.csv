@@ -1,0 +1,9 @@
+workload,mode,frames,guest_seconds,frames_per_guest_second,host_render_ms,host_reply_ms,reply_bytes
+shapes,local,240,4.396299,54.591,,,
+shapes,bridge,240,7.095548,33.824,0.204,0.103,26622648
+shapes,bridge,240,7.096246,33.821,0.205,0.103,26622648
+shapes,local,240,4.359921,55.047,,,
+cube,local,240,7.507405,31.968,,,
+cube,bridge,240,7.277940,32.976,0.309,0.059,1326832
+cube,bridge,240,7.364745,32.588,0.310,0.059,1326832
+cube,local,240,7.459161,32.175,,,

@@ -58,6 +58,9 @@ against the previous single rectangle. To benchmark gradient compression,
 run `python3 test-gl-bridge.py --reference --shapes --compare-runs`. Run
 `python3 test-gl-bridge.py --reference --parity` to compare three smooth
 triangle scenes against Snow Leopard's local renderer.
+Use `python3 test-gl-bridge.py --reference --benchmark --shapes` for a
+[240-frame comparison](EFI-TEST.md#fixed-work-opengl-comparison) without
+the animation's intentional waits. Omit `--shapes` for the cube.
 Metal hardware execution and Quartz Extreme remain outstanding.
 
 The Intel experiment runs separately from the PowerPC launcher. No Apple

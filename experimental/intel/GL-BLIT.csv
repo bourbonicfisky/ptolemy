@@ -1,0 +1,9 @@
+experiment,mode,frames,pixels,geometry_ms,exchange_ms,decode_ms,draw_ms,render_ms,reply_ms,bytes
+single_texture_rect,bands,365,31038,0.034,3.854,0.310,18.970,0.210,0.105,40434388
+single_texture_rect,blit,272,62708,0.029,4.604,0.308,37.566,0.210,0.104,30068132
+single_texture_rect,blit,270,62713,0.031,4.277,0.308,37.963,0.210,0.104,29851104
+single_texture_rect,bands,363,31071,0.030,4.174,0.426,18.964,0.210,0.104,40253268
+banded_texture,bands,362,31078,0.032,4.187,0.314,19.358,0.210,0.104,40132528
+banded_texture,blit,201,31081,0.031,4.655,0.314,62.884,0.209,0.105,22269840
+banded_texture,blit,201,31189,0.030,5.203,0.314,62.628,0.209,0.104,22283264
+banded_texture,bands,368,31011,0.030,3.775,0.313,18.865,0.209,0.103,40775276
