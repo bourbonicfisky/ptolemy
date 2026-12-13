@@ -116,6 +116,9 @@ functions:
 %assign slot slot+1
 %endrep
 %elifdef DISPATCH
+%ifdef RETRY
+%define last_row 0x6418
+%endif
 schedule: incbin "schedule.bin"
 schedule_end:
 %ifdef REUSE
@@ -123,6 +126,12 @@ schedule_end:
 ; source offset and length can reuse the previous publication.
 publish_code:
     movzx ecx, byte [r12+10]
+%ifdef RETRY
+    ; A retry revisits the current immutable row, including at wrap.
+    cmp r12, [abs last_row]
+    je .reuse
+    mov [abs last_row], r12
+%endif
     cmp r12, schedule
     je .publish
     cmp r13, [r12-12]
@@ -132,6 +141,7 @@ publish_code:
     jne .publish
     cmp cl, [r12-2]
     jne .publish
+.reuse:
     xor al, al
     out dx, al
     ret

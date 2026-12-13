@@ -1,6 +1,11 @@
 ; R15 counts passes over a fixed schedule. Keep all guest state and the
 ; host worker alive across wraps, including the previous return value.
 next_row:
+%ifdef RETRY
+    ; ZF clear repeats the same row with its outstanding call count.
+    cmp byte [pending], 0
+    jne .done
+%endif
     add r12, 12
     cmp r12, schedule_end
     jne .done

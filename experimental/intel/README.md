@@ -534,6 +534,22 @@ callee and tests both late memory faults and guest-only targets. This
 policy is specific to the cooperative fixture. Ordinary guest code
 still runs entirely under QEMU.
 
+### Returning to native execution after one fallback
+
+The optional NASM `RETRY` fixture runs only the first unfinished call
+in QEMU and resubmits any remaining calls from the same immutable row.
+Each handoff therefore makes progress even when the worker completes
+zero calls. The guest retains the outstanding count separately from
+guest registers and republishes the code only when needed.
+
+`check_retry` compares this policy with completing the whole remainder
+in QEMU. A separate QEMU run reports every single return for comparison
+with worker inputs, completed prefixes and guest continuations. In the
+448-call schedule, native coverage increased from 120 to 376 calls.
+Handoffs increased from 24 to 92 and COM1 traffic from 4,836 to 11,300
+bytes. This exercises recovery at the cost of more serial round trips.
+The fixture leaves the original whole-remainder policy available.
+
 ### In-process execution and timing
 
 `linked_slice` lets a single-threaded native caller run a resident entry

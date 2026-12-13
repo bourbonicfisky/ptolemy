@@ -2,6 +2,10 @@
 ; prepares its own successor's arguments and returns with a balanced RSP.
 %define remaining 0x6410
 init_batch:
+%ifdef RETRY
+    mov qword [last_row], 0
+    mov byte [pending], 0
+%endif
     mov rax, [frame+8]
     mov [frame+64], rax
     mov qword [frame+24], 0
@@ -25,10 +29,25 @@ init_batch:
 ; the last committed frame. Never replay its writes in QEMU.
 read_batch:
     call receive
+%ifdef RETRY
+    mov cl, [pending]
+%else
     mov cl, [r12+11]
+%endif
     cmp al, cl
     ja fail
     sub cl, al
+%ifdef RETRY
+    ; Run just the first unfinished call locally. The next request
+    ; starts with its result and can return to either native caller.
+    mov byte [pending], 0
+    cmp cl, 1
+    jbe .ready
+    dec cl
+    mov [pending], cl
+    mov cl, 1
+.ready:
+%endif
     mov [remaining], cl
     mov ch, al
     call receive

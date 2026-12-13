@@ -1,6 +1,9 @@
 ; Included by guest.asm after long mode entry. This fixture cooperates with
 ; the host over COM1. The real installer and installed guest are never used.
 default abs
+%ifdef RETRY
+%define pending 0x6411
+%endif
 %ifdef STACK
 %define frame 0x5f70
 %define frame_size 400
@@ -152,7 +155,16 @@ request:
     mov ecx, 8
     call send
 %ifdef BATCH
+%ifdef RETRY
+    mov al, [pending]
+    test al, al
+    jnz .width
     mov al, [r12+11]
+    mov [pending], al
+.width:
+%else
+    mov al, [r12+11]
+%endif
     out dx, al
 %endif
 %endif

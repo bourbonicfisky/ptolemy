@@ -29,13 +29,14 @@ PARTS = [(0, 27), (32, 40), (48, 53)]
 MASK = (1 << 64) - 1
 
 
-def prepare(plan, passes, images=IMAGES, chain=False):
+def prepare(plan, passes, images=IMAGES, chain=False, retry=False):
     offsets = [sum(map(len, images[:i])) for i in range(len(images))]
     Path('images.bin').write_bytes(b''.join(images))
     Path('schedule.bin').write_bytes(b''.join(
         struct.pack('<QHBB', 0x9000, offsets[version], len(images[version]), count) for version, count in plan))
     subprocess.run(['nasm', '-DHANDOFF', '-DDISPATCH', '-DSTACK', '-DCALLBACK', '-DTABLE',
-                    '-DREUSE', '-DBATCH', *(['-DCHAIN'] if chain else []), '-DDELTA', f'-DSOAK={passes}', '-I', str(HERE) + '/',
+                    '-DREUSE', '-DBATCH', *(['-DCHAIN'] if chain else []),
+                    *(['-DRETRY'] if retry else []), '-DDELTA', f'-DSOAK={passes}', '-I', str(HERE) + '/',
                     '-f', 'bin', HERE / 'guest.asm', '-o', 'swap.img'], check=True)
     with Path('swap.img').open('ab') as image:
         image.truncate(1024 * 1024)
@@ -89,11 +90,13 @@ def run(plan, passes, native, images=IMAGES, parts=PARTS, chain=False):
     return frames, routes, metrics
 
 
+def chain_images():
+    images = [program(v).ljust(64, b'\x90') + program(v, 1)[:27] for v in range(4)]
+    return images, PARTS + [(64, 91)]
+
+
 def check(plan, passes, reference_frames=None, *, chain=False):
-    images, parts = IMAGES, PARTS
-    if chain:
-        images = [program(v).ljust(64, b'\x90') + program(v, 1)[:27] for v in range(4)]
-        parts = PARTS + [(64, 91)]
+    images, parts = chain_images() if chain else (IMAGES, PARTS)
     prepare(plan, passes, images, chain)
     control, _, _ = run(plan, passes, False, images, parts, chain)
     native, routes, metrics = run(plan, passes, True, images, parts, chain)
@@ -192,6 +195,58 @@ def check_mixed(trials):
     print(f'PASS: {trials*120} mixed batches, {calls} invocations, {partial} partial, {zero} zero')
 
 
+def check_retry():
+    # With no worker every request completes just one local call, giving
+    # an independent QEMU frame for every possible return and restart.
+    plan = [(2, 64), (1, 16), (0, 4), (0, 4), (3, 7), (2, 17)]
+    passes = 4
+    _, original = check(plan, passes, chain=True)
+    images, parts = chain_images()
+    prepare(plan, passes, images, chain=True, retry=True)
+    singles = [(v, n) for v, width in plan for n in range(width, 0, -1)]
+    trace, _, _ = run(singles, passes, False, images, parts, chain=True)
+
+    requests, stops = [], []
+    baseline = recovered = pos = 0
+    for version, width in plan * passes:
+        left = width
+        while left:
+            requests.append((version, left))
+            done = 0
+            while done < left:
+                index = trace[pos+done][0][24]
+                if (version == 1 and index >= 4) or (version == 2 and index == 5):
+                    break
+                done += 1
+            if left == width:
+                baseline += done
+            else:
+                recovered += done
+            stops.append(done)
+            consumed = min(left, done+1)
+            pos += consumed
+            left -= consumed
+
+    frames, routes, metrics = run(requests, 1, True, images, parts, chain=True)
+    pos = 0
+    for turn, ((version, limit), expected, (done, returned)) in enumerate(
+            zip(requests, stops, metrics['prefixes'], strict=True)):
+        if done != expected or (done < limit and routes[turn] != ('F' if version == 1 else 'U')):
+            raise RuntimeError(f'incorrect retry at {turn}: {routes[turn]}/{done}, expected {expected}')
+        compare(turn, 'retry input', trace[pos][0], frames[turn][0])
+        if done:
+            compare(turn, 'retry prefix', trace[pos+done-1][1], returned)
+        pos += min(limit, done+1)
+        compare(turn, 'retry result', trace[pos-1][1], frames[turn][1])
+    if baseline != sum(n for n, _ in original['prefixes']):
+        raise RuntimeError('initial native runs differ from whole-remainder fallback')
+    if pos != len(trace) or not recovered:
+        raise RuntimeError('incomplete retry trace')
+    print(f'PASS: {pos} calls, {baseline} native before retry, {recovered} recovered, '
+          f'{pos-baseline-recovered} local, {len(original["prefixes"])} vs {len(requests)} handoffs, '
+          f'{original["wire"]} vs {metrics["wire"]} bytes')
+
+
 def check_chain_trace():
     # The single-call control exposes the precise frame that must be
     # returned before QEMU executes the first unsupported invocation.
@@ -229,6 +284,7 @@ def check_chain():
 
 
 def main():
+    check_retry()
     check_chain_trace()
     check_chain()
     for mode in ('Oz', 'O2'):
