@@ -64,14 +64,14 @@ The input is at most 128 bytes and ends with one counted loop. Optional
 blocks before the loop may end with forward short JMP or Jcc. Each body accepts
 register forms of ADD, SUB, XOR, AND, OR, MOV, CMP and TEST
 on RAX, RCX, RDX, RBX, R8 and R9 and their low 32-bit counterparts.
-RCX is read-only except for the required final SUB RCX,1 followed by
-a short JNZ to the beginning. The runner bounds RCX to 1–100,000,000.
+RCX is read-only except for the final SUB RCX,1 or DEC RCX followed
+by a short JNZ to the loop header. The DEC form requires a final RET. The runner bounds RCX to 1–100,000,000.
 The decoder accepts all 16 short conditional jumps to later instruction
 boundaries in the same block, including its terminator. A backward pass
 determines whether either successor needs flags. ARM NZCV carries the
 signed comparison state. CFINV on Apple silicon normalizes carry to the
 inverse of x86 CF where needed. Parity uses the low byte of the last
-result. The harness rejects branches that need incoming flags. Registers
+result. The harness rejects reads of undefined flags. Registers
 and the memory window are live at exit.
 
 The first SSE2 operations on XMM0 through XMM2 are packed integer ADD
@@ -182,7 +182,16 @@ The four letters in each result identify the route per invocation.
 C means translation, H means cached execution, Q forces a QEMU control,
 U indicates unsupported code and F indicates a bounds fault. The guest
 resets RCX for each call and carries the other results forward. The worker
-reconstructs the arithmetic flags of the final SUB from one to zero.
+reconstructs the arithmetic flags of the final decrement from one to
+zero. DEC preserves the previous carry, while SUB clears it.
+
+The harness also compiles `jit/mix.c` for x86-64 macOS 10.6 with Clang
+and runs the original Mach-O text bytes. It checks the expected encoding
+before use. The first two arguments are intentionally unused. The guest
+handles the CALL/RET boundary and the translator recognizes a terminal
+RET only for this bounded leaf form. There is no general stack emulation.
+A Python calculation independently checks the returned value after the
+guest continuation and the arithmetic flags for two step sizes.
 
 This requires explicit cooperation from the test guest. The COM1 round
 trip is for checking correctness. It does not intercept Snow Leopard,

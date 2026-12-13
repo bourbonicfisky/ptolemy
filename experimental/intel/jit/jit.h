@@ -8,7 +8,15 @@ typedef struct {
     uint64_t gpr[16];
     uint8_t xmm[3][16];
     uint8_t ram[RAM_SIZE];
+    uint64_t carry;
 } State;
+
+// Supported Clang leaf epilogue: DEC RCX / JNZ rel8 / RET.
+// The caller handles the outer call and return at the handoff boundary.
+static inline int leaf_exit(const uint8_t *p, size_t len) {
+    return len >= 6 && p[len-6] == 0x48 && p[len-5] == 0xff &&
+           p[len-4] == 0xc9 && p[len-3] == 0x75 && p[len-1] == 0xc3;
+}
 
 size_t translate(const uint8_t *, size_t, uint32_t *, size_t);
 

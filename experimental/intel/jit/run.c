@@ -35,9 +35,8 @@ static int worker(Cache *cache) {
             putchar(fault < 0 ? 'U' : 'F');
         } else {
             putchar(cache_stats(cache).translations == before.translations ? 'H' : 'C');
-            // The last instruction setting flags is always SUB RCX,1 from
-            // one to zero. Preserve control bits and set only ZF/PF.
-            flags = (flags & ~UINT64_C(0x8d5)) | 0x44;
+            // The counter ends at zero. DEC preserves CF, SUB clears it.
+            flags = (flags & ~UINT64_C(0x8d5)) | 0x44 | state.carry;
             if (fwrite(&flags, 8, 1, stdout) != 1 || !write_state(&state))
                 return 1;
         }

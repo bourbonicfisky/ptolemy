@@ -155,7 +155,7 @@ int cache_run(Cache *c, const uint8_t *code, size_t len, State *state) {
     c->length = 0;
     // The final JNZ encodes the sole backward edge. Its destination is
     // the loop header and an upper bound on every prefix branch.
-    unsigned distance = 256 - code[len - 1];
+    unsigned distance = leaf_exit(code, len) ? 257 - code[len - 2] : 256 - code[len - 1];
     if (distance < 8 || distance > len)
         return -1;
     unsigned loop = (unsigned)len - distance;

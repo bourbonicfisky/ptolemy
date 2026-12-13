@@ -116,6 +116,27 @@ static void diamond(Cache *c) {
     expect(c, full, sizeof full, 16);
 }
 
+static void leaf_returns(Cache *c) {
+    // ADD RAX,RBX / DEC RCX / JNZ / RET. DEC must preserve both
+    // possible carry values on repeated dispatch of the same bytes.
+    uint8_t code[] = {0x48,0x01,0xd8, 0x48,0xff,0xc9, 0x75,0xf8,0xc3};
+    State s = seed;
+    s.gpr[0] = UINT64_MAX - 5;
+    assert(!cache_run(c, code, sizeof code, &s) && s.carry == 1 && !s.gpr[0]);
+    s.gpr[1] = 1;
+    assert(!cache_run(c, code, sizeof code, &s) && !s.carry && s.gpr[0] == 3);
+    s = seed;
+    code[1] = 0x89; // MOV leaves carry undefined at entry
+    assert(cache_run(c, code, sizeof code, &s) == -1);
+    code[1] = 0x01;
+    code[7] = 0xff; // malformed loop target
+    assert(cache_run(c, code, sizeof code, &s) == -1);
+    code[7] = 0xf8;
+    code[8] = 0xc2; // RET with stack adjustment is unsupported
+    assert(cache_run(c, code, sizeof code, &s) == -1);
+    assert(!memcmp(&s, &seed, sizeof s));
+}
+
 static void pressure(Cache *c) {
     uint8_t buf[MAX_CODE];
     for (unsigned round = 0; round < 3; ++round) {
@@ -167,6 +188,7 @@ int main(void) {
     assert(c);
     changes(c);
     diamond(c);
+    leaf_returns(c);
     pressure(c);
     puts("PASS: cache hits, code changes, relinking, range invalidation, faults and eviction");
     measure(c);

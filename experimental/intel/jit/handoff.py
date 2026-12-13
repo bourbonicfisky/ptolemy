@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import select
 import subprocess
+import struct
 import time
 
 from bench import assemble, CASES, HERE, OUTPUT
@@ -65,9 +66,40 @@ def boot(code, worker=None):
                 guest.kill()
 
 
+def compile_leaf():
+    subprocess.run(['clang', '-target', 'x86_64-apple-macos10.6', '-march=core2',
+                    '-Oz', '-ffreestanding', '-fomit-frame-pointer',
+                    '-c', HERE / 'mix.c', '-o', 'mix.o'], check=True)
+    text = subprocess.check_output(['otool', '-t', 'mix.o'], text=True)
+    code = bytes.fromhex(' '.join(line.split(None, 1)[1] for line in text.splitlines()[2:]))
+    # The fixture accepts only this known function shape. Fail clearly when
+    # a toolchain update changes it instead of modifying the compiled bytes.
+    if code != bytes.fromhex('48 89 d0 48 31 c8 4c 01 c0 48 ff c9 75 f5 c3'):
+        raise RuntimeError(f'unexpected mix.o code generation: {code.hex()}')
+    Path('loop.bin').write_bytes(code)
+    return code
+
+
+def check_leaf(frames, large):
+    mask = (1 << 64) - 1
+    for initial, result in frames:
+        _, _, count, x, _, step, _ = struct.unpack_from('<7Q', initial)
+        if count != 37 or step != (0xf000000000000011 if large else 17):
+            raise RuntimeError('unexpected guest arguments')
+        for n in range(count, 0, -1):
+            total = (x ^ n) + step
+            x = total & mask
+        flags, rax, rcx = struct.unpack_from('<3Q', result)
+        # The QEMU continuation rotates the return value left by seven.
+        if rax != ((x << 7) & mask | x >> 57) or rcx or (flags & 0x8d5) != (0x44 | (total >> 64)):
+            raise RuntimeError('compiled mix result or carry mismatch')
+
+
 def main():
     programs = [(key, body, "CQHH") for key, body in CASES.items()]
     programs += [
+        ('Clang mix', None, 'CQHH'),
+        ('Clang mix carry', None, 'CQHH'),
         ('linked', ['cmp rax, rbx', 'jb short low', 'add rax, rdx', 'jmp short start',
                     'low: sub rax, rdx', 'start: mov [rbx+3], rax', 'xor rax, rcx'], 'CQHH'),
         ('unsupported', ['rol rax, 1'], 'UQUU'),
@@ -76,8 +108,15 @@ def main():
                         'mov rax, [rbx+190]'], 'CQHF'),
     ]
     for name, body, expected in programs:
-        code = assemble(body, linked=name in ('linked', 'late fault'))
-        subprocess.run(['nasm', '-DHANDOFF', '-I', str(HERE) + '/', '-f', 'bin',
+        options = []
+        if body is None:
+            code = compile_leaf()
+            options.append('-DLEAF')
+            if name.endswith('carry'):
+                options.append('-DLARGE_STEP')
+        else:
+            code = assemble(body, linked=name in ('linked', 'late fault'))
+        subprocess.run(['nasm', '-DHANDOFF', *options, '-I', str(HERE) + '/', '-f', 'bin',
                         HERE / 'guest.asm', '-o', 'swap.img'], check=True)
         with Path('swap.img').open('ab') as image:
             image.truncate(1024 * 1024)
@@ -94,6 +133,8 @@ def main():
                     worker.kill()
         if routes != expected or control != resumed:
             raise RuntimeError((name, routes, expected, 'state match', control == resumed))
+        if body is None:
+            check_leaf(resumed, name.endswith('carry'))
         print(f'PASS: {name} {routes}, four QEMU continuations matched', flush=True)
 
 

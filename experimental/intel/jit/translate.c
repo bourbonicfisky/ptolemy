@@ -108,7 +108,7 @@ static unsigned memory(const Insn *ins, unsigned pc, uint32_t *out) {
 }
 
 // Index by guest byte offset. Interior bytes have next == 0.
-static int decode(const uint8_t *p, unsigned *limit, Insn *block, unsigned *vectors, int prefix) {
+static int decode(const uint8_t *p, unsigned *limit, Insn *block, unsigned *vectors, int prefix, int leaf) {
     unsigned end = *limit;
     for (unsigned i = 0; i < end;) {
         Insn *ins = &block[i];
@@ -179,6 +179,8 @@ static int decode(const uint8_t *p, unsigned *limit, Insn *block, unsigned *vect
     // compiled successors. W11 and NZCV survive both direct links.
     if (prefix)
         block[end].live = NZCV | CARRY | PARITY;
+    else if (leaf)
+        block[end].live = NZCV | CARRY; // DEC preserves the previous CF
     // Forward edges only. Merge both successors before deciding which
     // flags must survive. MOV preserves all flags, even across a join.
     for (unsigned i = end; i-- > 0;) {
@@ -229,7 +231,8 @@ Layout translate_block(const uint8_t *p, unsigned len, unsigned pc, unsigned pre
     unsigned end = prefix ? prefix : len - 6;
     Insn block[MAX_CODE] = {0};
     unsigned vectors = 0;
-    if (!decode(p, &end, block, &vectors, prefix != 0))
+    int leaf = !prefix && leaf_exit(p, len);
+    if (!decode(p, &end, block, &vectors, prefix != 0, leaf))
         return bad;
     Layout layout = {.length = len};
     if (prefix) {
@@ -242,6 +245,10 @@ Layout translate_block(const uint8_t *p, unsigned len, unsigned pc, unsigned pre
         }
         layout.defines_flags = !block[0].live;
         layout.needs_flags = layout.conditional && !layout.defines_flags;
+    } else if (leaf) {
+        // Require the body to produce its own flags on every iteration.
+        if (p[end+4] != 257 - len || block[0].live)
+            return bad;
     } else {
         if (p[end] != 0x48 || p[end+1] != 0x83 || p[end+2] != 0xe9 ||
             p[end+3] != 1 || p[end+4] != 0x75 || p[end+5] != 256 - len)
@@ -319,11 +326,14 @@ Layout translate_block(const uint8_t *p, unsigned len, unsigned pc, unsigned pre
         }
     }
     if (!prefix) {
+        if (leaf)
+            out[n++] = 0x1a9f27ed; // CSET W13,CC (x86 carry)
         out[n++] = 0xf1000442; // SUBS X2,X2,#1
         if (block[0].live & PARITY)
             out[n++] = 0x2a0203eb; // MOV W11,W2 for the next iteration
         unsigned delta = (loop - n) & 0x7ffff;
         out[n++] = 0x54000001 | (delta << 5); // B.NE
+        out[n++] = 0xf9000000 | ((offsetof(State, carry) / 8) << 10) | (leaf ? 13 : 31);
         out[n++] = 0xa9000801; // STP X1,X2,[X0]
         out[n++] = 0xa9011003; // STP X3,X4,[X0,#16]
         out[n++] = 0xa9042809; // STP X9,X10,[X0,#64]
