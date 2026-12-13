@@ -46,12 +46,22 @@ static int read_directory(Image *images, int count) {
     return count;
 }
 
-enum Mode { HANDOFF, FUNCTION, DISPATCH, RESIDENT, STACK, LINKED, LINKED_RESIDENT, LINKED_BATCH };
+enum Mode { HANDOFF, FUNCTION, DISPATCH, RESIDENT, STACK, LINKED, LINKED_RESIDENT, LINKED_BATCH, LINKED_CHAIN };
+
+// Test policy shared with batch.asm. The directory remains the authority
+// for runnable PCs, even when the return value selects a missing entry.
+static int select_caller(void *context, unsigned done, const State *s,
+                         uint64_t flags, uint64_t *pc) {
+    (void)done;
+    (void)flags;
+    *pc = *(const uint64_t *)context + (((s->gpr[0] >> 3) & 1) << 6);
+    return 0;
+}
 
 // Resident records contain only a PC and input frame. A partial PC is an
 // error even at EOF. Unknown PCs have no runnable image and fall back.
 static int worker(Cache *cache, enum Mode mode) {
-    int batch = mode == LINKED_BATCH;
+    int batch = mode == LINKED_BATCH || mode == LINKED_CHAIN;
     int linked = mode == LINKED || mode == LINKED_RESIDENT || batch;
     int stack = mode == STACK || linked;
     Image images[FUNCTION_SLOTS];
@@ -103,7 +113,10 @@ static int worker(Cache *cache, enum Mode mode) {
         Stats before = cache_stats(cache);
         int fault;
         unsigned done;
-        if (batch) {
+        if (mode == LINKED_CHAIN) {
+            fault = linked_chain(cache, images, count, pc, limit, select_caller, &pc,
+                                 &done, &state, &flags);
+        } else if (batch) {
             fault = linked_batch(cache, images, count, pc, limit, &done, &state, &flags);
         } else {
             if (linked)
@@ -217,6 +230,8 @@ int main(int argc, char **argv) {
             mode = FUNCTION;
         else if (!strcmp(argv[1], "--dispatch"))
             mode = DISPATCH;
+        else if (!strcmp(argv[1], "--linked-chain"))
+            mode = LINKED_CHAIN;
         else if (!strcmp(argv[1], "--linked-batch"))
             mode = LINKED_BATCH;
         else if (!strcmp(argv[1], "--linked-resident"))

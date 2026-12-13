@@ -88,3 +88,10 @@ typedef int (*LinkedPoll)(void *context, unsigned done);
 int linked_slice(Cache *, const Image *, unsigned count, uint64_t pc,
                  unsigned limit, unsigned quantum, LinkedPoll, void *context,
                  unsigned *done, State *, uint64_t *flags);
+
+// Select each entry from the last committed frame. A nonzero selector
+// result yields before that call. The anchor identifies a directory member.
+typedef int (*LinkedSelect)(void *, unsigned, const State *, uint64_t flags, uint64_t *pc);
+int linked_chain(Cache *, const Image *, unsigned count, uint64_t anchor,
+                 unsigned limit, LinkedSelect, void *context, unsigned *done,
+                 State *, uint64_t *flags);

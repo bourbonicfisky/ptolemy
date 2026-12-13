@@ -51,8 +51,23 @@ resume_batch:
 batch_call:
     mov [remaining], cl
     mov rcx, r11
+%ifdef CHAIN
+    ; Select from the previous RAX, including on the first fallback call.
+    ; Save flags on the fixture stack outside the guest frame.
+    mov esp, 0x5000
+    pushfq
+    mov r11d, eax
+    shr r11d, 3
+    and r11d, 1
+    shl r11d, 6
+    add r11, r13
+    popfq
+    mov esp, 0x6100
+    call r11
+%else
     mov esp, 0x6100
     call r13
+%endif
 stack_return:
     mov r11, rcx
     movzx ecx, byte [remaining]

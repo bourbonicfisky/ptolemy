@@ -11,16 +11,16 @@ from soak import compare
 from test_function_flags import reference
 
 
-def program(version):
+def program(version, caller=0):
     # CALL through an eight-entry table. The alternate table contains a
     # guest-only callee at index 5. Version 1 faults after CALL at index 4.
     call = bytes.fromhex('ff54d6') + bytes([64 if version == 2 else 0])
     load = bytes.fromhex('4c8b84d3 e0000000') if version == 1 else b'\x90' * 8
     # Advance and wrap the index. Pass this return value to the next call.
-    tail = bytes.fromhex('488d5201 83e207 4883c007 4889c7 c3')
+    tail = bytes.fromhex('488d5201 83e207 4883c0') + bytes([7 + caller]) + bytes.fromhex('4889c7 c3')
     body = (call + load + tail).ljust(32, b'\x90')
     first = bytes.fromhex('488d4711 480fc8 c3')
-    second = bytes.fromhex('488d4705 c3')
+    second = bytes.fromhex('488d470d c3' if version == 3 else '488d4705 c3')
     return body + first.ljust(16, b'\x90') + second
 
 
@@ -29,19 +29,19 @@ PARTS = [(0, 27), (32, 40), (48, 53)]
 MASK = (1 << 64) - 1
 
 
-def prepare(plan, passes, images=IMAGES):
+def prepare(plan, passes, images=IMAGES, chain=False):
     offsets = [sum(map(len, images[:i])) for i in range(len(images))]
     Path('images.bin').write_bytes(b''.join(images))
     Path('schedule.bin').write_bytes(b''.join(
         struct.pack('<QHBB', 0x9000, offsets[version], len(images[version]), count) for version, count in plan))
     subprocess.run(['nasm', '-DHANDOFF', '-DDISPATCH', '-DSTACK', '-DCALLBACK', '-DTABLE',
-                    '-DREUSE', '-DBATCH', '-DDELTA', f'-DSOAK={passes}', '-I', str(HERE) + '/',
+                    '-DREUSE', '-DBATCH', *(['-DCHAIN'] if chain else []), '-DDELTA', f'-DSOAK={passes}', '-I', str(HERE) + '/',
                     '-f', 'bin', HERE / 'guest.asm', '-o', 'swap.img'], check=True)
     with Path('swap.img').open('ab') as image:
         image.truncate(1024 * 1024)
 
 
-def step(frame, version):
+def step(frame, version, caller=0):
     ram = STACK_FRAME - 256
     index = struct.unpack_from('<Q', frame, 24)[0]
     arg = struct.unpack_from('<Q', frame, 64)[0]
@@ -50,19 +50,19 @@ def step(frame, version):
     elif index & 1:
         value = int.from_bytes(((arg + 17) & MASK).to_bytes(8, 'little'), 'big')
     else:
-        value = arg + 5
-    flags, result = reference('add', value & MASK, 7, 64, 2)
+        value = arg + (13 if version == 3 else 5)
+    flags, result = reference('add', value & MASK, 7 + caller, 64, 2)
     struct.pack_into('<QQ', frame, 0, flags, result)
     struct.pack_into('<Q', frame, 24, (index+1) % 8)
     struct.pack_into('<Q', frame, 64, result)
-    struct.pack_into('<Q', frame, ram+240, 0x9004)
+    struct.pack_into('<Q', frame, ram+240, 0x9004 + caller*64)
     if version == 1:
         # The fixture initializes one word outside the worker window.
         word = frame[ram+224+index*8:ram+232+index*8] if index < 4 else struct.pack('<Q', 123)
         frame[40:48] = word
 
 
-def run(plan, passes, native, images=IMAGES, parts=PARTS):
+def run(plan, passes, native, images=IMAGES, parts=PARTS, chain=False):
     schedule = plan * passes
     calls = [(0x9000, images[v]) for v, _ in schedule]
     metrics = {}
@@ -70,7 +70,7 @@ def run(plan, passes, native, images=IMAGES, parts=PARTS):
                    batches=[n for _, n in schedule])
     start = time.monotonic()
     if native:
-        with subprocess.Popen(['./jit', '--linked-batch'], stdin=subprocess.PIPE,
+        with subprocess.Popen(['./jit', '--linked-chain' if chain else '--linked-batch'], stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, bufsize=0) as worker:
             try:
                 frames, routes = boot(calls, worker, **options)
@@ -89,10 +89,14 @@ def run(plan, passes, native, images=IMAGES, parts=PARTS):
     return frames, routes, metrics
 
 
-def check(plan, passes, reference_frames=None):
-    prepare(plan, passes)
-    control, _, _ = run(plan, passes, False)
-    native, routes, metrics = run(plan, passes, True)
+def check(plan, passes, reference_frames=None, *, chain=False):
+    images, parts = IMAGES, PARTS
+    if chain:
+        images = [program(v).ljust(64, b'\x90') + program(v, 1)[:27] for v in range(4)]
+        parts = PARTS + [(64, 91)]
+    prepare(plan, passes, images, chain)
+    control, _, _ = run(plan, passes, False, images, parts, chain)
+    native, routes, metrics = run(plan, passes, True, images, parts, chain)
     previous = None
     position = 0
     for turn, (version, count) in enumerate(plan * passes):
@@ -106,13 +110,18 @@ def check(plan, passes, reference_frames=None):
             compare(turn, 'single result', reference_frames[position+count-1][1], result)
         position += count
         done, returned = metrics['prefixes'][turn]
+        if reference_frames is not None and done:
+            compare(turn, 'last native return', reference_frames[position-count+done-1][1], returned)
         frame = bytearray(entry)
         stop = count
         for i in range(count):
             index = struct.unpack_from('<Q', frame, 24)[0]
             if stop == count and ((version == 1 and index >= 4) or (version == 2 and index == 5)):
                 stop = i
-            step(frame, version)
+            caller = (frame[8] >> 3) & 1 if chain else 0
+            if chain:
+                metrics.setdefault('choices', set()).add((caller, i < stop))
+            step(frame, version, caller)
             if i+1 == done:
                 compare(turn, 'committed prefix', frame, returned)
         compare(turn, 'modeled result', frame, result)
@@ -183,7 +192,45 @@ def check_mixed(trials):
     print(f'PASS: {trials*120} mixed batches, {calls} invocations, {partial} partial, {zero} zero')
 
 
+def check_chain_trace():
+    # The single-call control exposes the precise frame that must be
+    # returned before QEMU executes the first unsupported invocation.
+    plan = [(0, 1), (0, 7), (1, 8), (2, 8), (3, 4)]
+    singles = [(v, 1) for v, width in plan for _ in range(width)]
+    trace, _ = check(singles, 8, chain=True)
+    _, stats = check(plan, 8, trace, chain=True)
+    partial = sum(0 < done < width for (_, width), (done, _) in
+                  zip(plan * 8, stats['prefixes'], strict=True))
+    if not partial:
+        raise RuntimeError('no partial chain in single-call comparison')
+    print(f'PASS: {len(trace)} single-call QEMU frames, {partial} partial chain returns')
+
+
+def check_chain():
+    # Replace a shared callee at the same address. Force both a load fault
+    # and an unknown target before returning to the original directory.
+    plan = [(0, 64), (0, 1), (3, 63), (3, 64), (1, 4), (1, 8),
+            (2, 8), (2, 5), (2, 3), (0, 8), (3, 9), (0, 7)]
+    passes = 8
+    _, stats = check(plan, passes, chain=True)
+    if len(stats['choices']) != 4:
+        raise RuntimeError('missing caller on native or fallback path')
+    counts = [n for n, _ in stats['prefixes']]
+    total = sum(n for _, n in plan) * passes
+    if not {0, 4, 5, 64}.issubset(counts):
+        raise RuntimeError('missing chain stop position')
+    rng = random.Random(1064)
+    mixed = [(0, 1), (0, 64)] + [(rng.randrange(4), rng.randint(1, 64)) for _ in range(22)]
+    _, extra = check(mixed, passes, chain=True)
+    counts.extend(n for n, _ in extra['prefixes'])
+    total += sum(n for _, n in mixed) * passes
+    print(f'PASS: {total} result-selected calls, {sum(counts)} native, '
+          f'{total-sum(counts)} QEMU, both callers on each engine')
+
+
 def main():
+    check_chain_trace()
+    check_chain()
     for mode in ('Oz', 'O2'):
         check_compiled(mode)
     # Include a failure at the first invocation and another at the last.

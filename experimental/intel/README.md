@@ -516,6 +516,24 @@ The reported COM1 totals count both directions. Elapsed time includes
 guest startup and serial synchronization. Compare each worker with its
 same-width control before drawing conclusions about host CPU speed.
 
+### Selecting an entry after each return
+
+`linked_chain` calls a host selector before each of up to 64 invocations.
+The selector sees the committed register and RAM state, arithmetic flags
+and completed count. It can yield or invalidate code. Only entries in
+the current directory may run, and each lookup follows the selector.
+A failed call leaves the last committed state available for fallback.
+
+The `--linked-chain` test worker uses the batch wire format. Its PC
+anchors the image. Bit 3 of RAX selects the caller at offset 0 or 64.
+Both callers perform an indirect call and leave distinct return PCs
+on the stack. The guest makes the same choice on fallback, preserving
+flags and resuming at the first unfinished call. The test compares
+partial returns with a separate single-call QEMU trace, changes a shared
+callee and tests both late memory faults and guest-only targets. This
+policy is specific to the cooperative fixture. Ordinary guest code
+still runs entirely under QEMU.
+
 ### In-process execution and timing
 
 `linked_slice` lets a single-threaded native caller run a resident entry

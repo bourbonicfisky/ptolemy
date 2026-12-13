@@ -794,6 +794,64 @@ static void slice_boundaries(Cache *c) {
     assert(!done && flags == 0xad7 && !memcmp(&initial, &saved, sizeof initial));
 }
 
+typedef struct {
+    Cache *cache;
+    uint64_t base;
+    unsigned stop;
+    int invalidate;
+} ChainEvent;
+
+static int choose_entry(void *context, unsigned done, const State *s,
+                        uint64_t flags, uint64_t *pc) {
+    ChainEvent *event = context;
+    *pc = event->base + 64 * ((s->gpr[0] ^ flags) & 1);
+    if (done == event->stop) {
+        if (!event->invalidate)
+            return 1;
+        function_invalidate(event->cache, *pc + 3, 1);
+    }
+    return 0;
+}
+
+static void chain_boundaries(Cache *c) {
+    uint64_t base = UINT64_C(0xffffffff00009000);
+    Image images[] = {
+        {base, 5, {0x48,0x83,0xc0,7,0xc3}},
+        {base+64, 5, {0x48,0x83,0xc0,9,0xc3}},
+    };
+    State frames[MAX_BATCH+1];
+    uint64_t flags[MAX_BATCH+1];
+    frames[0] = seed;
+    frames[0].gpr[0] = UINT64_MAX-90;
+    flags[0] = 0xad7;
+    for (unsigned i = 0; i < MAX_BATCH; i++) {
+        frames[i+1] = frames[i];
+        flags[i+1] = flags[i];
+        unsigned slot = (frames[i].gpr[0] + flags[i]) % 2;
+        assert(!linked_run(c, images, 2, images[slot].pc, &frames[i+1], &flags[i+1]));
+        assert(frames[i+1].gpr[0] == frames[i].gpr[0] + 7 + 2*slot);
+    }
+    for (unsigned stop = 0; stop < MAX_BATCH; stop++) {
+        for (int invalidate = 0; invalidate <= 1; invalidate++) {
+            ChainEvent event = {c, base, stop, invalidate};
+            State s = frames[0];
+            uint64_t f = flags[0];
+            unsigned done;
+            int status = linked_chain(c, images, 2, base, MAX_BATCH, choose_entry,
+                                      &event, &done, &s, &f);
+            assert(status == -invalidate && done == stop && f == flags[stop]);
+            assert(!memcmp(&s, &frames[stop], sizeof s));
+            if (invalidate)
+                assert(linked_resume(c, base, &s, &f) < 0);
+            event.stop = MAX_BATCH;
+            assert(!linked_chain(c, images, invalidate ? 2 : 0, base, MAX_BATCH-stop,
+                                 choose_entry, &event, &done, &s, &f));
+            assert(done == MAX_BATCH-stop && f == flags[MAX_BATCH]);
+            assert(!memcmp(&s, &frames[MAX_BATCH], sizeof s));
+        }
+    }
+}
+
 int main(void) {
     function_addresses();
     puts("PASS: 64-bit guest PCs, function LRU and selective invalidation");
@@ -818,6 +876,8 @@ int main(void) {
     puts("PASS: indirect calls, target validation, rollback and tail-loop budget");
     measure(c);
     measure_linked(c);
+    chain_boundaries(c);
+    puts("PASS: result and carry dispatch, yield and invalidation at all 64 boundaries");
     slice_boundaries(c);
     puts("PASS: slice yields, invalidation, replacement and 130 fault boundaries");
     batch_equivalence(c);

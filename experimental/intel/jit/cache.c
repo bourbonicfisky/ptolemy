@@ -512,3 +512,25 @@ int linked_slice(Cache *c, const Image *images, unsigned count, uint64_t pc,
     }
     return 0;
 }
+
+int linked_chain(Cache *c, const Image *images, unsigned count, uint64_t anchor,
+                 unsigned limit, LinkedSelect select_entry, void *context,
+                 unsigned *done, State *s, uint64_t *flags) {
+    *done = 0;
+    if (!select_entry || !limit || limit > MAX_BATCH)
+        return -1;
+    if (count && install_linked(c, images, count, anchor) < 0)
+        return -1;
+    while (*done < limit) {
+        uint64_t pc;
+        if (select_entry(context, *done, s, *flags, &pc))
+            break;
+        // The selector may invalidate any part of the active directory.
+        // Resolve only after it returns. Failed calls leave the frame intact.
+        int status = linked_resume(c, pc, s, flags);
+        if (status)
+            return status;
+        ++*done;
+    }
+    return 0;
+}
