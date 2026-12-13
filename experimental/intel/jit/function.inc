@@ -406,8 +406,8 @@ static unsigned indirect_operand(const uint8_t *p, unsigned pc, unsigned end,
 static unsigned emit_function(const uint8_t *p, unsigned len, uint32_t *out, int stack, LinkLayout *link) {
     if (!len || len > MAX_FUNCTION)
         return 0;
-    unsigned continuations[MAX_FUNCTION/2], calls = 0, indirect = 0;
-    unsigned offsets[MAX_FUNCTION+2] = {0};
+    unsigned continuations[MAX_FUNCTION/2], calls = 0, indirect = 0, external = 0;
+    unsigned offsets[MAX_FUNCTION+3] = {0};
     struct Fixup { unsigned site, target, conditional; } branches[MAX_FUNCTION];
     unsigned count = 0, n = 0, returns = 0, end = len;
     out[n++] = 0xa9400801;
@@ -471,8 +471,10 @@ static unsigned emit_function(const uint8_t *p, unsigned len, uint32_t *out, int
                     out[n++] = 0x72a0000e | ((disp >> 16) << 5);
                     out[n++] = 0x93407dce; // SXTW X14,W14
                     out[n++] = 0x910001ce | (i << 10);
-                    target = len+1;
-                    indirect = 1;
+                    // The destination is outside this image. Skip the
+                    // local instruction scan, even in a mixed caller.
+                    target = len+2;
+                    external = 1;
                 }
             }
             n = budget(out, n);
@@ -540,7 +542,7 @@ static unsigned emit_function(const uint8_t *p, unsigned len, uint32_t *out, int
         if (i > end || (i == end && op != 0xc3 && op != 0xeb && group != 4))
             return 0;
     }
-    if ((!returns && !link) || n + 2*calls + 32 + (indirect ? 2*end+3 : 0) > FUNCTION_WORDS)
+    if ((!returns && !link) || n + 2*calls + 32 + (indirect ? 2*end : 0) + 3 > FUNCTION_WORDS)
         return 0;
     if (indirect) {
         // Only decoded instruction starts have native labels. The register
@@ -553,15 +555,17 @@ static unsigned emit_function(const uint8_t *p, unsigned len, uint32_t *out, int
             unsigned delta = offsets[j] - n;
             out[n++] = 0xb400000d | ((delta & 0x7ffff) << 5); // CBZ X13
         }
-        if (link) {
-            out[n++] = 0xf940000c | FIELD(code_pc);
-            out[n++] = 0x8b0e018c; // ADD X12,X12,X14 (absolute guest PC)
-            link->call_exit = n;
-            out[n++] = 0x14000000; // patched before publication
-        } else {
+        if (!link) {
             out[n++] = 0x12800000;
             out[n++] = 0xd65f03c0;
         }
+    }
+    if (link && (indirect || external)) {
+        offsets[len+2] = n;
+        out[n++] = 0xf940000c | FIELD(code_pc);
+        out[n++] = 0x8b0e018c; // ADD X12,X12,X14 (absolute guest PC)
+        link->call_exit = n;
+        out[n++] = 0x14000000; // patched before publication
     }
     offsets[len] = n;
     for (unsigned j = 0; j < count; j++) {

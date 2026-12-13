@@ -509,6 +509,34 @@ static void indirect_calls(Cache *c) {
         assert(stack_run_at(c, pc, dense, len, &s, &flags) < 0);
 }
 
+static void direct_exit(Cache *c) {
+    // The number of local NOP labels must not grow the external CALL path.
+    uint8_t padded[MAX_FUNCTION];
+    memset(padded, 0x90, sizeof padded);
+    memcpy(padded, (uint8_t[]){0xe8,0xfb,0,0,0,0xc3}, 6);
+    padded[MAX_FUNCTION-1] = 0xc3;
+    LinkLayout layout;
+    uint32_t words[FUNCTION_WORDS];
+    unsigned short_size = translate_linked(padded, 6, words, &layout);
+    padded[5] = 0x90;
+    unsigned long_size = translate_linked(padded, sizeof padded, words, &layout);
+    assert(short_size && long_size == short_size && layout.call_exit);
+
+    // Direct external CALL, then indirect local or external CALL in one body.
+    Image mixed[] = {
+        {0x9000, 8, {0xe8,0xfb,0,0,0,0xff,0xd6,0xc3}},
+        {0x9100, 5, {0x48,0x8d,0x40,1,0xc3}},
+    };
+    uint64_t flags = 2;
+    State s = seed;
+    s.gpr[6] = 0x9007;
+    assert(!linked_run(c, mixed, 2, 0x9000, &s, &flags));
+    assert(s.gpr[0] == seed.gpr[0]+1);
+    s.gpr[6] = 0x9100;
+    assert(!linked_run(c, mixed, 2, 0x9000, &s, &flags));
+    assert(s.gpr[0] == seed.gpr[0]+3);
+}
+
 static void linked_calls(Cache *c) {
     uint64_t pc = UINT64_C(0xffffffff00009000), flags = 0xad7;
     // CALL R8 / RET, then MOV RAX,RDX / RET at a distinct 64-bit base.
@@ -635,6 +663,7 @@ int main(void) {
     stack_calls(c);
     stack_locals(c);
     puts("PASS: local calls, high return PCs, stack guards, rollback and fuel");
+    direct_exit(c);
     linked_calls(c);
     puts("PASS: linked entries, cache replacement, visibility, faults and shared fuel");
     indirect_calls(c);
