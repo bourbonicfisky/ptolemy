@@ -151,8 +151,76 @@ zero accelerated pixel formats. A separate diskless check of UTM QEMU
 10.0.2's vmware-svga register 17 returned 0x000000e3, without the
 SVGA_CAP_3D bit (0x4000). Neither display provides guest 3D acceleration.
 The guest reported 10.0.2.3 as its resolver. A public hostname failed
-to resolve in both the guest and host test environment. Public internet
-access remains unverified.
+to resolve in both the guest and host test environment. See the proxy experiment below for a separate public web test.
+
+### Public web access through the host
+
+When host networking requires a managed proxy, the guest's normal DNS
+path may fail. Run the following on the host for a disposable NAT guest.
+
+```sh
+python3 guest-web.py chatgpt.com
+```
+
+Set the guest's HTTP proxy to the printed 10.0.2.2 address and port.
+Use an explicit HTTP URL such as `http://chatgpt.com/robots.txt`. The
+host retrieves that path using HTTPS and its configured network policy.
+The localhost service accepts GET only, for exact named domains, up to
+4 MiB per response. It omits guest cookies and authorization headers and
+rejects redirects, CONNECT, custom ports and non-200 responses. The
+guest hop is cleartext. Use only for public content, never credentials
+or private data. Stop the service with Ctrl-C or use --once.
+
+The retail installer has Bash and no curl. Replace PORT with the printed
+number in this guest Terminal check.
+
+```sh
+exec 3<>/dev/tcp/10.0.2.2/PORT
+echo GET http://chatgpt.com/robots.txt HTTP/1.0 >&3
+echo >&3
+head -14 <&3
+exec 3>&-
+```
+
+On the test DVD en0 was initially inactive and had no route. In this
+single-guest QEMU default NAT subnet only, the following temporary
+settings brought it up. Skip these if DHCP has already supplied a route.
+
+```sh
+ifconfig en0 inet 10.0.2.15 netmask 255.255.255.0 up
+route add default 10.0.2.2
+```
+
+The guest received HTTP 200 and the public robots file (4616 bytes).
+This establishes access through the proxy. Native DNS, direct public
+HTTPS and general application connectivity are still unverified.
+
+### OpenGL quad translation experiment
+
+From the host run `python3 test-gl-bridge.py` to test the Metal triangle
+pipeline without a guest. Exit 77 means there is no visible device.
+The default requires Metal. Add `--reference` for the CPU rasterizer.
+Add `--guest` with either renderer to serve a single instrumented cube
+executable to a running disposable NAT guest. Run the printed command
+in the guest installer Terminal. The host closes the listener after one
+connection and limits the session to five minutes.
+
+The compiled demo redirects glBegin(GL_QUADS), glColor3ubv, glVertex3fv
+and glEnd. It reads the guest's model-view and orthographic projection
+matrices, splits six flat-colored quads into twelve triangles and sends
+normalized coordinates to a loopback renderer. The Metal shader maps
+OpenGL depth to [0,1] and flips Y for bottom-up glDrawPixels readback.
+The CPU reference and Metal use the same fixed 480x360 RGBA protocol.
+A full frame travels back to the guest per draw. This is a correctness
+test with a substantial copy cost. It supports only this compiled demo,
+with no changes to system OpenGL, WindowServer or third-party apps.
+
+In the retail installer the CPU reference returned 141 frames in the
+20-second demo. The guest displayed the cube. A subsequent independent
+probe still reported Quartz Extreme 0 and no accelerated pixel formats.
+The Metal backend requires a GPU-visible host for shader compilation,
+depth testing and live validation. The preview renderer is separate.
+`PT_REQUIRE_METAL=1 sh test-utm.sh` requires both GPU tests to pass.
 
 ## Direct display and Metal
 

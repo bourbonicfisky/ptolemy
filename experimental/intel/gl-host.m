@@ -1,0 +1,155 @@
+// A single local connection, fixed-size triangle lists, RGBA readback.
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include "gl-wire.h"
+#include <arpa/inet.h>
+#include <math.h>
+#include <signal.h>
+#include <unistd.h>
+
+static uint8_t pixels[HEIGHT][WIDTH][4];
+static float depths[HEIGHT][WIDTH];
+static id<MTLCommandQueue> queue;
+static id<MTLRenderPipelineState> pipeline;
+static id<MTLDepthStencilState> depthState;
+static id<MTLTexture> target, depth;
+
+static BOOL setupMetal(void) {
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (!device) { fprintf(stderr, "Metal device unavailable\n"); exit(77); }
+    NSError *error = nil;
+    NSString *source =
+        @"#include <metal_stdlib>\nusing namespace metal;\n"
+        "struct V { packed_float3 p; packed_float3 c; };"
+        "struct O { float4 pos [[position]]; float3 color; };"
+        "vertex O project(uint i [[vertex_id]], const device V* v [[buffer(0)]]) {"
+        " float3 p=v[i].p; O o; o.pos=float4(p.x,-p.y,p.z*0.5+0.5,1.0);"
+        " o.color=float3(v[i].c); return o; }"
+        "fragment float4 shade(O o [[stage_in]]) { return float4(o.color,1.0); }";
+    id<MTLLibrary> lib = [device newLibraryWithSource:source options:nil error:&error];
+    if (!lib) { NSLog(@"%@", error); return NO; }
+    MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
+    desc.vertexFunction = [lib newFunctionWithName:@"project"];
+    desc.fragmentFunction = [lib newFunctionWithName:@"shade"];
+    desc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    desc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    pipeline = [device newRenderPipelineStateWithDescriptor:desc error:&error];
+    if (!pipeline) { NSLog(@"%@", error); return NO; }
+    MTLDepthStencilDescriptor *ds = [MTLDepthStencilDescriptor new];
+    ds.depthCompareFunction = MTLCompareFunctionLess;
+    ds.depthWriteEnabled = YES;
+    depthState = [device newDepthStencilStateWithDescriptor:ds];
+    MTLTextureDescriptor *texture = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:
+        MTLPixelFormatRGBA8Unorm width:WIDTH height:HEIGHT mipmapped:NO];
+    texture.storageMode = MTLStorageModeShared;
+    texture.usage = MTLTextureUsageRenderTarget;
+    target = [device newTextureWithDescriptor:texture];
+    texture.storageMode = MTLStorageModePrivate;
+    texture.pixelFormat = MTLPixelFormatDepth32Float;
+    depth = [device newTextureWithDescriptor:texture];
+    queue = [device newCommandQueue];
+    return target && depth && depthState && queue;
+}
+
+static BOOL metalFrame(const Batch *batch) {
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = target;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(.035, .055, .12, 1);
+    pass.depthAttachment.texture = depth;
+    pass.depthAttachment.loadAction = MTLLoadActionClear;
+    pass.depthAttachment.clearDepth = 1;
+    id<MTLCommandBuffer> command = [queue commandBuffer];
+    id<MTLRenderCommandEncoder> enc = [command renderCommandEncoderWithDescriptor:pass];
+    [enc setRenderPipelineState:pipeline];
+    [enc setDepthStencilState:depthState];
+    [enc setVertexBytes:batch length:sizeof(*batch) atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:VERTICES];
+    [enc endEncoding];
+    [command commit];
+    [command waitUntilCompleted];
+    if (command.status != MTLCommandBufferStatusCompleted) return NO;
+    [target getBytes:pixels bytesPerRow:WIDTH*4 fromRegion:MTLRegionMake2D(0,0,WIDTH,HEIGHT) mipmapLevel:0];
+    return YES;
+}
+
+static void referenceFrame(Batch batch) {
+    for (int y=0; y<HEIGHT; y++) for (int x=0; x<WIDTH; x++) {
+        memcpy(pixels[y][x], (uint8_t[]){9,14,31,255}, 4);
+        depths[y][x] = 1;
+    }
+    for (int i=0; i<VERTICES; ++i) {
+        Vertex *v = &batch.v[i];
+        v->x = (1+v->x)*WIDTH/2;
+        v->y = (1+v->y)*HEIGHT/2;
+    }
+    for (int i=0; i<VERTICES; i+=3) {
+        Vertex a=batch.v[i], b=batch.v[i+1], c=batch.v[i+2];
+        float det=(b.y-c.y)*(a.x-c.x)+(c.x-b.x)*(a.y-c.y);
+        if (fabsf(det)<1e-6f) continue;
+        int left=fminf(a.x,fminf(b.x,c.x)), right=ceilf(fmaxf(a.x,fmaxf(b.x,c.x)));
+        int bottom=fminf(a.y,fminf(b.y,c.y)), top=ceilf(fmaxf(a.y,fmaxf(b.y,c.y)));
+        for (int y=bottom; y<top; y++) for (int x=left; x<right; x++) {
+            float dx=x+.5f-c.x, dy=y+.5f-c.y;
+            float u=((b.y-c.y)*dx+(c.x-b.x)*dy)/det;
+            float v=((c.y-a.y)*dx+(a.x-c.x)*dy)/det;
+            float w=1-u-v;
+            if (u<0 || v<0 || w<0) continue;
+            float z=u*a.z+v*b.z+w*c.z;
+            if (z >= depths[y][x]) continue;
+            depths[y][x]=z;
+            memcpy(pixels[y][x], (uint8_t[]){roundf(a.r*255),roundf(a.g*255),roundf(a.b*255),255},4);
+        }
+    }
+}
+
+static BOOL render(Batch *batch, BOOL cpu) {
+    for (int i=0;i<VERTICES;i++) {
+        Vertex v=batch->v[i];
+        if (!(fabsf(v.x)<=1 && fabsf(v.y)<=1 && fabsf(v.z)<=1 &&
+              v.r>=0 && v.g>=0 && v.b>=0 && v.r<=1 && v.g<=1 && v.b<=1)) return NO;
+    }
+    if (!cpu) return metalFrame(batch);
+    referenceFrame(*batch);
+    return YES;
+}
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        BOOL cpu = argc>1 && !strcmp(argv[1],"--reference");
+        if (!cpu && !setupMetal()) return 1;
+        Batch batch = {0};
+        for (int i=0; i<3; i++) {
+            float x = i==0 ? -.8f : i==1 ? .8f : 0, y=i==2 ? .8f : -.8f;
+            batch.v[i]=(Vertex){x,y,-.5,1,0,0};
+            batch.v[i+3]=(Vertex){x,y,.5,0,1,0};
+        }
+        if (!render(&batch,cpu) || memcmp(pixels[180][240],(uint8_t[]){255,0,0,255},4) ||
+            memcmp(pixels[359][0],(uint8_t[]){9,14,31,255},4)) return 1;
+        printf("PASS: %s depth and RGBA readback\n",cpu ? "CPU reference" : "Metal");
+        if (argc<2 || strcmp(argv[argc-1],"--serve")) return 0;
+        signal(SIGPIPE,SIG_IGN);
+        alarm(300);
+        int server=socket(AF_INET,SOCK_STREAM,0);
+        struct sockaddr_in address={.sin_family=AF_INET,.sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
+        socklen_t len=sizeof(address);
+        if (bind(server,(void *)&address,len) || listen(server,1) ||
+            getsockname(server,(void *)&address,&len)) return 1;
+        printf("PORT %d\n",ntohs(address.sin_port));
+        fflush(stdout);
+        int fd=accept(server,NULL,NULL);
+        close(server);
+        if (fd<0) return 1;
+        unsigned frames=0;
+        while (transfer(fd,&batch,sizeof(batch),0)) {
+            @autoreleasepool {
+                if (!render(&batch,cpu) || !transfer(fd,pixels,sizeof(pixels),1)) return 1;
+                frames++;
+            }
+        }
+        close(fd);
+        printf("Rendered %u guest batches\n",frames);
+        return frames ? 0 : 1;
+    }
+}

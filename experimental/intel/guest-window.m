@@ -3,6 +3,10 @@
 #import <Cocoa/Cocoa.h>
 #import <OpenGL/gl.h>
 
+#ifdef PT_GL_HOST
+#include "gl-client.h"
+#endif
+
 static void cube(void) {
     static const GLfloat points[8][3] = {
         {-1,-1,-1}, {1,-1,-1}, {1,1,-1}, {-1,1,-1},
@@ -23,6 +27,9 @@ static void cube(void) {
 }
 
 int main(void) {
+#ifdef PT_GL_HOST
+    if (!openHost(PT_GL_HOST)) { perror("connect"); return 1; }
+#endif
     NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
     [NSApplication sharedApplication];
     [NSApp finishLaunching];
@@ -43,7 +50,11 @@ int main(void) {
     [context update];
     const GLubyte *renderer = glGetString(GL_RENDERER);
     if (!renderer) return 1;
+#ifdef PT_GL_HOST
+    [window setTitle:@"Ptolemy  |  Host-rendered OpenGL quads"];
+#else
     [window setTitle:[NSString stringWithFormat:@"Ptolemy  |  OpenGL  |  %s", renderer]];
+#endif
     glViewport(0, 0, 480, 360);
     glEnable(GL_DEPTH_TEST);
     glClearColor(.035, .055, .12, 1);
@@ -69,7 +80,12 @@ int main(void) {
         ++frames;
         [frame drain];
     } while ([start timeIntervalSinceNow] > -20);
+#ifdef PT_GL_HOST
+    close(host);
+    printf("Received %u frames from the host\n", frames);
+#else
     printf("Presented %u frames using %s\n", frames, renderer);
+#endif
     [window orderOut:nil];
     [view release];
     [window release];

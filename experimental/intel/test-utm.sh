@@ -21,7 +21,7 @@ clang -O2 -Wall -Werror test_display.c -o "$tmp/test-display"
 swiftc -O -module-cache-path "$tmp/swift-cache" GuestDisplay.swift -o "$tmp/display"
 "$tmp/display" --geometry-test
 "$tmp/display" --reference-test
-python3 -B -m unittest test_kernel_probe test_devices
+python3 -B -m unittest test_kernel_probe test_devices test_guest_web
 python3 - "$tmp" <<'PY'
 from pathlib import Path
 import sys
@@ -30,10 +30,16 @@ directory = Path(sys.argv[1])
 (directory / 'guest.ram').write_bytes(bytes(4096) + b'\x00\x00\xff\x00' * (1024 * 768))
 PY
 PT_SHARED_TEST=1 PT_CHECK_RED=1 "$tmp/display" "$tmp"
-if "$tmp/display" --metal-test; then
-    echo "Host GPU check passed"
-else
-    result=$?
-    if [ "$result" -ne 77 ] || [ "${PT_REQUIRE_METAL:-0}" = 1 ]; then exit "$result"; fi
-    echo "SKIP: no host Metal device"
-fi
+clang -Wall -Werror -O2 -fobjc-arc -framework Metal -framework Foundation gl-host.m -o "$tmp/gl-host"
+"$tmp/gl-host" --reference
+python3 -B test-gl-wire.py "$tmp/gl-host"
+unavailable=0
+check_metal() {
+    if "$@"; then return 0; else result=$?; fi
+    if [ "$result" -ne 77 ]; then exit "$result"; fi
+    echo "SKIP: $1 has no host Metal device"
+    unavailable=1
+}
+check_metal "$tmp/display" --metal-test
+check_metal "$tmp/gl-host"
+if [ "$unavailable" = 1 ] && [ "${PT_REQUIRE_METAL:-0}" = 1 ]; then exit 77; fi

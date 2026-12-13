@@ -47,6 +47,11 @@ Installation targets are
 opt-in through PT_NEW_DISK_GIB or PT_TARGET. Boot a previously installed
 PT_TARGET with `sh boot-snow.sh --installed` after the installer exits.
 
+The [web proxy and graphics bridge tests](EFI-TEST.md#public-web-access-through-the-host)
+cover public GET requests through a host proxy and an instrumented cube that
+sends OpenGL quads to the host. The CPU reference path works end to end.
+Metal hardware execution and Quartz Extreme remain outstanding.
+
 The Intel experiment runs separately from the PowerPC launcher. No Apple
 installer files or firmware binaries are included.
 
