@@ -157,7 +157,7 @@ PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin PT_JIT_CPU=apple-m1 sh test
 The script exits on the first failure. Check the final comparison counts,
 the per-guest continuation checks and the cache assertions separately.
 The Python reference and QEMU cases overlap. Do not sum them as independent
-tests. Each invocation also compares 411 cooperative continuations against
+tests. Each invocation also compares 480 cooperative continuations against
 QEMU-only controls. These use the same physical Mac for both build targets.
 
 ### How to read the measurements
@@ -304,7 +304,7 @@ range invalidation, the final byte of the address space and wrapping images.
 
 The opt-in `--stack` worker extends the addressed request format with
 RBP after RDI. Both ends use a 400-byte frame and 144-byte register
-section in this mode. Other workers retain their existing layouts.
+section in this mode and in `--linked`. Other workers retain their existing layouts.
 Stack mode accepts
 direct near CALL rel32, indirect CALL and JMP within one 192-byte image, RET and 64-bit register
 PUSH/POP for the original eight GPRs plus RBP. Each call consumes one unit of the
@@ -317,8 +317,8 @@ its return address at 0x60f8, leaving 15 eight-byte slots from 0x6080
 through 0x60f7 for local returns and saved data. A bit per slot distinguishes
 the two. Popping a return address as data, returning through a pushed value
 or exceeding the window faults the request. The worker commits its private
-state only on balanced exit. Arbitrary RSP arithmetic and
-calls across images remain unsupported.
+state only on balanced exit. RSP arithmetic is limited to supported frame
+adjustments. The single-image worker falls back for external calls.
 
 For indirect CALL (FF /2) and JMP (FF /4), the worker reads a full guest
 address from a register or checked memory before changing RSP. A shared
@@ -351,6 +351,37 @@ and adds seven. The size-optimized build uses the scalar sum. The default
 Both use the first 128 bytes of the RAM window for the input array and the
 upper half for the stack. QEMU and Python check lengths 16, 4, 13 and 1.
 The guest makes one handoff for the entire caller and callee.
+
+### Calls between separately translated functions
+
+The opt-in `--linked` worker accepts up to four nonoverlapping images of
+1–192 bytes each. Each request starts with a little-endian 64-bit entry PC
+and a one-byte count. Each record contains a 64-bit guest PC, a one-byte
+length and those code bytes. The 400-byte stack frame follows the last
+record. All images must translate before execution. A missing destination
+or unsupported replacement sends the entire invocation back to QEMU.
+
+Each image has its own cache slot. Direct rel32 calls, indirect calls and
+indirect tail jumps can cross images at a registered entry. The generated
+ARM64 dispatcher compares full guest addresses and branches directly to
+the body, preserving live registers, stack tags, flags and the shared
+execution budget. A separate return dispatcher accepts only decoded CALL
+continuations. A changed image, eviction, range invalidation or change in
+visible slots forces a rebuild before execution. A cached image omitted
+from the request is unreachable.
+
+The QEMU fixture splits pinned Clang callers at reviewed entry points.
+It compares nested calls, callbacks and same-address code replacement
+with QEMU-only runs. The latter changes a callee, substitutes a valid
+guest ROL that requires fallback, then restores and reuses native code.
+Worker tests cover both rel32 limits, 380 continuation sites across four
+images and 15 malformed requests.
+
+The warm CALL timing compares the same 18 guest bytes as one image and
+as two. It reports median nanoseconds per invocation across 31 samples
+of 10,000 calls. It includes cache validation and private state copies.
+It excludes compilation, serial traffic and QEMU. The test checks equal
+final states and that neither path retranslates or relinks during timing.
 
 ### Stack locals
 

@@ -57,3 +57,18 @@ void function_invalidate(Cache *, uint64_t pc, uint64_t length);
 
 unsigned translate_stack(const uint8_t *, unsigned, uint32_t *);
 int stack_run_at(Cache *, uint64_t pc, const uint8_t *, size_t, State *, uint64_t *flags);
+
+// A linked request supplies the complete set of currently visible images.
+typedef struct {
+    uint64_t pc;
+    unsigned len;
+    uint8_t code[MAX_FUNCTION];
+} Image;
+
+typedef struct {
+    unsigned body, calls, call_exit, return_exit;
+    struct { unsigned offset, word; } resume[MAX_FUNCTION/2];
+} LinkLayout;
+
+unsigned translate_linked(const uint8_t *, unsigned, uint32_t *, LinkLayout *);
+int linked_run(Cache *, const Image *, unsigned, uint64_t pc, State *, uint64_t *flags);

@@ -4,7 +4,7 @@ import random
 import struct
 import subprocess
 
-from handoff import FRAME
+from handoff import FRAME, STACK_FRAME
 from test_function_flags import reference
 
 
@@ -45,7 +45,58 @@ def check_resident():
     print(f'PASS: {len(pcs)} resident lookups and {len(bad)} malformed inputs')
 
 
+def check_linked():
+    def image(pc, code):
+        return struct.pack('<QB', pc, len(code)) + code
+
+    def request(pc, entries, state):
+        return struct.pack('<QB', pc, len(entries)) + b''.join(entries) + state
+
+    base = 0xffffffff00009000
+    frame = bytearray(STACK_FRAME)
+    struct.pack_into('<Q', frame, 0, 0xad7)
+    data, expected = bytearray(), bytearray()
+    # Both signed rel32 limits, adjacent images, and a backward call.
+    for disp in (1, -6, -(1 << 31), (1 << 31)-1):
+        callee = base + 5 + disp
+        caller = image(base, b'\xe8' + struct.pack('<i', disp) + b'\xc3')
+        target = image(callee, b'\xc3')
+        result = frame.copy()
+        struct.pack_into('<Q', result, STACK_FRAME-16, base+5)
+        for route, entries in ((b'C', [caller, target]), (b'U', [caller]),
+                               (b'H', [target, caller])):
+            data += request(base, entries, frame)
+            expected += route if route == b'U' else route + result
+
+    # Exercise every resume site in a nearly full return dispatcher.
+    # RAX points at the RET in the currently executing image.
+    pcs = [base + 256*(i+1) for i in range(4)]
+    dense = b'\xff\xd0' * 95 + b'\x90\xc3'
+    entries = [image(pc, dense) for pc in pcs]
+    for i, pc in enumerate(pcs):
+        struct.pack_into('<Q', frame, 8, pc+191)
+        data += request(pc, entries, frame)
+        struct.pack_into('<Q', frame, STACK_FRAME-16, pc+190)
+        expected += (b'H' if i else b'C') + frame
+    output = subprocess.check_output(['./jit', '--linked'], input=data, timeout=5)
+    if output != expected:
+        raise RuntimeError('linked call displacement, visibility or dense return mismatch')
+
+    valid = request(base, [caller, target], frame)
+    bad = [valid[:n] for n in (1, 7, 8, 9, 16, 17, 22, 23, 32, len(valid)-1)]
+    bad += [request(base, items, frame) for items in
+            ([], [target]*5, [caller, caller], [caller, image(base+5, b'\xc3')],
+             [image((1 << 64)-1, b'\x90\xc3')])]
+    for index, payload in enumerate(bad):
+        result = subprocess.run(['./jit', '--linked'], input=payload, stdout=subprocess.PIPE,
+                                timeout=5)
+        if result.returncode != 2 or result.stdout:
+            raise RuntimeError(f'linked input {index} was not rejected cleanly')
+    print(f'PASS: linked rel32 boundaries, 380 return sites and {len(bad)} malformed requests')
+
+
 def main():
+    check_linked()
     check_resident()
     rng = random.Random(106)
     # Address pairs differ only in their high bits. The final leaf ends at

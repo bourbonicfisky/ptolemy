@@ -15,10 +15,13 @@ typedef struct {
     int successor[2];
 } Slot;
 
+enum ImageMode { LEAF_IMAGE, STACK_IMAGE, LINKED_IMAGE };
+
 typedef struct {
     uint64_t pc, used;
     unsigned length;
-    int stack;
+    enum ImageMode mode;
+    LinkLayout link;
     uint8_t bytes[MAX_FUNCTION];
 } FunctionSlot;
 
@@ -31,10 +34,16 @@ struct Cache {
     uint8_t image[MAX_CODE];
     unsigned length, blocks;
     int first;
+    unsigned linked_mask;
     FunctionSlot functions[FUNCTION_SLOTS];
 };
 
-enum { ARENA_BYTES = (CACHE_SLOTS * MAX_WORDS + FUNCTION_SLOTS * FUNCTION_WORDS) * sizeof(uint32_t) };
+enum {
+    CALL_HUB = CACHE_SLOTS * MAX_WORDS + FUNCTION_SLOTS * FUNCTION_WORDS,
+    RETURN_HUB = CALL_HUB + FUNCTION_SLOTS * 8 + 2,
+    RETURN_WORDS = FUNCTION_SLOTS * (4 + 5 * (MAX_FUNCTION/2)) + 2,
+    ARENA_BYTES = (RETURN_HUB + RETURN_WORDS) * sizeof(uint32_t)
+};
 // Each prefix consumes at least two bytes, leaving >=8 for the loop.
 // LRU therefore cannot evict a slot already selected for this dispatch.
 _Static_assert(CACHE_SLOTS >= (MAX_CODE - 8) / 2 + 1, "chain exceeds cache");
@@ -96,6 +105,7 @@ void function_invalidate(Cache *c, uint64_t pc, uint64_t length) {
         FunctionSlot *s = &c->functions[i];
         // Difference comparisons also handle a range ending at UINT64_MAX.
         if (s->length && (pc >= s->pc ? pc - s->pc < s->length : s->pc - pc < length)) {
+            c->linked_mask = 0;
             *s = (FunctionSlot){0};
             c->stats.invalidations++;
         }
@@ -243,8 +253,11 @@ int function_run(Cache *c, const uint8_t *code, size_t len, State *s, uint64_t *
     return function_run_at(c, 0, code, len, s, flags);
 }
 
-static int run_image(Cache *c, uint64_t pc, const uint8_t *code, size_t len,
-                     State *s, uint64_t *flags, int stack) {
+static uint32_t branch(const uint32_t *from, const uint32_t *to) {
+    return 0x14000000 | ((unsigned)(to - from) & 0x3ffffff);
+}
+
+static int prepare(Cache *c, uint64_t pc, const uint8_t *code, size_t len, enum ImageMode mode) {
     if (!len || len > MAX_FUNCTION || len - 1 > UINT64_MAX - pc)
         return -1;
     unsigned id = 0;
@@ -259,29 +272,43 @@ static int run_image(Cache *c, uint64_t pc, const uint8_t *code, size_t len,
     }
     FunctionSlot *slot = &c->functions[id];
     uint32_t *dst = entry(c, CACHE_SLOTS) + id * FUNCTION_WORDS;
-    if (slot->pc == pc && slot->stack == stack && slot->length == len && !memcmp(code, slot->bytes, len)) {
+    if (slot->pc == pc && slot->mode == mode && slot->length == len && !memcmp(code, slot->bytes, len)) {
         c->stats.hits++;
     } else {
+        c->linked_mask = 0;
         // Even an unsupported replacement retires the old image at this PC.
         if (slot->length && slot->pc == pc) {
             *slot = (FunctionSlot){0};
             c->stats.invalidations++;
         }
         uint32_t words[FUNCTION_WORDS];
-        unsigned n = stack ? translate_stack(code, (unsigned)len, words) :
+        LinkLayout layout = {0};
+        unsigned n = mode == LINKED_IMAGE ? translate_linked(code, (unsigned)len, words, &layout) :
+                     mode == STACK_IMAGE ? translate_stack(code, (unsigned)len, words) :
                              translate_function(code, (unsigned)len, words);
         if (!n)
             return -1;
         if (slot->length)
             c->stats.evictions++;
+        if (mode == LINKED_IMAGE) {
+            if (layout.call_exit)
+                words[layout.call_exit] = branch(dst + layout.call_exit, c->arena + CALL_HUB);
+            words[layout.return_exit] = branch(dst + layout.return_exit, c->arena + RETURN_HUB);
+            slot->link = layout;
+        }
         publish(dst, words, n);
         slot->pc = pc;
-        slot->stack = stack;
+        slot->mode = mode;
         slot->length = (unsigned)len;
         memcpy(slot->bytes, code, len);
         c->stats.translations++;
     }
     slot->used = ++c->clock;
+    return (int)id;
+}
+
+static int execute(Cache *c, unsigned id, State *s, uint64_t *flags) {
+    uint32_t *dst = entry(c, CACHE_SLOTS) + id * FUNCTION_WORDS;
     // ARM C represents !CF. Keep the low result byte for deferred parity.
     uint64_t f = *flags;
     s->nzcv = ((f & 0xc0) << 24) | ((~f & 1) << 29) | ((f & 0x800) << 17);
@@ -298,16 +325,93 @@ static int run_image(Cache *c, uint64_t pc, const uint8_t *code, size_t len,
     return status;
 }
 
+static int run_image(Cache *c, uint64_t pc, const uint8_t *code, size_t len,
+                     State *s, uint64_t *flags, enum ImageMode mode) {
+    int id = prepare(c, pc, code, len, mode);
+    return id < 0 ? -1 : execute(c, (unsigned)id, s, flags);
+}
+
 int function_run_at(Cache *c, uint64_t pc, const uint8_t *code, size_t len,
                     State *s, uint64_t *flags) {
-    return run_image(c, pc, code, len, s, flags, 0);
+    return run_image(c, pc, code, len, s, flags, LEAF_IMAGE);
 }
 
 int stack_run_at(Cache *c, uint64_t pc, const uint8_t *code, size_t len,
                  State *s, uint64_t *flags) {
     State copy = *s;
     copy.code_pc = pc;
-    int status = run_image(c, pc, code, len, &copy, flags, 1);
+    int status = run_image(c, pc, code, len, &copy, flags, STACK_IMAGE);
+    if (!status)
+        *s = copy;
+    return status;
+}
+
+// X12 holds a guest PC. Compare without disturbing NZCV and branch directly
+// into the destination body, preserving the live stack, registers and fuel.
+static void publish_hub(Cache *c, unsigned mask, int returning) {
+    uint32_t words[RETURN_WORDS];
+    uint32_t *hub = c->arena + (returning ? RETURN_HUB : CALL_HUB);
+    unsigned n = 0;
+    for (unsigned id = 0; id < FUNCTION_SLOTS; id++) {
+        if (!(mask & (1u << id)))
+            continue;
+        FunctionSlot *slot = &c->functions[id];
+        LinkLayout *link = &slot->link;
+        uint32_t *dst = entry(c, CACHE_SLOTS) + id * FUNCTION_WORDS;
+        // MOVZ/MOVK X13, guest base
+        for (unsigned i = 0; i < 4; i++) {
+            unsigned part = (slot->pc >> (16*i)) & 0xffff;
+            words[n++] = (i ? 0xf280000d : 0xd280000d) | (i << 21) | (part << 5);
+        }
+        for (unsigned j = 0; j < (returning ? link->calls : 1); j++) {
+            words[n++] = 0xcb0d018e; // SUB X14,X12,X13
+            if (returning)
+                words[n++] = 0xd10001ce | (link->resume[j].offset << 10);
+            words[n++] = 0xb500006e; // CBNZ X14,+3
+            words[n++] = 0xf900000d | ((offsetof(State, code_pc)/8) << 10);
+            words[n] = branch(hub+n, dst + (returning ? link->resume[j].word : link->body));
+            n++;
+        }
+    }
+    words[n++] = 0x12800000; // no match, roll back
+    words[n++] = 0xd65f03c0;
+    publish(hub, words, n);
+}
+
+int linked_run(Cache *c, const Image *images, unsigned count, uint64_t pc,
+               State *s, uint64_t *flags) {
+    if (!count || count > FUNCTION_SLOTS)
+        return -1;
+    unsigned mask = 0;
+    int first = -1;
+    for (unsigned i = 0; i < count; i++) {
+        const Image *img = &images[i];
+        for (unsigned j = 0; j < i; j++) {
+            uint64_t other = images[j].pc;
+            if (img->pc >= other ? img->pc - other < images[j].len :
+                                   other - img->pc < img->len)
+                return -1;
+        }
+        // At most FUNCTION_SLOTS distinct PCs. LRU protects every slot
+        // already touched in this request from subsequent evictions.
+        int id = prepare(c, img->pc, img->code, img->len, LINKED_IMAGE);
+        if (id < 0)
+            return -1;
+        mask |= 1u << id;
+        if (img->pc == pc)
+            first = id;
+    }
+    if (first < 0)
+        return -1;
+    if (mask != c->linked_mask) {
+        publish_hub(c, mask, 0);
+        publish_hub(c, mask, 1);
+        c->linked_mask = mask;
+        c->stats.links++;
+    }
+    State copy = *s;
+    copy.code_pc = pc;
+    int status = execute(c, (unsigned)first, &copy, flags);
     if (!status)
         *s = copy;
     return status;

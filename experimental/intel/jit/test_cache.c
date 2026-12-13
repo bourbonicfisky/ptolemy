@@ -509,6 +509,115 @@ static void indirect_calls(Cache *c) {
         assert(stack_run_at(c, pc, dense, len, &s, &flags) < 0);
 }
 
+static void linked_calls(Cache *c) {
+    uint64_t pc = UINT64_C(0xffffffff00009000), flags = 0xad7;
+    // CALL R8 / RET, then MOV RAX,RDX / RET at a distinct 64-bit base.
+    Image images[4] = {
+        {pc, 4, {0x41,0xff,0xd0,0xc3}},
+        {0x100009000, 4, {0x48,0x89,0xd0,0xc3}},
+        {pc+256, 1, {0xc3}},
+        {pc+512, 1, {0xc3}},
+    };
+    State initial = seed;
+    initial.gpr[8] = images[1].pc;
+    State s = initial;
+    assert(!linked_run(c, images, 4, pc, &s, &flags));
+    uint64_t saved;
+    memcpy(&saved, s.ram+240, 8);
+    assert(saved == pc+3 && s.gpr[0] == seed.gpr[2] && flags == 0xad7);
+    Stats before = cache_stats(c);
+    assert(!linked_run(c, images, 4, pc, &s, &flags));
+    assert(cache_stats(c).links == before.links && cache_stats(c).hits == before.hits+4);
+
+    // A warm slot outside this request cannot be a callee. Nor can a
+    // decoded RET inside another image be used as an external entry.
+    s = initial;
+    assert(linked_run(c, images, 1, pc, &s, &flags) < 0);
+    assert(!memcmp(&s, &initial, sizeof s));
+    s.gpr[8] += 3;
+    assert(linked_run(c, images, 4, pc, &s, &flags) < 0);
+    assert(linked_run(c, images, 4, pc+3, &s, &flags) < 0);
+    assert(cache_stats(c).translations == before.translations);
+
+    // Recompile just the changed callee. Unsupported bytes retire it too.
+    s = initial;
+    images[1].code[2] = 0xd8; // MOV RAX,RBX
+    assert(!linked_run(c, images, 4, pc, &s, &flags));
+    assert(s.gpr[0] == seed.gpr[3] && cache_stats(c).translations == before.translations+1);
+    images[1].code[0] = 0xcc;
+    s = initial;
+    assert(linked_run(c, images, 4, pc, &s, &flags) < 0);
+    assert(!memcmp(&s, &initial, sizeof s) && flags == 0xad7);
+    images[1].code[0] = 0x48;
+    assert(!linked_run(c, images, 4, pc, &s, &flags));
+    function_invalidate(c, images[1].pc+1, 1);
+    assert(!linked_run(c, images, 4, pc, &s, &flags));
+    assert(cache_stats(c).translations == before.translations+3);
+
+    // Evict and restore an entry, then fault after a successful CALL.
+    images[1].pc++;
+    s = initial;
+    assert(linked_run(c, images, 4, pc, &s, &flags) < 0);
+    assert(cache_stats(c).evictions > before.evictions);
+    images[1] = (Image){initial.gpr[8], 4, {0x48,0x8b,0x03,0xc3}}; // [RBX] outside RAM
+    assert(linked_run(c, images, 4, pc, &s, &flags) == 1);
+    assert(!memcmp(&s, &initial, sizeof s) && flags == 0xad7);
+
+    // Jump between two entries without growing the stack. The shared
+    // budget must expire even though each individual edge is external.
+    images[0] = (Image){pc, 3, {0x41,0xff,0xe0}};
+    images[1] = (Image){initial.gpr[8], 3, {0x41,0xff,0xe1}};
+    s.gpr[9] = pc;
+    initial = s;
+    assert(linked_run(c, images, 2, pc, &s, &flags) < 0);
+    assert(!memcmp(&s, &initial, sizeof s) && flags == 0xad7);
+    images[1].pc = pc+1;
+    assert(linked_run(c, images, 2, pc, &s, &flags) < 0);
+    assert(linked_run(c, images, 5, pc, &s, &flags) < 0);
+}
+
+// Identical guest PCs and bytes. Include cache validation and state copies,
+// but exclude the first translation, serial transport and QEMU.
+static void measure_linked(Cache *c) {
+    enum { TRIALS = 31, REPEATS = 10000 };
+    const uint8_t code[] = {0xe8,5,0,0,0, 0x48,0x83,0xc0,7, 0xc3,
+                            0x48,0x8d,0x47,17, 0x48,0x0f,0xc8, 0xc3};
+    Image images[] = {{0x9000, 10, {0}}, {0x900a, 8, {0}}};
+    memcpy(images[0].code, code, 10);
+    memcpy(images[1].code, code+10, 8);
+    uint64_t samples[2][TRIALS];
+    for (int trial = 0; trial < TRIALS; trial++) {
+        State state[2] = {seed, seed};
+        uint64_t flags[2] = {2, 2};
+        for (int k = 0; k < 2; k++) {
+            int split = k ^ (trial & 1);
+            State *s = &state[split];
+            uint64_t *f = &flags[split];
+            if (split)
+                assert(!linked_run(c, images, 2, 0x9000, s, f));
+            else
+                assert(!stack_run_at(c, 0x9000, code, sizeof code, s, f));
+            Stats before = cache_stats(c);
+            uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+            for (int i = 0; i < REPEATS; i++) {
+                s->gpr[7] = s->gpr[0];
+                if (split)
+                    assert(!linked_run(c, images, 2, 0x9000, s, f));
+                else
+                    assert(!stack_run_at(c, 0x9000, code, sizeof code, s, f));
+            }
+            samples[split][trial] = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - start;
+            assert(cache_stats(c).translations == before.translations);
+            assert(cache_stats(c).links == before.links);
+        }
+        assert(flags[0] == flags[1] && !memcmp(state, state+1, sizeof(State)));
+    }
+    for (int i = 0; i < 2; i++)
+        qsort(samples[i], TRIALS, sizeof(uint64_t), compare);
+    printf("Warm CALL: single %.1f ns, split %.1f ns per dispatch\n",
+           (double)samples[0][TRIALS/2] / REPEATS, (double)samples[1][TRIALS/2] / REPEATS);
+}
+
 int main(void) {
     function_addresses();
     puts("PASS: 64-bit guest PCs, function LRU and selective invalidation");
@@ -526,8 +635,11 @@ int main(void) {
     stack_calls(c);
     stack_locals(c);
     puts("PASS: local calls, high return PCs, stack guards, rollback and fuel");
+    linked_calls(c);
+    puts("PASS: linked entries, cache replacement, visibility, faults and shared fuel");
     indirect_calls(c);
     puts("PASS: indirect calls, target validation, rollback and tail-loop budget");
     measure(c);
+    measure_linked(c);
     cache_destroy(c);
 }

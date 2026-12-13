@@ -29,7 +29,7 @@ def read_exact(pipe, size):
     return bytes(data)
 
 
-def boot(calls, worker=None, directory=None, size=FRAME):
+def boot(calls, worker=None, directory=None, size=FRAME, segments=None):
     ram_offset = size - 256
     args = ['./qemu', '-L', os.environ['QEMU_DATA'], '-machine', 'q35,accel=tcg',
             '-cpu', 'core2duo', '-m', '64', '-smp', '1', '-nodefaults',
@@ -62,7 +62,12 @@ def boot(calls, worker=None, directory=None, size=FRAME):
                 # Deliberately run the second invocation in QEMU.
                 if worker is not None and turn != 1:
                     request = address + state
-                    if directory is None:
+                    if segments:
+                        # The guest supplied and verified the entire image above.
+                        records = b''.join(struct.pack('<QB', pc + start, stop - start)
+                                           + code[start:stop] for start, stop in segments)
+                        request = address + bytes([len(segments)]) + records + state
+                    elif directory is None:
                         request = bytes([len(code)]) + request + code
                     if worker.stdin.write(request) != len(request):
                         raise RuntimeError('incomplete JIT request')
@@ -297,7 +302,7 @@ def check_leaf(frames, name):
             raise RuntimeError('compiled leaf result or carry mismatch')
 
 
-def exercise(name, code, options, expected, directory=None):
+def exercise(name, code, options, expected, directory=None, segments=None):
     subprocess.run(['nasm', '-DHANDOFF', *options, '-I', str(HERE) + '/', '-f', 'bin',
                     HERE / 'guest.asm', '-o', 'swap.img'], check=True)
     with Path('swap.img').open('ab') as image:
@@ -308,13 +313,13 @@ def exercise(name, code, options, expected, directory=None):
     if directory is not None:
         mode = '--resident'
     if '-DSTACK' in options:
-        mode = '--stack'
-    size = STACK_FRAME if mode == '--stack' else FRAME
+        mode = '--linked' if segments else '--stack'
+    size = STACK_FRAME if '-DSTACK' in options else FRAME
     control, _ = boot(calls, directory=directory, size=size)
     with subprocess.Popen(['./jit', mode], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, bufsize=0) as worker:
         try:
-            resumed, routes = boot(calls, worker, directory, size)
+            resumed, routes = boot(calls, worker, directory, size, segments)
             worker.stdin.close()
             if worker.wait(timeout=5):
                 raise RuntimeError('JIT worker failed')
@@ -506,6 +511,33 @@ def link_caller(source, text, optimized, expected_symbols, sites, frame_pointer=
     return bytes(code)
 
 
+def exercise_replacement():
+    # Only the callee changes at 0x9010. ROL is valid guest code outside
+    # this decoder, so it must retire the cached BSWAP implementation.
+    pc = 0x9000
+    caller = bytes.fromhex('e8 0b000000 4883c007 c3')
+    bodies = ('488d4711 480fc8 c3', '488d4717 480fc8 c3', '488d4717 48d1c0 c3')
+    images = [caller.ljust(16, b'\x90') + bytes.fromhex(body) for body in bodies]
+    order = (0, 1, 1, 1, 2, 1, 1, 0, 0)
+    Path('images.bin').write_bytes(b''.join(images))
+    Path('schedule.bin').write_bytes(b''.join(
+        struct.pack('<QHBB', pc, i*24, 24, 1) for i in order))
+    frames, routes = exercise('linked callee replacement', [(pc, images[i]) for i in order],
+                              ['-DDISPATCH', '-DSTACK'], 'CQCHUCHCH',
+                              segments=[(0, len(caller)), (16, 24)])
+    mask = (1 << 64) - 1
+    for i, (initial, result) in zip(order, frames):
+        arg = struct.unpack_from('<Q', initial, 64)[0]
+        x = (arg + (17 if i == 0 else 23)) & mask
+        x = ((x << 1) | (x >> 63)) if i == 2 else int.from_bytes(x.to_bytes(8, 'little'), 'big')
+        x = (x + 7) & mask
+        ram = bytearray(initial[-256:])
+        struct.pack_into('<Q', ram, 240, pc+5)
+        if result[-256:] != ram or struct.unpack_from('<Q', result, 8)[0] != ((x << 7) & mask | x >> 57):
+            raise RuntimeError('stale callee result or return address')
+    return routes
+
+
 def exercise_callbacks():
     # Pinned Clang -O2 callers, with and without an RBP frame. Both targets
     # follow the caller at 16-byte boundaries. The third target is QEMU-only.
@@ -541,10 +573,16 @@ def exercise_callbacks():
             if kind in ('POINTER_SLOT', 'TABLE'):
                 options.append('-D' + kind)
             label = f'callback {kind} RBP={fp}'
-            frames, routes = exercise(label, [(pc, code)] * len(sequence), options, expected)
-            for offset, (initial, result) in zip(sequence, frames):
-                check_callback(kind, fp, pc, first, offset, initial, result)
-            history += routes
+            # Split at the two Clang entry points, excluding alignment NOPs.
+            caller_end = code.index(b'\xff\xe6') + 2 if kind == 'TAIL_CALL' else code.index(b'\xc3') + 1
+            parts = [(0, caller_end), (first, first + (13 if fp else 8)), (first+16, len(code))]
+            for segments in (None, parts):
+                name = ('split ' if segments else '') + label
+                frames, routes = exercise(name, [(pc, code)] * len(sequence), options, expected,
+                                          segments=segments)
+                for offset, (initial, result) in zip(sequence, frames):
+                    check_callback(kind, fp, pc, first, offset, initial, result)
+                history += routes
     return history
 
 
@@ -589,13 +627,13 @@ def check_callback(kind, fp, pc, first, offset, initial, result):
 def exercise_stack():
     ram_offset = STACK_FRAME - 256
 
-    def run(name, code, expected, counts=(1, 1, 1, 1), array=False):
+    def run(name, code, expected, counts=(1, 1, 1, 1), array=False, segments=None):
         pc = 0x9000
         Path('images.bin').write_bytes(code)
         Path('schedule.bin').write_bytes(b''.join(
             struct.pack('<QHBB', pc, 0, len(code), count) for count in counts))
         options = ['-DDISPATCH', '-DSTACK'] + (['-DREDUCE'] if array else [])
-        return exercise(name, [(pc, code)] * 4, options, expected)
+        return exercise(name, [(pc, code)] * 4, options, expected, segments=segments)
 
     mask = (1 << 64) - 1
 
@@ -606,6 +644,12 @@ def exercise_stack():
     for mode in ('Oz', 'O2'):
         code, wrap = compile_caller(mode)
         frames, routes = run(f'{mode} nested calls', code, 'CQHH')
+        mix_pc = 32 if mode == 'O2' else 20
+        parts = [(0, 20), (mix_pc, mix_pc+8), (wrap, len(code))]
+        split, extra = run(f'{mode} split nested calls', code, 'CQHH', segments=parts)
+        if split != frames:
+            raise RuntimeError('split nested call changed guest state')
+        history += extra
         for initial, result in frames:
             arg = struct.unpack_from('<Q', initial, 64)[0]
             first = (mix(arg) + 3) & mask
@@ -769,6 +813,7 @@ def main():
     history += exercise_dynamic(images)
     history += exercise_stack()
     history += exercise_callbacks()
+    history += exercise_replacement()
 
     # Reuse a compiled vector function after a cached load crossed the window.
     code = compile_reduction('sum', 'O2')

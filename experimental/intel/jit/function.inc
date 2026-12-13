@@ -403,7 +403,7 @@ static unsigned indirect_operand(const uint8_t *p, unsigned pc, unsigned end,
 }
 
 #define FIELD(member) ((offsetof(State, member) / 8) << 10)
-static unsigned emit_function(const uint8_t *p, unsigned len, uint32_t *out, int stack) {
+static unsigned emit_function(const uint8_t *p, unsigned len, uint32_t *out, int stack, LinkLayout *link) {
     if (!len || len > MAX_FUNCTION)
         return 0;
     unsigned continuations[MAX_FUNCTION/2], calls = 0, indirect = 0;
@@ -426,6 +426,8 @@ static unsigned emit_function(const uint8_t *p, unsigned len, uint32_t *out, int
         out[n++] = 0xd2801f05; // X5 = 248, outer return at 0x60f8
         out[n++] = 0xd2800026; // X6 = 1
     }
+    if (link)
+        link->body = n;
     for (unsigned i = 0; i < end;) {
         // Reserve space for the largest expansion and the shared return.
         if (n > FUNCTION_WORDS - 40)
@@ -461,8 +463,17 @@ static unsigned emit_function(const uint8_t *p, unsigned len, uint32_t *out, int
                     disp |= (uint32_t)p[i+1+k] << (8*k);
                 i += 5;
                 target = i + disp;
-                if (target >= end)
-                    return 0;
+                if (target >= end) {
+                    if (!link)
+                        return 0;
+                    // Sign extend rel32 before adding the continuation offset.
+                    out[n++] = 0x5280000e | ((disp & 0xffff) << 5);
+                    out[n++] = 0x72a0000e | ((disp >> 16) << 5);
+                    out[n++] = 0x93407dce; // SXTW X14,W14
+                    out[n++] = 0x910001ce | (i << 10);
+                    target = len+1;
+                    indirect = 1;
+                }
             }
             n = budget(out, n);
             if (group != 4) {
@@ -529,7 +540,7 @@ static unsigned emit_function(const uint8_t *p, unsigned len, uint32_t *out, int
         if (i > end || (i == end && op != 0xc3 && op != 0xeb && group != 4))
             return 0;
     }
-    if (!returns || n + 2*calls + 32 + (indirect ? 2*end+2 : 0) > FUNCTION_WORDS)
+    if ((!returns && !link) || n + 2*calls + 32 + (indirect ? 2*end+3 : 0) > FUNCTION_WORDS)
         return 0;
     if (indirect) {
         // Only decoded instruction starts have native labels. The register
@@ -542,8 +553,15 @@ static unsigned emit_function(const uint8_t *p, unsigned len, uint32_t *out, int
             unsigned delta = offsets[j] - n;
             out[n++] = 0xb400000d | ((delta & 0x7ffff) << 5); // CBZ X13
         }
-        out[n++] = 0x12800000; // fall back on a missing target
-        out[n++] = 0xd65f03c0;
+        if (link) {
+            out[n++] = 0xf940000c | FIELD(code_pc);
+            out[n++] = 0x8b0e018c; // ADD X12,X12,X14 (absolute guest PC)
+            link->call_exit = n;
+            out[n++] = 0x14000000; // patched before publication
+        } else {
+            out[n++] = 0x12800000;
+            out[n++] = 0xd65f03c0;
+        }
     }
     offsets[len] = n;
     for (unsigned j = 0; j < count; j++) {
@@ -553,7 +571,23 @@ static unsigned emit_function(const uint8_t *p, unsigned len, uint32_t *out, int
         unsigned delta = offsets[b.target] - b.site;
         out[b.site] |= b.conditional ? (delta & 0x7ffff) << 5 : delta & 0x3ffffff;
     }
-    if (stack && calls) {
+    if (link) {
+        // The shared return path accepts only registered CALL continuations.
+        link->calls = calls;
+        for (unsigned j = 0; j < calls; j++) {
+            unsigned next = continuations[j];
+            if (!offsets[next])
+                return 0;
+            link->resume[j].offset = next;
+            link->resume[j].word = offsets[next];
+        }
+        out[n++] = 0xd10004cd; // SUB X13,X6,#1
+        unsigned done = n++;
+        n = stack_pop(out, n, 12);
+        link->return_exit = n;
+        out[n++] = 0x14000000;
+        out[done] = 0xb400000d | ((n-done) << 5);
+    } else if (stack && calls) {
         // A sentinel alone exits to the caller. Inner returns may only use
         // decoded CALL continuations. Guest data never becomes a host pointer.
         out[n++] = 0xd10004cd; // SUB X13,X6,#1
@@ -590,9 +624,14 @@ static unsigned emit_function(const uint8_t *p, unsigned len, uint32_t *out, int
 #undef FIELD
 
 unsigned translate_function(const uint8_t *p, unsigned len, uint32_t *out) {
-    return emit_function(p, len, out, 0);
+    return emit_function(p, len, out, 0, NULL);
 }
 
 unsigned translate_stack(const uint8_t *p, unsigned len, uint32_t *out) {
-    return emit_function(p, len, out, 1);
+    return emit_function(p, len, out, 1, NULL);
+}
+
+unsigned translate_linked(const uint8_t *p, unsigned len, uint32_t *out, LinkLayout *link) {
+    *link = (LinkLayout){0};
+    return emit_function(p, len, out, 1, link);
 }
