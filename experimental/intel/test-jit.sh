@@ -2,14 +2,27 @@
 set -eu
 cd "$(dirname "$0")"
 src=$PWD
+case "$(uname -s):$(uname -m)" in
+    Darwin:arm64) ;;
+    *) echo "Run in a native Apple silicon macOS shell" >&2; exit 1 ;;
+esac
+# Apple Clang selects the local CPU. Use apple-m1 for a baseline build.
+cpu=${PT_JIT_CPU:-native}
+case "$cpu" in
+    native|apple-m1) ;;
+    *) echo "PT_JIT_CPU must be native or apple-m1" >&2; exit 1 ;;
+esac
+clang -arch arm64 -mcpu="$cpu" -### -x c -c /dev/null 2>&1 |
+    sed -n 's/.*"-target-cpu" "\([^"]*\)".*/JIT host CPU target = \1/p'
+
 contents="${UTM_APP:-/Applications/UTM.app}/Contents"
 f="$contents/Frameworks"
 export QEMU_DATA="$contents/Resources/qemu"
 work=$(python3 -B vm_storage.py)
 trap 'rm -rf "$work"' EXIT
 export TMPDIR="$work/" TMP="$work" TEMP="$work"
-clang -O2 -Wall -Wextra -Werror jit/translate.c jit/run.c -o "$work/jit"
-clang utm-main.c "$f/qemu-x86_64-softmmu.framework/qemu-x86_64-softmmu" \
+clang -arch arm64 -mcpu="$cpu" -O2 -Wall -Wextra -Werror jit/translate.c jit/run.c -o "$work/jit"
+clang -arch arm64 utm-main.c "$f/qemu-x86_64-softmmu.framework/qemu-x86_64-softmmu" \
     -Wl,-rpath,"$f" -o "$work/qemu"
 cd "$work"
 file ./jit ./qemu

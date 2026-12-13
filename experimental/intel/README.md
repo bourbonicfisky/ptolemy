@@ -43,6 +43,18 @@ and UTM installed. If both Homebrew architectures are installed, put
 the same non-boot workspace check as the installer tests. It creates its
 own disposable boot sector and never opens an existing VM disk.
 
+The JIT runs only on Apple silicon macOS. The default local build uses
+`-arch arm64 -mcpu=native` and prints the CPU target selected by Clang.
+Run `PT_JIT_CPU=apple-m1 sh test-jit.sh` for a baseline build on newer
+hardware. This tests the baseline compiler target on the current Mac.
+Actual per-generation timings require separate machines.
+
+The compiler target affects the C translator and harness. The emitted
+instructions are selected by the translator itself and currently use a
+shared M1-compatible path with NEON, FlagM and paired GPR loads/stores.
+Six LDP/STP instructions transfer the six guest registers in and out of
+the generated block. Keep guest CPUID fixed across host generations.
+
 `jit/translate.c` decodes actual x86 machine code and emits AArch64
 instructions. `jit/run.c` executes the resulting function via MAP_JIT.
 QEMU is a separate reference process. The Snow Leopard launcher still
@@ -109,7 +121,7 @@ The fixed-address loop updates an unaligned 64-bit value and an aligned
 32-bit value. Both fit in L1 cache. TCG also handles full system execution.
 These ratios apply only to these loops.
 
-Three runs on an Apple silicon Mac Studio with UTM QEMU 10.0.2 gave
+Three runs at commit 5189ab8 on an Apple silicon Mac Studio with UTM QEMU 10.0.2 gave
 the following medians of the three per-run medians, in milliseconds.
 
 | Loop | ARM64 JIT | QEMU TCG |

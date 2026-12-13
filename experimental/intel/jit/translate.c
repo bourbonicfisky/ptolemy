@@ -3,6 +3,11 @@
 // W11 saves the last result for parity. W12 is scratch. Apple silicon has FlagM.
 #include "jit.h"
 
+#if !defined(__APPLE__) || !defined(__aarch64__)
+#error "The Intel JIT targets Apple silicon only"
+#endif
+_Static_assert(offsetof(State, xmm) == 128, "Q register offsets must match the state layout");
+
 enum { NZCV = 1, CARRY = 2, PARITY = 4 };
 typedef struct {
     unsigned next, target, op, dst, src, wide;
@@ -199,9 +204,10 @@ size_t translate(const uint8_t *p, size_t len, uint32_t *out, size_t capacity) {
     if (!decode(p, end, block, &vectors))
         return 0;
     unsigned n = 0;
-    for (unsigned r = 0; r < 16; r++)
-        if (supported(r))
-            out[n++] = 0xf9400000 | (r << 10) | (r + 1); // LDR
+    // Transfer the three adjacent GPR pairs without touching unused state.
+    out[n++] = 0xa9400801; // LDP X1,X2,[X0]
+    out[n++] = 0xa9411003; // LDP X3,X4,[X0,#16]
+    out[n++] = 0xa9442809; // LDP X9,X10,[X0,#64]
     for (unsigned v = 0; v < 3; v++)
         if (vectors & (1u << v))
             out[n++] = 0x3dc02000 | (v << 10) | v; // LDR Qv,[X0,#128+16*v]
@@ -278,9 +284,10 @@ size_t translate(const uint8_t *p, size_t len, uint32_t *out, size_t capacity) {
     out[n++] = 0xf1000442; // SUBS X2,X2,#1
     unsigned delta = (loop - n) & 0x7ffff;
     out[n++] = 0x54000001 | (delta << 5); // B.NE
-    for (unsigned r = 0; r < 16; r++)
-        if (supported(r))
-            out[n++] = 0xf9000000 | (r << 10) | (r + 1); // STR
+    // Transfer the three adjacent GPR pairs without touching unused state.
+    out[n++] = 0xa9000801; // STP X1,X2,[X0]
+    out[n++] = 0xa9011003; // STP X3,X4,[X0,#16]
+    out[n++] = 0xa9042809; // STP X9,X10,[X0,#64]
     for (unsigned v = 0; v < 3; v++)
         if (vectors & (1u << v))
             out[n++] = 0x3d802000 | (v << 10) | v; // STR Qv
