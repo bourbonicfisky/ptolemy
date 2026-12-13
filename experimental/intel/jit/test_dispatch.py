@@ -1,10 +1,11 @@
 """Compare addressed JIT requests with a four-entry Python LRU model."""
 from collections import Counter, OrderedDict
+import os
 import random
 import struct
 import subprocess
 
-from handoff import FRAME, STACK_FRAME
+from handoff import FRAME, STACK_FRAME, read_exact
 from test_function_flags import reference
 
 
@@ -113,17 +114,16 @@ def check_linked():
     print(f'PASS: linked rel32 boundaries, 380 return sites and {len(bad)} malformed requests')
 
 
-def check_resident_changes():
+def resident_cases(count):
     # Compare the resident worker with a guest model across changing subsets
     # of six possible callees. The low 32 bits of each target are identical.
     rng = random.Random(106)
     pc = 0xffffffff00009000
     pool = [(i << 32) + 0x9100 for i in range(6)]
     caller = struct.pack('<QB', pc, 3) + bytes.fromhex('ffd6 c3')
-    requests, replies = bytearray(), []
     active = {}
     mask = (1 << 64) - 1
-    for turn in range(2048):
+    for turn in range(count):
         replace = turn == 0 or rng.randrange(4) == 0
         records = b'\x00'
         if replace:
@@ -146,27 +146,41 @@ def check_resident_changes():
         struct.pack_into('<Q', frame, 0, 0xad7)
         struct.pack_into('<Q', frame, 32, 0)
         struct.pack_into('<QQ', frame, 56, target, arg)
-        requests += struct.pack('<Q', pc) + records + frame
+        request = struct.pack('<Q', pc) + records + frame
         if target not in active:
-            replies.append((b'U', b''))
+            yield request, b'U', b''
         elif not active[target]:
-            replies.append((b'F', b''))
+            yield request, b'F', b''
         else:
             struct.pack_into('<Q', frame, 8, (arg + active[target]) & mask)
             struct.pack_into('<Q', frame, STACK_FRAME-16, pc+2)
-            replies.append((b'CH' if replace else b'H', frame))
+            yield request, b'CH' if replace else b'H', frame
 
-    output = subprocess.check_output(['./jit', '--linked-resident'], input=requests, timeout=10)
-    pos = 0
-    for turn, (routes, expected) in enumerate(replies):
-        if (pos >= len(output) or output[pos] not in routes or
-                output[pos+1:pos+1+len(expected)] != expected):
-            raise RuntimeError(f'resident directory mismatch at turn {turn}')
-        pos += 1 + len(expected)
-    if pos != len(output):
-        raise RuntimeError('extra resident output')
-    print(f'PASS: {len(replies)} modeled resident requests, '
-          f'{sum(r == b"F" for r, _ in replies)} faults, {sum(r == b"U" for r, _ in replies)} rejections')
+
+def check_resident_changes():
+    # Stream through one process to bound memory while retaining its cache.
+    count = int(os.environ.get('PT_JIT_REQUESTS', '2048'))
+    if not 1 <= count <= 1000000:
+        raise ValueError('PT_JIT_REQUESTS must be 1..1000000')
+    totals = Counter()
+    with subprocess.Popen(['./jit', '--linked-resident'], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, bufsize=0) as worker:
+        try:
+            for turn, (request, routes, expected) in enumerate(resident_cases(count)):
+                if worker.stdin.write(request) != len(request):
+                    raise RuntimeError(f'incomplete resident request at turn {turn}')
+                route = read_exact(worker.stdout, 1)
+                if route not in routes or read_exact(worker.stdout, len(expected)) != expected:
+                    raise RuntimeError(f'resident directory mismatch at turn {turn}')
+                totals[route] += 1
+            worker.stdin.close()
+            if worker.wait(timeout=5) or worker.stdout.read(1):
+                raise RuntimeError('resident worker failed or sent extra data')
+        finally:
+            if worker.poll() is None:
+                worker.kill()
+    print(f'PASS: {count} modeled resident requests, {totals[b"C"]} compiled, '
+          f'{totals[b"H"]} hits, {totals[b"F"]} faults, {totals[b"U"]} rejections')
 
 
 def main():
