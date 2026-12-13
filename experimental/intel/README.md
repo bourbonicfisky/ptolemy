@@ -53,6 +53,11 @@ Installation targets are
 opt-in through PT_NEW_DISK_GIB or PT_TARGET. Boot a previously installed
 PT_TARGET with `sh boot-snow.sh --installed` after the installer exits.
 
+The [Intel Optics probe](optics/README.md) drives the existing Radeon
+command processor from a disposable x86 boot program. It tests shared
+memory, 2D fills, blend state and shader execution independently of the
+OpenGL demo. Snow Leopard still uses its previous display device.
+
 The [web proxy and graphics bridge tests](EFI-TEST.md#public-web-access-through-the-host)
 cover public GET requests through a host proxy and a cube that sends OpenGL
 quads to the host. With a disposable NAT installer, run
