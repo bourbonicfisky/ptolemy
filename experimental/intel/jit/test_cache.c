@@ -227,6 +227,62 @@ static void measure(Cache *c) {
            cold[TRIALS/2], (double)warm[TRIALS/2] / REPEATS);
 }
 
+static void optimized_functions(Cache *c) {
+    State s = seed;
+    uint64_t f = 0xad7;
+    uint8_t code[MAX_FUNCTION] = {0};
+    memset(code, 0x90, sizeof code);
+    code[MAX_FUNCTION-1] = 0xc3;
+    assert(function_run(c, code, sizeof code, &s, &f) == 0 && f == 0xad7);
+    Stats before = cache_stats(c);
+    assert(function_run(c, code, sizeof code, &s, &f) == 0);
+    assert(cache_stats(c).hits == before.hits+1);
+    cache_invalidate(c, MAX_FUNCTION-1, 1);
+    assert(function_run(c, code, sizeof code, &s, &f) == 0);
+    assert(cache_stats(c).translations == before.translations+1);
+    code[MAX_FUNCTION-1] = 0x90;
+    assert(function_run(c, code, sizeof code, &s, &f) < 0);
+    assert(function_run(c, code, MAX_FUNCTION+1, &s, &f) < 0);
+    const uint8_t middle[] = {0xeb,1,0x48,0x89,0xd0,0xc3};
+    const uint8_t outside[] = {0x74,1,0xc3};
+    const uint8_t spin[] = {0x48,0x89,0xd0,0xeb,0xfe,0xc3};
+    assert(function_run(c, middle, sizeof middle, &s, &f) < 0);
+    assert(function_run(c, outside, sizeof outside, &s, &f) < 0);
+    assert(function_run(c, spin, sizeof spin, &s, &f) < 0);
+    assert(s.gpr[0] == 10 && f == 0xad7);
+
+    const uint8_t load[] = {0x90,0xf3,0x0f,0x6f,0x1f,0xc3};
+    s.gpr[7] = 0x60f0;
+    s.ram[255] = 123;
+    assert(function_run(c, load, sizeof load, &s, &f) == 0 && s.xmm[3][15] == 123);
+    s.gpr[7]++;
+    assert(function_run(c, load, sizeof load, &s, &f) == 2);
+    s.gpr[7] = 0x5fff;
+    assert(function_run(c, load, sizeof load, &s, &f) == 2);
+    for (unsigned i = 0; i < sizeof load; i++)
+        assert(function_run(c, load, i, &s, &f) < 0);
+
+    uint8_t literal[32] = {0x66,0x0f,0xc6,5,7,0,0,0,2,0xc3,[31]=42};
+    assert(function_run(c, literal, sizeof literal, &s, &f) == 0 && s.xmm[0][15] == 42);
+    literal[31] = 13;
+    assert(function_run(c, literal, sizeof literal, &s, &f) == 0 && s.xmm[0][15] == 13);
+    literal[4]++;
+    assert(function_run(c, literal, sizeof literal, &s, &f) < 0);
+    literal[4]--;
+    literal[9] = 0xeb;
+    literal[10] = 5; // target is data
+    literal[11] = 0xc3;
+    assert(function_run(c, literal, sizeof literal, &s, &f) < 0);
+
+    const uint8_t dec[] = {0x48,0xff,0xc8,0xc3};
+    for (unsigned carry = 0; carry < 2; carry++) {
+        f = 2 | carry;
+        s.gpr[0] = 0;
+        assert(function_run(c, dec, sizeof dec, &s, &f) == 0);
+        assert(s.gpr[0] == UINT64_MAX && f == (0x96 | carry));
+    }
+}
+
 int main(void) {
     Cache *c = cache_create();
     assert(c);
@@ -237,6 +293,8 @@ int main(void) {
     puts("PASS: 49 signed products, bounds and counter changes");
     pressure(c);
     puts("PASS: cache hits, code changes, relinking, range invalidation, faults and eviction");
+    optimized_functions(c);
+    puts("PASS: optimized functions, branches, fuel, vector bounds, literals and flags");
     measure(c);
     cache_destroy(c);
 }

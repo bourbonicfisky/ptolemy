@@ -95,13 +95,17 @@ static unsigned memory(const Insn *ins, unsigned pc, uint32_t *out) {
         out[n++] = 0x72a0000c | (((uint32_t)d >> 16) << 5);
         out[n++] = 0x8b2cc1ad; // ADD X13,X13,W12,SXTW
     }
-    unsigned limit = RAM_SIZE - (ins->wide ? 8 : 4);
+    unsigned limit = RAM_SIZE - (ins->vector ? 16 : ins->wide ? 8 : 4);
     out[n++] = 0xf10001bf | (limit << 10); // CMP X13,#limit
     out[n++] = 0x54000069; // B.LS past fault return
     out[n++] = 0x52800000 | ((pc + 1) << 5);
     out[n++] = 0xd65f03c0;
     if (!ins->memory_source && (ins->needed & NZCV))
         out[n++] = 0xd51b420e; // MSR NZCV,X14
+    if (ins->vector) {
+        out[n++] = 0x3ced69e0 | ins->src; // LDR Qsrc,[X15,X13]
+        return n;
+    }
     unsigned op = ins->op == 0x89 ? 0xb82d69e0 : 0xb86d69e0; // LDR/STR
     out[n++] = op | (ins->wide ? 0x40000000 : 0) | ins->src;
     return n;
@@ -448,3 +452,5 @@ size_t translate(const uint8_t *p, size_t len, uint32_t *out, size_t capacity) {
     Layout layout = translate_block(p, (unsigned)len, 0, 0, out);
     return layout.advance ? 0 : layout.words;
 }
+
+#include "function.inc"

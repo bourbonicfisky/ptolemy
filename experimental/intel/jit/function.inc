@@ -1,0 +1,267 @@
+// Whole-function emitter. X11 holds the last result, X17 the XOR of
+// both inputs and the result for AF. X16 limits visits to backward edges.
+// No stores to State until a validated RET. The caller owns the guest stack.
+static unsigned function_vector(const uint8_t *p, unsigned i, unsigned len,
+                                unsigned pc, uint32_t *out, unsigned *words, unsigned *end) {
+    unsigned prefix = p[i++], n = *words;
+    unsigned rex = i < len && (p[i] & 0xf0) == 0x40 ? p[i++] : 0;
+    if (len - i < 3 || p[i++] != 0x0f)
+        return 0;
+    unsigned op = p[i++], m = p[i++], d = (m >> 3) & 7, s = m & 7;
+    if (d >= 4 || (rex & 4))
+        return 0;
+    if (prefix == 0xf3) {
+        if (op != 0x6f || m >= 192)
+            return 0;
+        Insn load = {.vector = 1, .src = d, .needed = NZCV};
+        i = address(&load, rex, m, p, i, len);
+        if (!i)
+            return 0;
+        n += memory(&load, pc, out + n);
+    } else if (!rex && op == 0xc6 && (m & 0xc7) == 5) {
+        // SHUFPD xmm,[rip+disp32],2 selects the high lane of a trailing
+        // aligned literal. Include the literal in the cache identity.
+        if (len < 16 || len % 16 || i+5 > len-16 || p[i+4] != 2)
+            return 0;
+        unsigned disp = 0;
+        for (unsigned k = 0; k < 4; k++)
+            disp |= (unsigned)p[i+k] << (8*k);
+        i += 5;
+        if (disp != len-16-i)
+            return 0;
+        *end = len-16;
+        for (unsigned k = 0; k < 4; k++) {
+            unsigned pos = len-8 + 2*k;
+            unsigned half = p[pos] | (p[pos+1] << 8);
+            out[n++] = (k ? 0xf280000c : 0xd280000c) | (k << 21) | (half << 5);
+        }
+        out[n++] = 0x4e181d80 | d; // MOV Vd.D[1],X12
+    } else if (m < 192) {
+        return 0;
+    } else if (rex == 0x48 && supported(s) && (op == 0x6e || op == 0x7e)) {
+        out[n++] = op == 0x6e ? 0x9e670000 | ((s+1) << 5) | d :
+                                0x9e660000 | (d << 5) | (s+1);
+    } else if (rex || s >= 4) {
+        return 0;
+    } else if (op == 0x70 && i < len) {
+        unsigned mask = p[i++];
+        if (mask == 0x4e)
+            out[n++] = 0x6e004000 | (s << 16) | (s << 5) | d; // EXT #8
+        else if (mask == 0xee)
+            out[n++] = 0x4e180400 | (s << 5) | d; // DUP high doubleword
+        else
+            return 0;
+    } else if (op == 0x76) {
+        out[n++] = 0x6ea08c00 | (s << 16) | (d << 5) | d; // PCMPEQD
+    } else if (op == 0x54) {
+        out[n++] = 0x4e201c00 | (s << 16) | (d << 5) | d; // ANDPD
+    } else if (vector_opcode(op)) {
+        out[n++] = vector_opcode(op) | (s << 16) | (d << 5) | d;
+    } else {
+        return 0;
+    }
+    *words = n;
+    return i;
+}
+
+// Decode one scalar instruction. Only the memory-source forms can touch RAM.
+static unsigned function_scalar(const uint8_t *p, unsigned i, unsigned len,
+                                unsigned pc, uint32_t *out, unsigned *words) {
+    unsigned rex = (p[i] & 0xf0) == 0x40 ? p[i++] : 0;
+    if (len - i < 2)
+        return 0;
+    unsigned op = p[i++];
+    if (op == 0x0f) {
+        if (len - i < 2)
+            return 0;
+        op = 0x100 | p[i++];
+    }
+    unsigned m = p[i++], group = (m >> 3) & 7;
+    unsigned reg = group | ((rex & 4) << 1), rm = (m & 7) | ((rex & 1) << 3);
+    unsigned n = *words, lhs = rm+1, rhs = reg+1, dst = lhs;
+    unsigned wide = (rex & 8) ? 0x80000000u : 0;
+    int dec = op == 0xff;
+    if ((!supported(reg) && op != 0x83) || (m >= 192 && !supported(rm)))
+        return 0;
+    if (m < 192) {
+        Insn load = {.wide = 1, .needed = NZCV, .src = 12};
+        i = address(&load, rex, m, p, i, len);
+        if (!i || !wide)
+            return 0;
+        lhs = dst = reg+1;
+        rhs = 12;
+        if (op == 0x8d) {
+            int32_t disp = load.displacement;
+            if (disp < -4095 || disp > 4095)
+                return 0;
+            out[n++] = 0x8b000000 | ((load.index ? load.index : 31) << 16) |
+                       (load.scale << 10) | (load.base << 5) | dst;
+            out[n++] = (disp < 0 ? 0xd1000000 : 0x91000000) |
+                       ((unsigned)(disp < 0 ? -disp : disp) << 10) | (dst << 5) | dst;
+            *words = n;
+            return i;
+        }
+        if (op != 0x8b && op != 0x1af && op != 3 && op != 0x2b &&
+            op != 0x33 && op != 0x23 && op != 0x0b)
+            return 0;
+        n += memory(&load, pc, out+n);
+        if (op == 0x1af) {
+            // Only accept IMUL in a chain ending in a flag producer.
+            // No branches can observe undefined flags after the multiply.
+            if (len-i < 3 || p[i] != 0x48 ||
+                !((p[i+1] == 0x0f && p[i+2] == 0xaf) ||
+                  (p[i+1] == 0xff && p[i+2] == 0xce) ||
+                  (p[i+1] == 0x83 && p[i+2] == 0xc6)))
+                return 0;
+            out[n++] = 0x9b4c7c0e | (dst << 5);
+            out[n++] = 0x9b0c7c00 | (dst << 5) | dst;
+            out[n++] = 0xeb80fddf | (dst << 16);
+            out[n++] = 0x1a9f07ed;
+            out[n++] = 0x6b0d03ff;
+            *words = n;
+            return i;
+        }
+        op -= 2;
+    } else if (op == 0x83 || dec) {
+        if (dec ? group != 1 : (i == len || (group != 0 && group != 4 && group != 7)))
+            return 0;
+        int imm = dec ? 1 : (int8_t)p[i++];
+        out[n++] = (imm < 0 ? 0x9280000c : 0xd280000c) |
+                   ((unsigned)(imm < 0 ? ~imm : imm) << 5);
+        rhs = 12;
+        op = dec ? 0x29 : group == 0 ? 1 : group == 4 ? 0x21 : 0x39;
+    } else if (op == 0xf7 && group == 3) {
+        rhs = lhs;
+        lhs = 31;
+        op = 0x29;
+    } else if (op == 0x142 || op == 0x143 || op == 0x146) {
+        unsigned cc = op == 0x142 ? 3 : op == 0x143 ? 2 : 9;
+        if (!wide)
+            return 0;
+        out[n++] = 0x9a800000 | (rhs << 16) | (cc << 12) | (lhs << 5) | rhs;
+        *words = n;
+        return i;
+    } else if (op != 0x89 && op != 0x31 && op != 0x39) {
+        return 0;
+    }
+    unsigned args = wide | (rhs << 16) | (lhs << 5) | 11;
+    if (op == 0x89) {
+        out[n++] = wide | 0x2a0003e0 | (rhs << 16) | dst;
+    } else {
+        if (op == 0x31 || op == 0x21 || op == 9) {
+            out[n++] = (op == 0x31 ? 0x4a000000 : op == 9 ? 0x2a000000 : 0x0a000000) | args;
+            out[n++] = wide | 0x6a0b017f; // TST result
+            out[n++] = 0xd500401f; // CFINV
+            out[n++] = 0xd2800011; // AF undefined, clear like TCG
+        } else {
+            if (dec)
+                out[n++] = 0xd53b420e;
+            out[n++] = 0xca000011 | (rhs << 16) | (lhs << 5);
+            out[n++] = (op == 1 ? 0x2b000000 : 0x6b000000) | args;
+            out[n++] = 0xca0b0231;
+            if (op == 1)
+                out[n++] = 0xd500401f;
+            if (dec)
+                out[n++] = 0xba0e05c2; // RMIF X14,#28,#2 restores C
+        }
+        if (op != 0x39)
+            out[n++] = 0xaa0b03e0 | dst;
+    }
+    *words = n;
+    return i;
+}
+
+#define FIELD(member) ((offsetof(State, member) / 8) << 10)
+unsigned translate_function(const uint8_t *p, unsigned len, uint32_t *out) {
+    if (!len || len > MAX_FUNCTION)
+        return 0;
+    unsigned offsets[MAX_FUNCTION+1] = {0};
+    struct Fixup { unsigned site, target, conditional; } branches[MAX_FUNCTION];
+    unsigned count = 0, n = 0, returns = 0, end = len;
+    out[n++] = 0xa9400801;
+    out[n++] = 0xa9411003;
+    out[n++] = 0xa9432007;
+    out[n++] = 0xa9442809;
+    for (unsigned v = 0; v < 4; v++)
+        out[n++] = 0x3dc02000 | (v << 10) | v;
+    out[n++] = 0x9100000f | (offsetof(State, ram) << 10);
+    out[n++] = 0xf940000e | FIELD(nzcv);
+    out[n++] = 0xd51b420e;
+    out[n++] = 0xf940000b | FIELD(result);
+    out[n++] = 0xf9400011 | FIELD(auxiliary);
+    out[n++] = 0xd2820010; // MOV X16,#4096
+    for (unsigned i = 0; i < end;) {
+        // Reserve space for the largest expansion and the shared return.
+        if (n > FUNCTION_WORDS - 40)
+            return 0;
+        unsigned pc = i, op = p[i];
+        offsets[i] = n;
+        unsigned nop = nop_length(p+i, len-i);
+        if (op == 0x66 && len-i >= 2 && p[i+1] == 0x90)
+            nop = 2;
+        if (nop || op == 0x90) {
+            i += nop ? nop : 1;
+        } else if (op == 0xc3) {
+            returns++;
+            branches[count++] = (struct Fixup){n, len, 0};
+            out[n++] = 0x14000000;
+            i++;
+            if (end < len && end-i < 16) {
+                unsigned pad = i;
+                while (pad < end && !p[pad])
+                    pad++;
+                if (pad == end)
+                    i = end;
+            }
+        } else if (op == 0xeb || (op >= 0x72 && op <= 0x77)) {
+            if (len-i < 2)
+                return 0;
+            unsigned target = i+2 + (int8_t)p[i+1];
+            if (target >= len)
+                return 0;
+            if (target <= i) {
+                out[n++] = 0xd1000610; // SUB X16,X16,#1 without changing flags
+                out[n++] = 0xb5000070; // CBNZ X16,+3
+                out[n++] = 0x12800000; // unsupported, retry in QEMU
+                out[n++] = 0xd65f03c0;
+            }
+            branches[count++] = (struct Fixup){n, target, op != 0xeb};
+            if (op == 0xeb)
+                out[n++] = 0x14000000;
+            else
+                n = condition(out, n, op);
+            i += 2;
+        } else {
+            i = (op == 0x66 || op == 0xf3) ? function_vector(p,i,len,pc,out,&n,&end) :
+                                             function_scalar(p,i,len,pc,out,&n);
+            if (!i)
+                return 0;
+        }
+        if (i > end || (i == end && op != 0xc3 && op != 0xeb))
+            return 0;
+    }
+    if (!returns)
+        return 0;
+    offsets[len] = n;
+    for (unsigned j = 0; j < count; j++) {
+        struct Fixup b = branches[j];
+        if (!offsets[b.target])
+            return 0; // jump into an instruction
+        unsigned delta = offsets[b.target] - b.site;
+        out[b.site] |= b.conditional ? (delta & 0x7ffff) << 5 : delta & 0x3ffffff;
+    }
+    out[n++] = 0xd53b420e;
+    out[n++] = 0xf900000e | FIELD(nzcv);
+    out[n++] = 0xf900000b | FIELD(result);
+    out[n++] = 0xf9000011 | FIELD(auxiliary);
+    out[n++] = 0xa9000801;
+    out[n++] = 0xa9011003;
+    out[n++] = 0xa9032007;
+    out[n++] = 0xa9042809;
+    for (unsigned v = 0; v < 4; v++)
+        out[n++] = 0x3d802000 | (v << 10) | v;
+    out[n++] = 0x52800000;
+    out[n++] = 0xd65f03c0;
+    return n;
+}
+#undef FIELD

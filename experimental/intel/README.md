@@ -60,7 +60,7 @@ instructions. `jit/run.c` executes the resulting function via MAP_JIT.
 QEMU is a separate reference process. The Snow Leopard launcher still
 uses QEMU for all guest execution.
 
-The input is at most 128 bytes and ends with one counted loop. Optional
+The counted-loop input is at most 128 bytes and ends with one counted loop. Optional
 blocks before the loop may end with forward short JMP or Jcc. Each body accepts
 register forms of ADD, SUB, XOR, AND, OR, MOV, CMP and TEST
 on RAX, RCX, RDX, RBX, RSI, RDI, R8 and R9 and their low 32-bit counterparts.
@@ -157,7 +157,7 @@ PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin PT_JIT_CPU=apple-m1 sh test
 The script exits on the first failure. Check the final comparison counts,
 the per-guest continuation checks and the cache assertions separately.
 The Python reference and QEMU cases overlap. Do not sum them as independent
-tests. Each invocation also compares 132 cooperative continuations against
+tests. Each invocation also compares 172 cooperative continuations against
 QEMU-only controls. These use the same physical Mac for both build targets.
 
 ### How to read the measurements
@@ -197,9 +197,9 @@ the following medians of the three per-run medians, in milliseconds.
 
 ### Cooperative routine handoff
 
-`test-jit.sh` also boots a separate two-sector test guest. The guest
-sends its own code and a 376-byte frame over COM1. The frame contains
-RFLAGS, eight GPRs, three XMM registers and the 256-byte memory window.
+`test-jit.sh` also boots a separate three-sector test guest. The guest
+sends its own code and a 392-byte frame over COM1. The frame contains
+RFLAGS, eight GPRs, four XMM registers and the 256-byte memory window.
 A persistent JIT worker runs a private copy. On success the guest restores
 the returned state, skips the original routine and executes a continuation
 in QEMU. On rejection or a bounds fault the guest executes the original
@@ -209,7 +209,7 @@ and continuation frames with a second boot running entirely under QEMU.
 The four letters in each result identify the route per invocation.
 C means translation, H means cached execution, Q forces a QEMU control,
 U indicates unsupported code and F indicates a bounds fault. The guest
-resets the loop counter for each call and carries the other results forward. The worker
+resets the loop counter for each call and carries the other results forward. The counted-loop worker
 reconstructs the arithmetic flags of the final decrement from one to
 zero. DEC preserves the previous carry, while SUB clears it.
 
@@ -229,17 +229,44 @@ changes may require reviewing the fixture against newer Clang output.
 `jit/reduce.c` uses the standard first three x86-64 macOS argument
 registers RDI (array), RSI (count) and RDX (seed). Nine variants cover
 seeded and zero-seeded sums, subtraction, XOR, AND, OR, unsigned min and
-max, and multiplication. Each traverses 32 unsigned 64-bit values in
-reverse. Python independently computes the rotated return value and
-arithmetic flags. The suite checks the returned registers, XMM state,
-RFLAGS and memory against QEMU. A separate native test checks 49 signed
+max, and multiplication. The suite checks registers, XMM state, RFLAGS
+and memory against QEMU. A separate native test checks 49 signed
 products against 128-bit arithmetic and changes counters under cache reuse.
 
 Each variant runs at `-Oz` and scalar `-O2` with loop unrolling and both
-vectorizers disabled. The fixture checks Clang's output before executing
-the original bytes, including alignment padding. These are controlled
-compiler tests. General optimized code may exceed 128 bytes or use
-unsupported instructions and control flow.
+vectorizers disabled for the latter. These cases traverse 32 words in
+reverse. Python independently checks the rotated return value and final
+arithmetic flags.
+
+### Optimized leaf functions
+
+All nine variants also run at default `-O2` for Core 2. The fixture pins
+the original text by SHA-256. The AND variant needs a constant outside
+the text section. The fixture resolves one checked SIGNED1 relocation
+and includes the aligned 16-byte literal in the guest and cache image.
+This is specific to the tested object layout. Review changed compiler
+output before updating the hashes.
+
+The separate `--function` worker accepts up to 192 bytes. It decodes the
+whole image, validates short branch targets against instruction boundaries
+and emits a shared return path. It keeps one cached translation alongside
+the counted-loop cache. The worker tracks arithmetic flags across branches
+and lowers supported packed operations and shuffles to NEON. Memory reads
+stay within the same 256-byte window. A guard rejects the 4096th visit
+to a backward branch instruction. No guest registers are written back on
+a fault or rejection. The guest handles the outer call and return.
+
+The arithmetic suite compares 5,064 ADD, CMP, NEG and DEC cases against
+Python at 32 and 64 bits. It checks the result and all six arithmetic flags,
+including carry preservation across DEC.
+
+Each optimized guest runs lengths 32, 7, 31 and 1 in order. The second
+call stays in QEMU. The other three cover the main loop, a remainder
+and the small-input path. Separate direct worker tests check all 32
+lengths against Python for each variant, verify unchanged RAM and
+require a bounds fault at length 33. An extra guest runs a cached sum
+with length 33, falls back to QEMU for that call and reuses the cached
+translation for length 1. Its full four-call trace must match QEMU.
 
 This requires explicit cooperation from the test guest. The COM1 round
 trip is for checking correctness. It does not intercept Snow Leopard,

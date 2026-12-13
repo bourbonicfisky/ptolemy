@@ -11,7 +11,7 @@ org 0x7c00
     mov ss, ax
     mov sp, 0x5000
     mov bx, 0x7e00
-    mov ax, 0x0201
+    mov ax, 0x0202
     mov cx, 2
     xor dh, dh
     int 0x13
@@ -106,7 +106,8 @@ routine:
     incbin "loop.bin"
 routine_end:
     jmp resume
+times 1024-($-$$) db 0
 handoff_entry:
 %include "handoff.asm"
-times 1024-($-$$) db 0
+times 1536-($-$$) db 0
 %endif

@@ -24,9 +24,11 @@ struct Cache {
     uint8_t image[MAX_CODE];
     unsigned length, blocks;
     int first;
+    unsigned function_len;
+    uint8_t function[MAX_FUNCTION];
 };
 
-enum { ARENA_BYTES = CACHE_SLOTS * MAX_WORDS * sizeof(uint32_t) };
+enum { ARENA_BYTES = (CACHE_SLOTS * MAX_WORDS + FUNCTION_WORDS) * sizeof(uint32_t) };
 // Each prefix consumes at least two bytes, leaving >=8 for the loop.
 // LRU therefore cannot evict a slot already selected for this dispatch.
 _Static_assert(CACHE_SLOTS >= (MAX_CODE - 8) / 2 + 1, "chain exceeds cache");
@@ -82,6 +84,10 @@ static void discard(Cache *c, int id) {
 }
 
 void cache_invalidate(Cache *c, unsigned offset, unsigned length) {
+    if (length && offset < c->function_len) {
+        c->function_len = 0;
+        c->stats.invalidations++;
+    }
     if (!length || offset >= MAX_CODE)
         return;
     for (int i = 0; i < CACHE_SLOTS; ++i) {
@@ -215,4 +221,36 @@ int cache_run(Cache *c, const uint8_t *code, size_t len, State *state) {
     c->first = slots[0];
     unsigned (*run)(State *) = (void *)entry(c, c->first);
     return (int)run(state);
+}
+
+int function_run(Cache *c, const uint8_t *code, size_t len, State *s, uint64_t *flags) {
+    if (!len || len > MAX_FUNCTION)
+        return -1;
+    uint32_t *dst = entry(c, CACHE_SLOTS);
+    if (len != c->function_len || memcmp(code, c->function, len)) {
+        uint32_t words[FUNCTION_WORDS];
+        unsigned n = translate_function(code, (unsigned)len, words);
+        if (!n)
+            return -1;
+        publish(dst, words, n);
+        memcpy(c->function, code, len);
+        c->function_len = (unsigned)len;
+        c->stats.translations++;
+    } else {
+        c->stats.hits++;
+    }
+    // ARM C represents !CF. Keep the low result byte for deferred parity.
+    uint64_t f = *flags;
+    s->nzcv = ((f & 0xc0) << 24) | ((~f & 1) << 29) | ((f & 0x800) << 17);
+    s->result = !(f & 4);
+    s->auxiliary = f & 16;
+    unsigned (*run)(State *) = (void *)dst;
+    int status = (int)run(s);
+    if (!status) {
+        uint64_t v = s->nzcv;
+        *flags = (f & ~UINT64_C(0x8d5)) | ((v >> 24) & 0xc0) | ((~v >> 29) & 1) |
+                 ((v >> 17) & 0x800) | (s->auxiliary & 16) |
+                 (!__builtin_parity(s->result & 255) << 2);
+    }
+    return status;
 }

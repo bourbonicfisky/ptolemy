@@ -1,6 +1,8 @@
 """Cooperative bare-metal routine handoff. No installed disk or network."""
+import hashlib
 import os
 from pathlib import Path
+import random
 import select
 import subprocess
 import struct
@@ -8,7 +10,7 @@ import time
 
 from bench import assemble, CASES, HERE, OUTPUT
 
-FRAME = OUTPUT + 24  # RFLAGS, RSI and RDI in addition to benchmark state
+FRAME = OUTPUT + 40  # RFLAGS, RSI, RDI and XMM3 in addition to benchmark state
 RAM_OFFSET = FRAME - 256
 
 
@@ -80,16 +82,28 @@ def compile_leaf(name):
     return compile_text(source, defines, expected)
 
 
-def compile_text(source, defines, expected, scalar_o2=False):
+def compile_text(source, defines, expected, scalar_o2=False, optimized=False):
     optimization = (['-O2', '-fno-unroll-loops', '-fno-vectorize', '-fno-slp-vectorize']
-                    if scalar_o2 else ['-Oz'])
+                    if scalar_o2 else ['-O2' if optimized else '-Oz'])
     subprocess.run(['clang', '-target', 'x86_64-apple-macos10.6', '-march=core2',
                     *optimization, '-ffreestanding', '-fomit-frame-pointer',
                     *defines, '-c', HERE / source, '-o', 'leaf.o'], check=True)
     text = subprocess.check_output(['otool', '-t', 'leaf.o'], text=True)
     code = bytes.fromhex(' '.join(line.split(None, 1)[1] for line in text.splitlines()[2:]))
-    if code != bytes.fromhex(expected):
+    if (hashlib.sha256(code).digest() if optimized else code) != bytes.fromhex(expected):
         raise RuntimeError(f'unexpected {source} code generation: {code.hex()}')
+    if optimized and expected == OPTIMIZED['and']:
+        # Resolve the single Mach-O SIGNED1 relocation in SHUFPD. Place
+        # __literal16 immediately after the aligned end of __text.
+        reloc = subprocess.check_output(['otool', '-rv', 'leaf.o'], text=True)
+        literal = subprocess.check_output(['otool', '-s', '__TEXT', '__literal16', 'leaf.o'],
+                                          text=True).splitlines()[2].split()
+        if (reloc.splitlines()[-1].split() !=
+                ['00000023', 'True', 'long', 'True', 'SIGNED1', 'False', 'LCPI0_0']
+                or int(literal[0], 16) != 144 or len(literal) != 17):
+            raise RuntimeError('unexpected AND literal or relocation')
+        code = (code[:35] + struct.pack('<i', 144 - 40) + code[39:]).ljust(144, bytes(1))
+        code += bytes.fromhex(''.join(literal[1:]))
     Path('loop.bin').write_bytes(code)
     return code
 
@@ -109,56 +123,112 @@ REDUCTIONS = {
 }
 
 
-def compile_reduction(name, scalar_o2):
+# Pin the raw Clang -O2 output before running it in the fixture.
+OPTIMIZED = {
+    'and': 'df9cc1654fe152abb513a09cf123642c8732220f6cf46d6811222facde3a4e3c',
+    'sum': '04c17882bc1b279501021f79651f6b038079571e262246b96cd3fddf0db3dc81',
+    'subtract': '8adb98c9f9ebe8293c4c25ad9dbe1c114f7c6833a64b216780f50d8559c8c7e5',
+    'xor': '84acbff8843ce2f0297d5d275cb3e69f8caf506997a51b1a5c1cd83adb3fca4d',
+    'or': 'fc6fc18f27c649291e0bcceade4d1bf41141a3bd9127dc2920b0b8c5c60d97f2',
+    'min': '5a514f833c3e224b8157947e1ee7f4c01cfa345c031710476bc9e2a77d0b325e',
+    'max': '0807618762e572a428fb623f071d75846ef6e6b277e5d0288988d056a5947745',
+    'product': '3a9913ee2abcc50c1d1ec0f9cc2d8505125825299363677bb61f951067cf24e7',
+    'zero-seeded sum': '36a47cc3195f69d79a7d575baf26bdf50179287f9717cb047a6cc97dc561e01c',
+}
+
+
+def compile_reduction(name, mode):
     expression, encoding = REDUCTIONS[name]
     defines = ['-DREDUCE=' + expression]
     first = '4889d0'
     if name == 'zero-seeded sum':
         defines.append('-DZERO_SEED')
         first = '31c0'
+    if mode == "O2":
+        return compile_text("reduce.c", defines, OPTIMIZED[name], optimized=True)
+    scalar_o2 = mode == "scalar O2"
     if scalar_o2:
         first += '662e0f1f840000000000' + ('0f1f4000' if name == 'zero-seeded sum' else '0f1f00')
     back = 256 - len(bytes.fromhex(encoding)) - 5
     return compile_text('reduce.c', defines, first + encoding + f'48ffce75{back:02x}c3', scalar_o2)
 
 
-def check_reduction(name, frames):
+def reduce_reference(name, x, values):
     mask = (1 << 64) - 1
-    for initial, result in frames:
+    if name == 'zero-seeded sum':
+        x = 0
+    for value in reversed(values):
+        carry = 0
+        if name in ('sum', 'zero-seeded sum'):
+            carry = int(x + value > mask)
+            x = (x + value) & mask
+        elif name == 'subtract':
+            carry = int(x < value)
+            x = (x - value) & mask
+        elif name == 'xor':
+            x ^= value
+        elif name == 'and':
+            x &= value
+        elif name == 'or':
+            x |= value
+        elif name in ('min', 'max'):
+            carry = int(x < value)  # CMP before the conditional move
+            x = min(x, value) if name == 'min' else max(x, value)
+        elif name == 'product':
+            sign = 1 << 63
+            product = ((x ^ sign) - sign) * ((value ^ sign) - sign)
+            carry = int(not -sign <= product < sign)
+            x = product & mask
+        else:
+            raise ValueError(name)
+    return x, carry
+
+
+def check_lengths(name, code):
+    # Direct worker calls stress all tail lengths, including the small
+    # counts that bypass the main loop. Use odd factors to avoid zero products.
+    rng = random.Random(106)
+    requests = bytearray()
+    expected = []
+    for count in range(1, 34):
+        seed = rng.getrandbits(64) | 1
+        values = [rng.getrandbits(64) | int(name == 'product') for _ in range(32)]
+        state = bytearray(FRAME)
+        struct.pack_into('<Q', state, 0, 2)
+        struct.pack_into('<Q', state, 24, seed)
+        struct.pack_into('<QQ', state, 56, count, 0x6000)
+        struct.pack_into('<32Q', state, RAM_OFFSET, *values)
+        requests.extend(bytes([len(code)]) + state + code)
+        expected.append((reduce_reference(name, seed, values[:count])[0], state[RAM_OFFSET:]))
+    result = subprocess.run(['./jit', '--function'], input=requests, stdout=subprocess.PIPE,
+                            check=True, timeout=5).stdout
+    for index, (value, ram) in enumerate(expected[:-1]):
+        start = index * (FRAME + 1)
+        status = result[start:start+1]
+        frame = result[start+1:start+1+FRAME]
+        if (status != (b'H' if index else b'C') or frame[RAM_OFFSET:] != ram
+                or struct.unpack_from('<Q', frame, 8)[0] != value):
+            raise RuntimeError(f'{name}: incorrect native result for length {index+1}')
+    if result[32*(FRAME+1):] != b'F':
+        raise RuntimeError(f'{name}: expected bounds fault for length 33')
+
+
+def check_reduction(name, frames, optimized, overrun=False):
+    mask = (1 << 64) - 1
+    lengths = (32, 7, 33 if overrun else 31, 1) if optimized else (32,) * 4
+    for turn, (initial, result) in enumerate(frames):
         x = struct.unpack_from('<Q', initial, 24)[0]
         count, pointer = struct.unpack_from('<QQ', initial, 56)
-        if (count, pointer) != (32, 0x6000):
+        if (count, pointer) != (lengths[turn], 0x6000):
             raise RuntimeError('unexpected reduction arguments')
-        if name == 'zero-seeded sum':
-            x = 0
-        for value in reversed(struct.unpack_from('<32Q', initial, RAM_OFFSET)):
-            carry = 0
-            if name in ('sum', 'zero-seeded sum'):
-                carry = int(x + value > mask)
-                x = (x + value) & mask
-            elif name == 'subtract':
-                carry = int(x < value)
-                x = (x - value) & mask
-            elif name == 'xor':
-                x ^= value
-            elif name == 'and':
-                x &= value
-            elif name == 'or':
-                x |= value
-            elif name in ('min', 'max'):
-                carry = int(x < value)  # CMP before the conditional move
-                x = min(x, value) if name == 'min' else max(x, value)
-            elif name == 'product':
-                sign = 1 << 63
-                product = ((x ^ sign) - sign) * ((value ^ sign) - sign)
-                carry = int(not -sign <= product < sign)
-                x = product & mask
-            else:
-                raise ValueError(name)
+        values = struct.unpack_from('<32Q', initial, RAM_OFFSET)[:count]
+        if count == 33:
+            values += (123,)  # handoff.asm sentinel in QEMU RAM at 0x6100
+        x, carry = reduce_reference(name, x, values)
         flags, rax = struct.unpack_from('<QQ', result)
-        if rax != ((x << 7) & mask | x >> 57) or flags & 0x8d5 != 0x44 | carry:
+        if rax != ((x << 7) & mask | x >> 57) or (not optimized and flags & 0x8d5 != 0x44 | carry):
             raise RuntimeError(f'{name}: incorrect return value or flags')
-        if struct.unpack_from('<QQ', result, 56) != (0, pointer):
+        if not optimized and struct.unpack_from('<QQ', result, 56) != (0, pointer):
             raise RuntimeError(f'{name}: incorrect final RSI or RDI')
 
 
@@ -191,7 +261,7 @@ def exercise(name, code, options, expected):
     with Path('swap.img').open('ab') as image:
         image.truncate(1024 * 1024)
     control, _ = boot(code)
-    with subprocess.Popen(['./jit', '--handoff'], stdin=subprocess.PIPE,
+    with subprocess.Popen(['./jit', '--function' if '-DOPTIMIZED' in options else '--handoff'], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, bufsize=0) as worker:
         try:
             resumed, routes = boot(code, worker)
@@ -238,13 +308,25 @@ def main():
             check_leaf(resumed, name)
         history += routes
 
-    for mode in ('Oz', 'scalar O2'):
-        for name in REDUCTIONS:
-            code = compile_reduction(name, mode == 'scalar O2')
-            frames, routes = exercise(f'{mode} {name}', code, ['-DLEAF', '-DREDUCE'], 'CQHH')
-            check_reduction(name, frames)
+    for mode in ('O2', 'Oz', 'scalar O2'):
+        optimized = mode == 'O2'
+        options = ['-DLEAF', '-DREDUCE'] + (['-DOPTIMIZED'] if optimized else [])
+        for name in (OPTIMIZED if optimized else REDUCTIONS):
+            code = compile_reduction(name, mode)
+            if optimized:
+                check_lengths(name, code)
+            frames, routes = exercise(f'{mode} {name}', code, options, 'CQHH')
+            check_reduction(name, frames, optimized)
             history += routes
 
+    # Reuse a compiled vector function after a cached load crossed the window.
+    code = compile_reduction('sum', 'O2')
+    frames, routes = exercise('O2 vector recovery', code,
+                              ['-DLEAF', '-DREDUCE', '-DOPTIMIZED', '-DOVERRUN'], 'CQFH')
+    check_reduction('sum', frames, True, overrun=True)
+    history += routes
+
+    print(f'PASS: {32*len(OPTIMIZED)} optimized results against Python, {len(OPTIMIZED)} bounds faults')
     print(f'PASS: {len(history)} continuations, {history.count("C")} compiled, '
           f'{history.count("H")} cached, {history.count("Q")} controls, '
           f'{history.count("F") + history.count("U")} fallbacks')

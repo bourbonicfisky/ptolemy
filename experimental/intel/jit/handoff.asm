@@ -1,8 +1,8 @@
 ; Included by guest.asm after long mode entry. This fixture cooperates with
 ; the host over COM1. The real installer and installed guest are never used.
 default abs
-%define frame 0x5f88
-%define frame_size 376
+%define frame 0x5f78
+%define frame_size 392
     mov esp, 0x5000
     mov dx, 0x3fb
     mov al, 3
@@ -30,8 +30,19 @@ default abs
     mov qword [frame+48], 31
     mov qword [0x6100], 123 ; valid guest RAM outside JIT window
     mov r10d, 4
+%ifdef OPTIMIZED
+    jmp request
+%ifdef OVERRUN
+counts: db 1,33,7,32
+%else
+counts: db 1,31,7,32
+%endif
+%endif
 request:
-%ifdef REDUCE
+%ifdef OPTIMIZED
+    movzx eax, byte [counts+r10-1]
+    mov [frame+56], rax
+%elifdef REDUCE
     mov qword [frame+56], 32
 %elifdef FOLD
     mov qword [frame+16], 32
@@ -75,6 +86,7 @@ restore:
     movdqu xmm0, [rsp]
     movdqu xmm1, [rsp+16]
     movdqu xmm2, [rsp+32]
+    movdqu xmm3, [rsp+48]
     ; Select the continuation without disturbing guest arithmetic flags.
     mov r11, rcx
     mov ecx, ebp
@@ -99,6 +111,7 @@ resume:
     movdqu [rsp], xmm0
     movdqu [rsp+16], xmm1
     movdqu [rsp+32], xmm2
+    movdqu [rsp+48], xmm3
     push rdi
     push rsi
     push r9

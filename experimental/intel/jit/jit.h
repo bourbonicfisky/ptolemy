@@ -6,9 +6,10 @@ enum { MAX_CODE = 128, RAM_SIZE = 256, MAX_WORDS = 7 * MAX_CODE + 24 };
 
 typedef struct {
     uint64_t gpr[16];
-    uint8_t xmm[3][16];
+    uint8_t xmm[4][16];
     uint8_t ram[RAM_SIZE];
     uint64_t carry;
+    uint64_t nzcv, result, auxiliary;
 } State;
 
 // Supported Clang leaf epilogue: DEC RCX/RSI / JNZ rel8 / RET.
@@ -46,3 +47,8 @@ Stats cache_stats(const Cache *);
 void cache_invalidate(Cache *, unsigned offset, unsigned length);
 // -1 on invalid input, 0 on success, positive faulting byte offset + 1.
 int cache_run(Cache *, const uint8_t *, size_t, State *);
+
+// Whole leaf functions have a separate cache entry and a bounded back-edge budget.
+enum { MAX_FUNCTION = 192, FUNCTION_WORDS = 16 * MAX_FUNCTION + 40 };
+unsigned translate_function(const uint8_t *, unsigned, uint32_t *);
+int function_run(Cache *, const uint8_t *, size_t, State *, uint64_t *flags);
