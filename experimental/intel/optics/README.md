@@ -108,8 +108,11 @@ python3 -B test-optics-pci.py "$PT_OPTICS_QEMU" --primary
 python3 -B test-optics-pci.py "$PT_OPTICS_QEMU" --check-permissions
 ```
 
-The first test submits the R300 workload through RV530 page tables
-and checks every pixel. The second checks panel power transitions,
+The first test uploads an RV530 fragment program and FP32 constants
+through the indexed vector ports. It draws two overlapping triangles,
+changes the constant between draws and samples two adjacent texels
+using an installer fragment shader on a third triangle. The reference
+checks every pixel. The second checks panel power transitions,
 1024×768 scanout, virtual raster timing, vertical blank interrupt
 delivery and acknowledgement, a framebuffer flip and a clipped ARGB
 cursor blended over blue. The third test denies read access to the ring
@@ -136,7 +139,7 @@ python3 optics/check-boot.py --primary "$LOGDIR/primary.log"
 The secondary configuration retains standard VGA. PT_RV_BOOT redirects
 the EFI framebuffer to slot 3 and supplies a preferred 1024×768 EDID.
 The primary check requires an attached AppleDisplay, matching firmware
-and kernel framebuffer addresses, ring activity and WindowServer with
+and kernel framebuffer addresses, PLL readbacks, a completed draw and WindowServer with
 fontd in the last sample. ReportCrash can run during normal installation.
 A Darwin mount alone says nothing about the GUI.
 
@@ -149,10 +152,11 @@ mode selection. The previous 27 MHz defaults prevented the driver from
 using the 65 MHz display mode. With 486 and 405 MHz clocks the retail
 installer gets past menu bar creation and submits draws to 1024-wide
 targets. RV530 uses unbiased scissor coordinates. The previous R300
-offset of 1440 discarded the entire rectangle. The next failure is
-fragment program decoding during an indirect command buffer. The PCI
-probe still uses synthetic R300 shader instructions and cannot validate
-the guest's R500 programs.
+offset of 1440 discarded the entire rectangle. The RV530
+path translates a small subset of fragment output and unscaled texture
+operations to the shared shader decoder. The test in test-r500.c covers
+an installer texture program, its CPU result and MSL source generation.
+Hardware execution needs a separate Metal test.
 
 ### Guest rendering checks
 

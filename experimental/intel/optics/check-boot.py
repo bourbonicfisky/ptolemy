@@ -68,6 +68,8 @@ def check(log, primary=False):
         raise ValueError('No packet execution with writeback')
     if any(r.get(k) != '0' for r in reports for k in ('refused', 'faults', 'failed')):
         raise ValueError('Optics reported command or translation failure')
+    if primary and not any(int(r.get('draws', 0)) for r in reports):
+        raise ValueError('No completed primary display draw')
     return 'getPixelInformation() result:' not in log and 'set_display_mode_and_vram failed' not in log
 
 

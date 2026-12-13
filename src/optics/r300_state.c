@@ -10,7 +10,9 @@ enum {
 };
 struct OpticsR300State {
     uint32_t reg[REG_WORDS], pvs[PVS_WORDS], upload;
-    uint8_t upload_valid;
+    uint8_t upload_valid, r500, constant_port, bad_index;
+    uint32_t vector_word, code[512][6], constants[256 * 4];
+    uint8_t written[512];
     uint64_t us_generation, pvs_generation;
 };
 static _Atomic uint64_t
@@ -68,6 +70,90 @@ OpticsStateResult optics_r300_write(OpticsR300State *s, uint32_t a, uint32_t v) 
     if (a == 0x22d0 || a == 0x22d8 || a == 0x22dc)
         s->pvs_generation = ++generations;
     s->reg[a / 4] = v;
+    return OPTICS_STATE_OK;
+}
+/* The same register range holds R300 texture instructions. Only the
+ * RV530 frontend dispatches here. Never wrap an out-of-range upload. */
+OpticsStateResult optics_r500_write(OpticsR300State *s, uint32_t a, uint32_t v) {
+    if (!s)
+        return OPTICS_STATE_RANGE;
+    if (!s->r500) {
+        s->r500 = 1;
+        s->us_generation = ++generations;
+    }
+    if (a == 0x4250) {
+        s->constant_port = (v >> 16) & 1;
+        s->bad_index = (v & ~(s->constant_port ? 0x100ffu : 0x1ffu)) != 0;
+        s->vector_word = (v & 511) * (s->constant_port ? 4 : 6);
+        return s->bad_index ? OPTICS_STATE_RANGE : OPTICS_STATE_OK;
+    }
+    if (a != 0x4254)
+        return optics_r300_write(s, a, v);
+    unsigned w = s->vector_word;
+    if (s->bad_index || w >= (s->constant_port ? 256 * 4 : 512 * 6))
+        return OPTICS_STATE_RANGE;
+    if (s->constant_port)
+        s->constants[w] = v;
+    else {
+        if (!(w % 6))
+            s->written[w / 6] = 0;
+        s->code[w / 6][w % 6] = v;
+        s->written[w / 6]++;
+        s->us_generation = ++generations;
+    }
+    s->vector_word++;
+    return OPTICS_STATE_OK;
+}
+uint32_t optics_r500_constant(const OpticsR300State *s, unsigned word) {
+    return s && word < 256 * 4 ? s->constants[word] : 0;
+}
+
+/* Lower the single-target MOV subset of R500 MAD (A * 1 + 0) to
+ * the shared shader decoder. Optional 2D LD replaces RGB, preserving
+ * alpha. Unscaled coordinates need a reciprocal-size MAD before LD.
+ * Temp and constant 31 are private to this lowering. */
+static OpticsStateResult r500_program(const OpticsR300State *s, OpticsR300Program *out) {
+    uint32_t addr = s->reg[0x4630 / 4];
+    unsigned first = addr & 65535, end = addr >> 16;
+    if (end >= 512 || first > end || end - first > 1 || s->reg[0x4638 / 4])
+        return OPTICS_STATE_UNSUPPORTED;
+    if (s->written[first] != 6 || s->written[end] != 6)
+        return OPTICS_STATE_UNKNOWN;
+    const uint32_t *alu = s->code[end];
+    unsigned rgb = alu[1] & 511, alpha = alu[2] & 511;
+    /* Only source zero is read. The other address slots can name either
+     * constants or temporaries, since B and C select literal 1 and 0. */
+    if ((alu[0] & ~4u) != 0x78101 || ((alu[1] | alu[2]) & (1 << 9)) ||
+        alu[3] != 0xdb0220 ||
+        (alu[4] != 0xc0c000 && alu[4] != 0xc18000) || alu[5] != 0x20490000 ||
+        (rgb & 255) >= 31 || (alpha & 255) >= 31)
+        return OPTICS_STATE_UNSUPPORTED;
+    uint32_t *w = out->words;
+    unsigned n = 1;
+    w[6] = 1u << 22; /* final node writes colour */
+    if (first != end) {
+        const uint32_t *tex = s->code[first];
+        unsigned src = tex[2] & 127, dst = tex[2] >> 16 & 127;
+        if ((tex[0] & ~4u) != 0x3803 || (tex[1] & ~0x06000000u) != 0x08400000 ||
+            (tex[2] & ~0x007f007fu) != 0xe4000400 || tex[3] || tex[4] || tex[5] ||
+            src >= 31 || dst != rgb || (alpha == dst && alu[4] != 0xc18000))
+            return OPTICS_STATE_UNSUPPORTED;
+        n = 2;
+        w[0] = 1; /* ALU then TEX + ALU */
+        w[1] = 31;
+        w[2] = 1 << 6;
+        w[6] |= 1;
+        w[7] = (1 << 15) | (dst << 6) | 31;
+        w[8] = src | (63 << 6) | (31 << 18) | (7 << 23);
+        w[10] = (31 << 18) | (1 << 23);
+        w[12] = (4 << 7) | (20 << 14);
+        w[14] = 17 | (17 << 7) | (16 << 14);
+    }
+    w[7 + n] = (7 << 26) | (rgb & 31) | ((rgb & 256) >> 3);
+    w[7 + 2 * n] = (1 << 24) | (alpha & 31) | ((alpha & 256) >> 3);
+    w[7 + 3 * n] = (21 << 7) | (20 << 14);
+    w[7 + 4 * n] = (alu[4] == 0xc18000 ? 17 : 9) | (17 << 7) | (16 << 14);
+    out->count = 8 + 4 * n;
     return OPTICS_STATE_OK;
 }
 /* Applies a type-3 3D packet to the R300 state: register writes, vertex and index buffers, draws and the state
@@ -159,6 +245,8 @@ OpticsStateResult optics_r300_program(const OpticsR300State *s, PtR2ShaderStage 
         return OPTICS_STATE_RANGE;
     memset(out, 0, sizeof *out);
     if (stage == PT_R2_SHADER_US) {
+        if (s->r500)
+            return r500_program(s, out);
         uint32_t co = s->reg[0x4608 / 4];
         OpticsStateResult r;
         unsigned first = co & 63, count = ((co >> 6) & 63) + 1, tex = (co >> 13) & 31, nt = ((co >> 18) & 31) + 1;

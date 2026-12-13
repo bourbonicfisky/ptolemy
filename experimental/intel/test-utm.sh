@@ -23,6 +23,11 @@ if [ -n "${PT_OPTICS_QEMU:-}" ]; then
 fi
 clang -O2 -Wall -Werror -Wno-unused-function optics/test-efi-x1600.c -o "$tmp/test-efi-x1600"
 "$tmp/test-efi-x1600"
+op=../../src/optics
+clang -O2 -Wall -Werror -I"$op" -I../../include optics/test-r500.c "$op/r300_state.c" \
+    "$op/foundation/pm4.c" "$op/foundation/shader_decode.c" "$op/foundation/shader_eval.c" \
+    "$op/foundation/shader_msl.c" -o "$tmp/test-r500"
+"$tmp/test-r500"
 clang -arch x86_64 -mmacosx-version-min=10.6 -nostdlib -Wl,-e,_start -Wl,-no_pie \
     -Wall -Werror -O2 -lSystem -framework Cocoa -framework OpenGL -lobjc \
     guest-gpu.m guest-start.s -o "$tmp/guest-gpu"

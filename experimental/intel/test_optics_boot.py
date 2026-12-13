@@ -21,7 +21,7 @@ pt-x1600 101 R 000c 4 00000460
 pt-x1600 102 W 0008 1 00000004
 pt-x1600 103 R 000c 4 000003a0
 pt-x1600 747 W 0714 4 00000008
-pt-ring packets=6 writes=3 draws=0 blits=0 refused=0 faults=0 last=00000000 opcode=0 failed=0
+pt-ring packets=6 writes=3 draws=1 blits=0 refused=0 faults=0 last=00000000 opcode=0 failed=0
 Startup processes observed: LCA, ReportCrash, WindowServer
 Startup processes observed: LCA, WindowServer, fontd
 PASS: Darwin mounted disk0s3 and started launchd.
@@ -35,6 +35,12 @@ class OpticsBootTests(unittest.TestCase):
         self.assertTrue(check(other))
         with self.assertRaisesRegex(ValueError, 'framebuffer mismatch'):
             check(other, True)
+
+    def test_primary_requires_draw(self):
+        idle = BOOT.replace('draws=1', 'draws=0')
+        self.assertTrue(check(idle))
+        with self.assertRaisesRegex(ValueError, 'No completed'):
+            check(idle, True)
 
     def test_initial_clocks(self):
         for old, new in [('00000460', '00000000'), ('000003a0', '00000000'),

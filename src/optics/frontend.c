@@ -2014,7 +2014,9 @@ static void reg_write(PtRadeon *d, uint32_t a, uint32_t v, int from_cp) {
                     d->zpass_query = 1;
             } else if (a == ZB_ZPASS_ADDR)
                 zpass_end(d, v);
-            if (d->r300)
+            if (d->r300 && rd32le(d->pci) == 0x71c51002)
+                (void)optics_r500_write(d->r300, a, v);
+            else if (d->r300)
                 (void)optics_r300_write(d->r300, a, v);
             if (d->r100)
                 optics_r100_write(d->r100, a, v); /* the TCL ports under the R200's indices */
@@ -2973,6 +2975,8 @@ static int run_draw(PtRadeon *d, uint8_t opcode, const uint32_t *payload, uint32
                     fprintf(f, " | t%u off %08x f0 %08x f1 %08x f2 %08x", u, d->reg[(0x4540 + 4 * u) / 4],
                             d->reg[(0x4480 + 4 * u) / 4], d->reg[(0x44c0 + 4 * u) / 4], d->reg[(0x4500 + 4 * u) / 4]);
             fputc('\n', f);
+            if (!done && r500)
+                fflush(f); /* Preserve the failing upload even if the guest stops submitting. */
             static unsigned dumped[2]; /* the R200 state of the first 64 refused and 64 executed draws, non-zero registers */
             static const uint32_t span[][2] = {{0x1c00, 0x1e00}, {0x2000, 0x2400}, {0x2c00, 0x2e00}, {0x2f00, 0x3000}, {0x3200, 0x3300}};
             static long match[3] = {-1, 0, 0}; /* OPTICS_REG_LOG_MATCH=ADDR:MASK:VALUE (development): only such draws */

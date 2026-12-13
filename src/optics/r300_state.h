@@ -29,6 +29,9 @@ OpticsR300State *optics_r300_state_create(int virtual_zero_reset);
 void optics_r300_state_destroy(OpticsR300State *);
 void optics_r300_state_reset(OpticsR300State *);
 OpticsStateResult optics_r300_write(OpticsR300State *, uint32_t address, uint32_t);
+/* RV530 indexed fragment code and FP32 constants. */
+OpticsStateResult optics_r500_write(OpticsR300State *, uint32_t address, uint32_t);
+uint32_t optics_r500_constant(const OpticsR300State *, unsigned word);
 /* Pure register packets are validated in FULL before state changes. External
  * effects return without mutating the packet's prefix. Caller owns its atomic
  * admission/ordering. Unknown packet3 is never silently ignored. */

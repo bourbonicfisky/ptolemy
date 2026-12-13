@@ -384,8 +384,11 @@ static const PtR2ShaderIR *program(const struct OpticsR300State *st, PtR2ShaderS
         hit = last[k];
     else {
         static OpticsR300Program p;
-        if (optics_r300_program(st, stage, &p) != OPTICS_STATE_OK) {
-            refuse(reason, k ? "PVS program state incomplete" : "US program state incomplete");
+        OpticsStateResult state = optics_r300_program(st, stage, &p);
+        if (state != OPTICS_STATE_OK) {
+            refuse(reason, k ? "PVS program state incomplete" :
+                   state == OPTICS_STATE_UNSUPPORTED ? "unsupported US instruction or code range" :
+                   "US program state incomplete");
             return NULL;
         }
         /* US_CODE_OFFSET's ALU_OFFSET (5:0) and TEX_OFFSET (17:13) only place the program in the US instruction
@@ -1264,6 +1267,16 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
         }
     }
     for (unsigned i = 0, n = (R(RS_INST_COUNT) & 15) + 1; i < n; i++) {
+        if (r500) {
+            uint32_t in = R(0x4320 + 4 * i), ip = R(0x4074 + 4 * (in & 15));
+            if (in & 16)
+                for (unsigned c = 0; c < 4; c++) {
+                    unsigned q = ip >> (6 * c) & 63;
+                    if (q < 62 && q + 1 > reach)
+                        reach = q + 1;
+                }
+            continue;
+        }
         uint32_t in = R(RS_INST_0 + 4 * i), ip = R(RS_IP_0 + 4 * (in & 7));
         if (in >> 3 & 1)
             for (unsigned c = 0; c < 4; c++)
@@ -1294,20 +1307,31 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
     /* RS: instruction i routes a texture interpolator and/or a colour interpolator into US temporaries. */
     unsigned ninst = (R(RS_INST_COUNT) & 15) + 1;
     for (unsigned i = 0; i < ninst; i++) {
-        uint32_t inst = R(RS_INST_0 + 4 * i);
+        uint32_t inst = R((r500 ? 0x4320 : RS_INST_0) + 4 * i);
         for (int tex = 1; tex >= 0; tex--) {
             int write = tex ? inst >> 3 & 1 : inst >> 14 & 1;
             unsigned ip = tex ? inst & 7 : inst >> 11 & 7, addr = tex ? inst >> 6 & 31 : inst >> 17 & 31;
+            if (r500) {
+                write = tex ? inst >> 4 & 1 : inst >> 16 & 3;
+                ip = tex ? inst & 15 : inst >> 12 & 15;
+                addr = (inst >> (tex ? 5 : 18)) & 127;
+                if (write && (write != 1 || addr >= 31))
+                    return refuse(reason, "unsupported RV530 interpolator destination");
+            }
             if (!write)
                 continue;
             if (d->varyings == OPTICS_DRAW_VARYINGS)
                 return refuse(reason, "more than 8 rasterized varyings");
-            uint32_t ipv = R(RS_IP_0 + 4 * ip);
+            uint32_t ipv = R((r500 ? 0x4074 : RS_IP_0) + 4 * ip);
             unsigned k = d->varyings;
             if (tex) {
                 unsigned ptr = ipv & 63, out = ~0u;
                 for (unsigned c = 0; c < 4; c++) {
                     unsigned sel = ipv >> (13 + 3 * c) & 7;
+                    if (r500) {
+                        ptr = ipv >> (6 * c) & 63;
+                        sel = ptr >= 62 ? ptr - 58 : 0;
+                    }
                     if (sel < 4 && ptr + sel >= nscal) {
                         /* Unverified: a component past the VAP output reads as GL's default texture coordinate (0,0,0,1).
                          * Some of Halo's fragment programs read texture coordinates 5 and 6 that the vertex program
@@ -1335,6 +1359,8 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
                 }
                 d->pvs_output[k] = (uint8_t)out;
             } else {
+                if (r500)
+                    ipv >>= 18;
                 unsigned cp = ipv >> 6 & 7, fmt = ipv >> 9 & 15;
                 static const int8_t table[16][4] = {{0, 1, 2, 3}, {0, 1, 2, 4}, {0, 1, 2, 5}, {0},
                                                     {4, 4, 4, 3}, {4, 4, 4, 4}, {4, 4, 4, 5}, {0},
@@ -1400,14 +1426,14 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
      * driver leaves it 0; Leopard's window server runs at instruction 128 with its constants at 128. tu-turu-tutu */
     for (unsigned i = 0, base = R(0x22d4) & 255; i < (pvs_constants ? pvs_constants : 1); i++) {
         uint32_t w[4] = {0};
-        if (optics_r300_pvs_vector(st, 512 + base + i, w) != OPTICS_STATE_OK)
+        if (optics_r300_pvs_vector(st, (r500 ? 1024 : 512) + base + i, w) != OPTICS_STATE_OK)
             memset(w, 0, sizeof w);
         for (int c = 0; c < 4; c++)
             d->pvs_constant[i][c] = f32(w[c]);
     }
     for (unsigned i = 0; i < 32; i++)
         for (int c = 0; c < 4; c++)
-            d->us_constant[i][c] = f24(R(US_ALU_CONST_0 + 16 * i + 4 * c));
+            d->us_constant[i][c] = r500 ? f32(optics_r500_constant(st, 4 * i + c)) : f24(R(US_ALU_CONST_0 + 16 * i + 4 * c));
     /* Textures used by the fragment program */
     uint32_t enabled = R(TX_ENABLE);
     for (unsigned u = 0; u < OPTICS_DRAW_TEXTURES; u++) {
@@ -1432,6 +1458,12 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
                  off = R(TX_OFFSET_0 + 4 * u), flt = R(TX_FILTER0_0 + 4 * u);
         t->width = (f0t & 0x7ff) + 1;
         t->height = (f0t >> 11 & 0x7ff) + 1;
+        if (r500) {
+            /* r500_program lowers one unscaled 2D lookup on unit zero. */
+            d->us_constant[31][0] = 1.0f / t->width;
+            d->us_constant[31][1] = 1.0f / t->height;
+            d->us_constant[31][2] = d->us_constant[31][3] = 1.0f;
+        }
         t->pitch = f0t >> 31 ? (f2t & 0x3fff) + 1 : t->width;
         t->format = f1t & 31;
         t->offset = off & ~31u;

@@ -21,6 +21,22 @@ packet:
     reg 0x2150, 3|(1<<13)
     reg 0x21e0, 0xf688
     reg 0x2090, 1
+%ifdef X1600
+    ; RV530 OUT writes C0.rgba * 1 + 0. Indexed uploads advance per word.
+    reg 0x4630, 0
+    reg 0x4250, 0
+    reg 0x4254, 0x00078105
+    reg 0x4254, 0x00000100
+    reg 0x4254, 0x00000100
+    reg 0x4254, 0x00db0220
+    reg 0x4254, 0x00c0c000
+    reg 0x4254, 0x20490000
+    reg 0x4250, 0x10000
+    reg 0x4254, 0x3f800000
+    reg 0x4254, 0
+    reg 0x4254, 0
+    reg 0x4254, 0x3f800000
+%else
     reg 0x4600, 0
     reg 0x4604, 0
     reg 0x4608, 0
@@ -35,6 +51,7 @@ packet:
     reg 0x49c0, 9|(17<<7)|(16<<14)
     reg 0x4c00, 0x3f0000
     reg 0x4c0c, 0x3f0000
+%endif
     reg 0x4e0c, 15
     reg 0x4e28, fb
     reg 0x4e38, (6<<21)|640
@@ -43,14 +60,59 @@ packet:
     dd 48.0, 16.0, 0.0, 1.0
     dd 16.0, 47.0, 0.0, 1.0
     ; Overlay a quarter-opacity blue triangle, preserving destination alpha.
+%ifdef X1600
+    reg 0x4250, 0x10000
+    reg 0x4254, 0
+    reg 0x4254, 0
+    reg 0x4254, 0x3f800000
+    reg 0x4254, 0x3e800000
+%else
     reg 0x4c00, 0
     reg 0x4c08, 0x3f0000
     reg 0x4c0c, 0x3d0000
+%endif
     reg 0x4e0c, 7
     reg 0x4e04, (39<<24)|(38<<16)|1
     dd 0xc00c3500, 4|(3<<4)|(3<<16)
     dd 20.0, 20.0, 0.0, 1.0
     dd 36.0, 20.0, 0.0, 1.0
     dd 20.0, 35.0, 0.0, 1.0
+%ifdef X1600
+    ; Retail WindowServer unscaled LD + opaque OUT. Cross a texel
+    ; boundary halfway along the top edge using nearest filtering.
+    reg 0x4e0c, 15
+    reg 0x4e04, 0
+    reg 0x20b4, 8
+    reg 0x2150, 0x21030003
+    reg 0x21e0, 0xf688f688
+    reg 0x2094, 4
+    reg 0x4300, 4
+    reg 0x4320, 0x10
+    reg 0x4074, 0xc2040
+    reg 0x4104, 1
+    reg 0x4400, 0xa12
+    reg 0x4480, 0x80000803
+    reg 0x44c0, 0xaa0c
+    reg 0x4500, 3
+    reg 0x4540, 0x920000
+    reg 0x4630, 0x10000
+    reg 0x4250, 0
+    reg 0x4254, 0x3807
+    reg 0x4254, 0x0e400000
+    reg 0x4254, 0xe4000400
+    reg 0x4254, 0
+    reg 0x4254, 0
+    reg 0x4254, 0
+    reg 0x4254, 0x78105
+    reg 0x4254, 0x10040000
+    reg 0x4254, 0x10040100
+    reg 0x4254, 0xdb0220
+    reg 0x4254, 0xc18000
+    reg 0x4254, 0x20490000
+    dd 0xc0183500, 4|(3<<4)|(3<<16)
+    dd 50.0, 50.0, 0.0, 1.0, 1.5, 0.5, 0.0, 1.0
+    dd 62.0, 50.0, 0.0, 1.0, 2.5, 0.5, 0.0, 1.0
+    dd 50.0, 61.0, 0.0, 1.0, 1.5, 0.5, 0.0, 1.0
+%endif
     dd 0x15e0>>2, 0x1234abcd
 end_packet:

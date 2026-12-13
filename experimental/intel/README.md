@@ -62,7 +62,8 @@ Snow Leopard keeps the standard display by default. The optional
 [RV530 installer experiment](optics/README.md#snow-leopard-driver-target)
 can start the ATI controller, accelerator and framebuffer services. The
 primary ATI display now reaches WindowServer draw submissions. The
-R500 fragment program still stops the command stream.
+reference executor completed 12 draws and 13 blits in a retail installer
+boot before an unsupported R500 program stopped the command stream.
 Guest hardware OpenGL, Quartz Extreme and Core Image remain unverified.
 
 The [web proxy and graphics bridge tests](EFI-TEST.md#public-web-access-through-the-host)

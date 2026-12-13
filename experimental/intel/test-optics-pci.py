@@ -13,17 +13,20 @@ here = Path(__file__).resolve().parent
 Monitor = runpy.run_path(str(here / 'kernel-probe.py'))['Monitor']
 
 
-def expected(primary=False):
+def expected(primary=False, x1600=False):
     pixels = bytearray(640 * 480 * 3)
     for y in range(3, 7):
         pixels[(y*640+2)*3:(y*640+7)*3] = bytes.fromhex('1a334d') * 5
     # Geometric reference, independent of the command processor and shaders.
-    for left, width, height, color in [(16, 32, 31, 'ff0000'), (20, 16, 15, 'bf0040')]:
+    triangles = [(16, 32, 31, 'ff0000'), (20, 16, 15, 'bf0040')]
+    if x1600:
+        triangles.append((50, 12, 11, '123456'))
+    for left, width, height, color in triangles:
         for y in range(height):
             for x in range(width):
                 if (x + .5)/width + (y + .5)/height < 1:
                     offset = 3*((y+left)*640 + x+left)
-                    pixels[offset:offset+3] = bytes.fromhex(color)
+                    pixels[offset:offset+3] = bytes.fromhex('abcdef' if left == 50 and x >= 6 else color)
     if primary:
         # The new surface has a half-green cursor over blue at the origin.
         pixels = bytearray(3 * 1024 * 768)
@@ -90,7 +93,7 @@ def run(work, exe, data, metal=False, x1600=False, primary=False, deny=None):
                     raise RuntimeError(f'Incorrect PCI mapping: {bars}')
                 dump = work / f'boot-{boot}.ppm'
                 monitor.command('screendump', filename=str(dump))
-                if dump.read_bytes() != expected(primary):
+                if dump.read_bytes() != expected(primary, x1600):
                     raise RuntimeError(f'QEMU scanout mismatch on boot {boot}')
                 print(f'PASS: PCI boot {boot}, {device}, BAR0/2, INTx handler, DMA gating, fence, {786432 if primary else 307200} RGB pixels')
             monitor.command('quit')
