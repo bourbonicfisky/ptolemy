@@ -150,7 +150,10 @@ request:
     mov esi, frame
     mov ecx, frame_size
     call send
-%ifndef DYNAMIC
+%ifdef REUSE
+    call publish_code
+    times 9 nop ; keep stack_return identical to full publication
+%elifndef DYNAMIC
 %ifdef DISPATCH
     mov rsi, r13
     movzx ecx, byte [r12+10]

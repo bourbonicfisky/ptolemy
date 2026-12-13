@@ -378,10 +378,31 @@ static void publish_hub(Cache *c, unsigned mask, int returning) {
     publish(hub, words, n);
 }
 
+static int execute_linked(Cache *c, unsigned id, State *s, uint64_t *flags) {
+    State copy = *s;
+    copy.code_pc = c->functions[id].pc;
+    int status = execute(c, id, &copy, flags);
+    if (!status)
+        *s = copy;
+    return status;
+}
+
+// Only a complete, validated directory may be reused. Every replacement,
+// eviction and overlapping invalidation clears the active mask.
+int linked_resume(Cache *c, uint64_t pc, State *s, uint64_t *flags) {
+    for (unsigned id = 0; id < FUNCTION_SLOTS; id++) {
+        if ((c->linked_mask & (1u << id)) && c->functions[id].pc == pc) {
+            c->stats.hits++;
+            return execute_linked(c, id, s, flags);
+        }
+    }
+    return -1;
+}
+
 int linked_run(Cache *c, const Image *images, unsigned count, uint64_t pc,
                State *s, uint64_t *flags) {
     if (!count || count > FUNCTION_SLOTS)
-        return -1;
+        goto reject;
     unsigned mask = 0;
     int first = -1;
     for (unsigned i = 0; i < count; i++) {
@@ -390,29 +411,28 @@ int linked_run(Cache *c, const Image *images, unsigned count, uint64_t pc,
             uint64_t other = images[j].pc;
             if (img->pc >= other ? img->pc - other < images[j].len :
                                    other - img->pc < img->len)
-                return -1;
+                goto reject;
         }
         // At most FUNCTION_SLOTS distinct PCs. LRU protects every slot
         // already touched in this request from subsequent evictions.
         int id = prepare(c, img->pc, img->code, img->len, LINKED_IMAGE);
         if (id < 0)
-            return -1;
+            goto reject;
         mask |= 1u << id;
         if (img->pc == pc)
             first = id;
     }
     if (first < 0)
-        return -1;
+        goto reject;
     if (mask != c->linked_mask) {
         publish_hub(c, mask, 0);
         publish_hub(c, mask, 1);
         c->linked_mask = mask;
         c->stats.links++;
     }
-    State copy = *s;
-    copy.code_pc = pc;
-    int status = execute(c, (unsigned)first, &copy, flags);
-    if (!status)
-        *s = copy;
-    return status;
+    return execute_linked(c, (unsigned)first, s, flags);
+
+reject:
+    c->linked_mask = 0;
+    return -1;
 }

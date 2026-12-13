@@ -157,7 +157,7 @@ PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin PT_JIT_CPU=apple-m1 sh test
 The script exits on the first failure. Check the final comparison counts,
 the per-guest continuation checks and the cache assertions separately.
 The Python reference and QEMU cases overlap. Do not sum them as independent
-tests. Each invocation also compares 480 cooperative continuations against
+tests. Each invocation also compares 541 cooperative continuations against
 QEMU-only controls. These use the same physical Mac for both build targets.
 
 ### How to read the measurements
@@ -304,7 +304,8 @@ range invalidation, the final byte of the address space and wrapping images.
 
 The opt-in `--stack` worker extends the addressed request format with
 RBP after RDI. Both ends use a 400-byte frame and 144-byte register
-section in this mode and in `--linked`. Other workers retain their existing layouts.
+section in this mode, `--linked` and `--linked-resident`. Other workers
+retain their existing layouts.
 Stack mode accepts
 direct near CALL rel32, indirect CALL and JMP within one 192-byte image, RET and 64-bit register
 PUSH/POP for the original eight GPRs plus RBP. Each call consumes one unit of the
@@ -362,7 +363,8 @@ record. All images must translate before execution. A missing destination
 or unsupported replacement sends the entire invocation back to QEMU.
 
 Each image has its own cache slot. Direct rel32 calls, indirect calls and
-indirect tail jumps can cross images at a registered entry. The generated
+indirect tail jumps can cross images at a registered entry. A rel32 call
+known to leave the image skips the local indirect target scan. The generated
 ARM64 dispatcher compares full guest addresses and branches directly to
 the body, preserving live registers, stack tags, flags and the shared
 execution budget. A separate return dispatcher accepts only decoded CALL
@@ -377,11 +379,33 @@ guest ROL that requires fallback, then restores and reuses native code.
 Worker tests cover both rel32 limits, 380 continuation sites across four
 images and 15 malformed requests.
 
-The warm CALL timing compares the same 18 guest bytes as one image and
-as two. It reports median nanoseconds per invocation across 31 samples
-of 10,000 calls. It includes cache validation and private state copies.
-It excludes compilation, serial traffic and QEMU. The test checks equal
-final states and that neither path retranslates or relinks during timing.
+### Resident linked functions
+
+`--linked-resident` uses the linked request format. A nonzero image
+count publishes a complete directory. A zero count reuses the active
+directory with just the 64-bit PC and 400-byte frame following the usual
+wire layout (PC, count, frame). Reuse skips byte comparisons. The caller
+must republish when code or visibility changes. A rejected replacement,
+eviction or overlapping invalidation disables reuse until the next
+successful registration. Unknown entries fall back. The original
+`--linked` worker still requires code on every request.
+
+The cooperative fixture copies from immutable source images. It sends
+a one-byte length and code over COM1, using length zero when the guest
+PC, source offset and length match the prior turn. The harness tracks
+published guest code separately from the worker directory because a
+QEMU-only turn can change the code. It checks the resulting frames against
+a QEMU-only boot. Only code traffic shrinks here. The guest still sends
+the full input frame and continuation. A separate Python model checks
+2,048 requests with changing targets, missing entries, rejected code
+and memory faults.
+
+The warm CALL timing compares the same 18 guest bytes as one image,
+two revalidated images and two resident images. It reports median
+nanoseconds per invocation across 31 samples of 10,000 calls in rotating
+order. It includes lookup and private state copies. It excludes initial
+translation, serial traffic and QEMU. The test checks equal final states
+and verifies that no path retranslates or relinks during timing.
 
 ### Stack locals
 

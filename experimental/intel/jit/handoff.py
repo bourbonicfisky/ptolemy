@@ -29,7 +29,7 @@ def read_exact(pipe, size):
     return bytes(data)
 
 
-def boot(calls, worker=None, directory=None, size=FRAME, segments=None):
+def boot(calls, worker=None, directory=None, size=FRAME, segments=None, reuse=False):
     ram_offset = size - 256
     args = ['./qemu', '-L', os.environ['QEMU_DATA'], '-machine', 'q35,accel=tcg',
             '-cpu', 'core2duo', '-m', '64', '-smp', '1', '-nodefaults',
@@ -46,6 +46,8 @@ def boot(calls, worker=None, directory=None, size=FRAME, segments=None):
             frames, routes = [], ''
             wire = len(directory or b'')
             baseline = 0
+            published = registered = None
+            code_bytes = 0
             for turn, (pc, code) in enumerate(calls):
                 if read_exact(guest.stdout, 1) != b'H':
                     raise RuntimeError('missing handshake')
@@ -55,8 +57,18 @@ def boot(calls, worker=None, directory=None, size=FRAME, segments=None):
                     if address != struct.pack('<Q', pc):
                         raise RuntimeError(f'unexpected guest PC on call {turn}')
                 state = read_exact(guest.stdout, size)
-                if directory is None and read_exact(guest.stdout, len(code)) != code:
-                    raise RuntimeError('guest routine differs from assembled code')
+                sent = len(code) if directory is None else 0
+                if reuse:
+                    sent = read_exact(guest.stdout, 1)[0]
+                    if sent and sent != len(code):
+                        raise RuntimeError('invalid guest publication length')
+                    if not sent and published != (pc, code):
+                        raise RuntimeError('guest reused missing or stale code')
+                    code_bytes += 1 + sent
+                if sent:
+                    if read_exact(guest.stdout, sent) != code:
+                        raise RuntimeError('guest routine differs from assembled code')
+                    published = (pc, code)
                 response = b'Q'
                 route = 'Q'
                 # Deliberately run the second invocation in QEMU.
@@ -66,7 +78,13 @@ def boot(calls, worker=None, directory=None, size=FRAME, segments=None):
                         # The guest supplied and verified the entire image above.
                         records = b''.join(struct.pack('<QB', pc + start, stop - start)
                                            + code[start:stop] for start, stop in segments)
-                        request = address + bytes([len(segments)]) + records + state
+                        # A QEMU-only turn can change the published bytes
+                        # without updating the worker's active directory.
+                        if reuse and registered == records:
+                            request = address + b'\x00' + state
+                        else:
+                            request = address + bytes([len(segments)]) + records + state
+                            registered = records
                     elif directory is None:
                         request = bytes([len(code)]) + request + code
                     if worker.stdin.write(request) != len(request):
@@ -88,12 +106,17 @@ def boot(calls, worker=None, directory=None, size=FRAME, segments=None):
                 # Both directions on COM1, including the handshake, PC,
                 # entry frame, reply, acknowledgement and continuation.
                 common = 2 + len(address) + len(state) + len(result)
-                wire += common + len(response) + (len(code) if directory is None else 0)
+                wire += common + len(response) + sent + int(reuse)
                 baseline += common + len(code) + 1 + (size if route in 'CH' else 0)
                 frames.append((state, result))
                 routes += route
             if guest.wait(timeout=5) != 33:
                 raise RuntimeError('guest did not finish')
+            if reuse and worker is not None:
+                full = sum(len(code) for _, code in calls)
+                if code_bytes >= full:
+                    raise RuntimeError('linked reuse failed to reduce code traffic')
+                print(f'Linked COM1 code {code_bytes} bytes with length tags vs {full} original')
             if directory is not None and worker is not None:
                 if wire >= baseline:
                     raise RuntimeError('resident trace did not reduce serial traffic')
@@ -315,11 +338,14 @@ def exercise(name, code, options, expected, directory=None, segments=None):
     if '-DSTACK' in options:
         mode = '--linked' if segments else '--stack'
     size = STACK_FRAME if '-DSTACK' in options else FRAME
-    control, _ = boot(calls, directory=directory, size=size)
+    reuse = '-DREUSE' in options
+    if reuse:
+        mode = '--linked-resident'
+    control, _ = boot(calls, directory=directory, size=size, reuse=reuse)
     with subprocess.Popen(['./jit', mode], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, bufsize=0) as worker:
         try:
-            resumed, routes = boot(calls, worker, directory, size, segments)
+            resumed, routes = boot(calls, worker, directory, size, segments, reuse)
             worker.stdin.close()
             if worker.wait(timeout=5):
                 raise RuntimeError('JIT worker failed')
@@ -525,6 +551,12 @@ def exercise_replacement():
     frames, routes = exercise('linked callee replacement', [(pc, images[i]) for i in order],
                               ['-DDISPATCH', '-DSTACK'], 'CQCHUCHCH',
                               segments=[(0, len(caller)), (16, 24)])
+    resident, extra = exercise('resident callee replacement', [(pc, images[i]) for i in order],
+                               ['-DDISPATCH', '-DSTACK', '-DREUSE'], 'CQCHUCHCH',
+                               segments=[(0, len(caller)), (16, 24)])
+    if resident != frames:
+        raise RuntimeError('code reuse changed replacement results')
+    routes += extra
     mask = (1 << 64) - 1
     for i, (initial, result) in zip(order, frames):
         arg = struct.unpack_from('<Q', initial, 64)[0]
@@ -576,9 +608,10 @@ def exercise_callbacks():
             # Split at the two Clang entry points, excluding alignment NOPs.
             caller_end = code.index(b'\xff\xe6') + 2 if kind == 'TAIL_CALL' else code.index(b'\xc3') + 1
             parts = [(0, caller_end), (first, first + (13 if fp else 8)), (first+16, len(code))]
-            for segments in (None, parts):
-                name = ('split ' if segments else '') + label
-                frames, routes = exercise(name, [(pc, code)] * len(sequence), options, expected,
+            for prefix, segments, flags in (('', None, options), ('split ', parts, options),
+                                            ('resident ', parts, options + ['-DREUSE'])):
+                name = prefix + label
+                frames, routes = exercise(name, [(pc, code)] * len(sequence), flags, expected,
                                           segments=segments)
                 for offset, (initial, result) in zip(sequence, frames):
                     check_callback(kind, fp, pc, first, offset, initial, result)

@@ -578,7 +578,10 @@ static void linked_calls(Cache *c) {
     assert(!memcmp(&s, &initial, sizeof s) && flags == 0xad7);
     images[1].code[0] = 0x48;
     assert(!linked_run(c, images, 4, pc, &s, &flags));
+    function_invalidate(c, images[1].pc+4, 1);
+    assert(!linked_resume(c, pc, &s, &flags));
     function_invalidate(c, images[1].pc+1, 1);
+    assert(linked_resume(c, pc, &s, &flags) < 0);
     assert(!linked_run(c, images, 4, pc, &s, &flags));
     assert(cache_stats(c).translations == before.translations+3);
 
@@ -613,12 +616,12 @@ static void measure_linked(Cache *c) {
     Image images[] = {{0x9000, 10, {0}}, {0x900a, 8, {0}}};
     memcpy(images[0].code, code, 10);
     memcpy(images[1].code, code+10, 8);
-    uint64_t samples[2][TRIALS];
+    uint64_t samples[3][TRIALS];
     for (int trial = 0; trial < TRIALS; trial++) {
-        State state[2] = {seed, seed};
-        uint64_t flags[2] = {2, 2};
-        for (int k = 0; k < 2; k++) {
-            int split = k ^ (trial & 1);
+        State state[3] = {seed, seed, seed};
+        uint64_t flags[3] = {2, 2, 2};
+        for (int k = 0; k < 3; k++) {
+            int split = (k + trial) % 3;
             State *s = &state[split];
             uint64_t *f = &flags[split];
             if (split)
@@ -629,7 +632,9 @@ static void measure_linked(Cache *c) {
             uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
             for (int i = 0; i < REPEATS; i++) {
                 s->gpr[7] = s->gpr[0];
-                if (split)
+                if (split == 2)
+                    assert(!linked_resume(c, 0x9000, s, f));
+                else if (split)
                     assert(!linked_run(c, images, 2, 0x9000, s, f));
                 else
                     assert(!stack_run_at(c, 0x9000, code, sizeof code, s, f));
@@ -638,12 +643,14 @@ static void measure_linked(Cache *c) {
             assert(cache_stats(c).translations == before.translations);
             assert(cache_stats(c).links == before.links);
         }
-        assert(flags[0] == flags[1] && !memcmp(state, state+1, sizeof(State)));
+        for (int i = 1; i < 3; i++)
+            assert(flags[0] == flags[i] && !memcmp(state, state+i, sizeof(State)));
     }
-    for (int i = 0; i < 2; i++)
+    for (int i = 0; i < 3; i++)
         qsort(samples[i], TRIALS, sizeof(uint64_t), compare);
-    printf("Warm CALL: single %.1f ns, split %.1f ns per dispatch\n",
-           (double)samples[0][TRIALS/2] / REPEATS, (double)samples[1][TRIALS/2] / REPEATS);
+    printf("Warm CALL: single %.1f ns, split %.1f ns, resident %.1f ns per dispatch\n",
+           (double)samples[0][TRIALS/2] / REPEATS, (double)samples[1][TRIALS/2] / REPEATS,
+           (double)samples[2][TRIALS/2] / REPEATS);
 }
 
 int main(void) {

@@ -68,6 +68,24 @@ def check_linked():
             data += request(base, entries, frame)
             expected += route if route == b'U' else route + result
 
+    # Zero count means reuse only in the opt-in resident worker. A
+    # rejected directory clears all visibility, including unchanged slots.
+    full = [caller, target]
+    unsupported = image(callee, b'\xcc')
+    plan = [
+        (base, [], b'U'), (base, full, b'C'+result),
+        (callee, [], b'H'+frame), (base+1, [], b'U'), (base, [], b'H'+result),
+        (base, [caller], b'U'), (callee, [], b'U'), (base, [], b'U'),
+        (base, full, b'H'+result), (base, [caller, unsupported], b'U'),
+        (base, [], b'U'), (callee, [], b'U'), (base, full, b'C'+result),
+        (base, [], b'H'+result),
+    ]
+    payload = b''.join(request(pc, entries, frame) for pc, entries, _ in plan)
+    replies = subprocess.check_output(['./jit', '--linked-resident'], input=payload, timeout=5)
+    if replies != b''.join(reply for _, _, reply in plan):
+        raise RuntimeError('resident linked lookup, replacement or recovery mismatch')
+    print(f'PASS: {len(plan)} resident linked requests')
+
     # Exercise every resume site in a nearly full return dispatcher.
     # RAX points at the RET in the currently executing image.
     pcs = [base + 256*(i+1) for i in range(4)]
@@ -95,7 +113,64 @@ def check_linked():
     print(f'PASS: linked rel32 boundaries, 380 return sites and {len(bad)} malformed requests')
 
 
+def check_resident_changes():
+    # Compare the resident worker with a guest model across changing subsets
+    # of six possible callees. The low 32 bits of each target are identical.
+    rng = random.Random(106)
+    pc = 0xffffffff00009000
+    pool = [(i << 32) + 0x9100 for i in range(6)]
+    caller = struct.pack('<QB', pc, 3) + bytes.fromhex('ffd6 c3')
+    requests, replies = bytearray(), []
+    active = {}
+    mask = (1 << 64) - 1
+    for turn in range(2048):
+        replace = turn == 0 or rng.randrange(4) == 0
+        records = b'\x00'
+        if replace:
+            active = {addr: (rng.randrange(-128, 128) if rng.randrange(8) else 0)
+                      for addr in rng.sample(pool, rng.randint(1, 3))}
+            entries = [caller]
+            for addr, value in active.items():
+                # LEA RAX,[RDI+disp8] / RET, or a load from invalid RBX.
+                code = (bytes.fromhex('488b03 c3') if value == 0 else
+                        bytes.fromhex('488d47') + bytes([value & 255, 0xc3]))
+                entries.append(struct.pack('<QB', addr, len(code)) + code)
+            if rng.randrange(8) == 0:
+                entries[-1] = entries[-1][:8] + b'\x01\xcc'
+                active = {}
+            rng.shuffle(entries)
+            records = bytes([len(entries)]) + b''.join(entries)
+        target = rng.choice(list(active) if active and rng.randrange(3) else pool)
+        arg = rng.getrandbits(64)
+        frame = bytearray(rng.randbytes(STACK_FRAME))
+        struct.pack_into('<Q', frame, 0, 0xad7)
+        struct.pack_into('<Q', frame, 32, 0)
+        struct.pack_into('<QQ', frame, 56, target, arg)
+        requests += struct.pack('<Q', pc) + records + frame
+        if target not in active:
+            replies.append((b'U', b''))
+        elif not active[target]:
+            replies.append((b'F', b''))
+        else:
+            struct.pack_into('<Q', frame, 8, (arg + active[target]) & mask)
+            struct.pack_into('<Q', frame, STACK_FRAME-16, pc+2)
+            replies.append((b'CH' if replace else b'H', frame))
+
+    output = subprocess.check_output(['./jit', '--linked-resident'], input=requests, timeout=10)
+    pos = 0
+    for turn, (routes, expected) in enumerate(replies):
+        if (pos >= len(output) or output[pos] not in routes or
+                output[pos+1:pos+1+len(expected)] != expected):
+            raise RuntimeError(f'resident directory mismatch at turn {turn}')
+        pos += 1 + len(expected)
+    if pos != len(output):
+        raise RuntimeError('extra resident output')
+    print(f'PASS: {len(replies)} modeled resident requests, '
+          f'{sum(r == b"F" for r, _ in replies)} faults, {sum(r == b"U" for r, _ in replies)} rejections')
+
+
 def main():
+    check_resident_changes()
     check_linked()
     check_resident()
     rng = random.Random(106)

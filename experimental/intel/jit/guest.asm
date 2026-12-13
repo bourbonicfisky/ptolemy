@@ -118,6 +118,29 @@ functions:
 %elifdef DISPATCH
 schedule: incbin "schedule.bin"
 schedule_end:
+%ifdef REUSE
+; This fixture copies from immutable images. Only an identical PC,
+; source offset and length can reuse the previous publication.
+publish_code:
+    movzx ecx, byte [r12+10]
+    cmp r12, schedule
+    je .publish
+    cmp r13, [r12-12]
+    jne .publish
+    mov ax, [r12+8]
+    cmp ax, [r12-4]
+    jne .publish
+    cmp cl, [r12-2]
+    jne .publish
+    xor al, al
+    out dx, al
+    ret
+.publish:
+    mov al, cl
+    out dx, al
+    mov rsi, r13
+    jmp send
+%endif
 %ifdef TABLE
 init_table:
     default abs

@@ -23,8 +23,7 @@ static int write_state(const State *s, int handoff, int stack) {
            fwrite(s->ram, 1, RAM_SIZE, stdout) == RAM_SIZE;
 }
 
-static int read_directory(Image *images) {
-    int count = getchar();
+static int read_directory(Image *images, int count) {
     if (count < 1 || count > FUNCTION_SLOTS)
         return 0;
     for (int i = 0; i < count; i++) {
@@ -47,14 +46,15 @@ static int read_directory(Image *images) {
     return count;
 }
 
-enum Mode { HANDOFF, FUNCTION, DISPATCH, RESIDENT, STACK, LINKED };
+enum Mode { HANDOFF, FUNCTION, DISPATCH, RESIDENT, STACK, LINKED, LINKED_RESIDENT };
 
 // Resident records contain only a PC and input frame. A partial PC is an
 // error even at EOF. Unknown PCs have no runnable image and fall back.
 static int worker(Cache *cache, enum Mode mode) {
-    int stack = mode == STACK || mode == LINKED;
+    int linked = mode == LINKED || mode == LINKED_RESIDENT;
+    int stack = mode == STACK || linked;
     Image images[FUNCTION_SLOTS];
-    int count = mode == RESIDENT ? read_directory(images) : 0;
+    int count = mode == RESIDENT ? read_directory(images, getchar()) : 0;
     if (mode == RESIDENT && !count)
         return 2;
     for (;;) {
@@ -63,14 +63,18 @@ static int worker(Cache *cache, enum Mode mode) {
         uint8_t bytes[MAX_FUNCTION];
         const uint8_t *code = bytes;
         int len = 0;
-        if (mode == RESIDENT || mode == LINKED) {
+        if (mode == RESIDENT || linked) {
             size_t received = fread(&pc, 1, 8, stdin);
             if (!received)
                 break;
             if (received != 8)
                 return 2;
-            if (mode == LINKED && !(count = read_directory(images)))
-                return 2;
+            if (linked) {
+                count = getchar();
+                // Only the opt-in resident protocol permits a zero count.
+                if ((count || mode == LINKED) && !read_directory(images, count))
+                    return 2;
+            }
             for (int i = 0; mode == RESIDENT && i < count; i++) {
                 if (images[i].pc == pc) {
                     len = images[i].len;
@@ -88,12 +92,13 @@ static int worker(Cache *cache, enum Mode mode) {
         }
         if (fread(&flags, 8, 1, stdin) != 1 || !read_registers(&state, 1, stack) ||
             fread(state.ram, 1, RAM_SIZE, stdin) != RAM_SIZE ||
-            (mode != RESIDENT && mode != LINKED && fread(bytes, 1, len, stdin) != (size_t)len))
+            (mode != RESIDENT && !linked && fread(bytes, 1, len, stdin) != (size_t)len))
             return 2;
         Stats before = cache_stats(cache);
         int fault;
-        if (mode == LINKED)
-            fault = linked_run(cache, images, count, pc, &state, &flags);
+        if (linked)
+            fault = count ? linked_run(cache, images, count, pc, &state, &flags) :
+                            linked_resume(cache, pc, &state, &flags);
         else if (mode == STACK)
             fault = stack_run_at(cache, pc, code, len, &state, &flags);
         else if (mode == HANDOFF)
@@ -150,6 +155,8 @@ int main(int argc, char **argv) {
             mode = FUNCTION;
         else if (!strcmp(argv[1], "--dispatch"))
             mode = DISPATCH;
+        else if (!strcmp(argv[1], "--linked-resident"))
+            mode = LINKED_RESIDENT;
         else if (!strcmp(argv[1], "--linked"))
             mode = LINKED;
         else if (!strcmp(argv[1], "--stack"))

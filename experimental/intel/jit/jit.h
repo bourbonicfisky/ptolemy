@@ -72,3 +72,5 @@ typedef struct {
 
 unsigned translate_linked(const uint8_t *, unsigned, uint32_t *, LinkLayout *);
 int linked_run(Cache *, const Image *, unsigned, uint64_t pc, State *, uint64_t *flags);
+// Reuse only while guest code and visibility remain unchanged.
+int linked_resume(Cache *, uint64_t pc, State *, uint64_t *flags);
