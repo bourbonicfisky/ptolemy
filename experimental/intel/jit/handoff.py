@@ -160,8 +160,12 @@ def compile_reduction(name, mode):
 
 def reduce_reference(name, x, values):
     mask = (1 << 64) - 1
-    if name == 'swapped':
-        x = int.from_bytes(x.to_bytes(8, 'little'), 'big')
+    if name in ('swapped', 'swapped32'):
+        width = 8 if name == 'swapped' else 4
+        x = int.from_bytes(x.to_bytes(8, 'little')[:width], 'big')
+        name = 'sum'
+    elif name == 'rotated':
+        x = ((x << 1) & mask) | (x >> 63)
         name = 'sum'
     if name == 'zero-seeded sum':
         x = 0
@@ -295,8 +299,10 @@ def exercise(name, code, options, expected):
 def exercise_dispatch(images):
     # The same PC may be rewritten. The same bytes may also run at two PCs.
     # Route expectations include hits following both eviction and fallback.
-    # BSWAP RDX changes the seed and forces QEMU to handle this replacement.
-    images = dict(images, swapped=bytes.fromhex('48 0f ca') + images['sum'])
+    # Change the seed with BSWAP RDX, BSWAP EDX and an unsupported ROL RDX,1.
+    images = dict(images, swapped=bytes.fromhex('48 0f ca') + images['sum'],
+                  swapped32=bytes.fromhex('0f ca') + images['sum'],
+                  rotated=bytes.fromhex('48 d1 c2') + images['sum'])
     plan = [
         (0, 'sum', 32, 'C'),
         (1, 'xor', 7, 'Q'),
@@ -323,7 +329,9 @@ def exercise_dispatch(images):
         (2, 'max', 32, 'H'),
         (3, 'or', 3, 'H'),
         (4, 'zero-seeded sum', 1, 'H'),
-        (4, 'swapped', 21, 'U'),
+        (4, 'swapped', 21, 'C'),
+        (4, 'swapped32', 11, 'C'),
+        (4, 'rotated', 17, 'U'),
         (3, 'or', 30, 'H'),
         (4, 'zero-seeded sum', 19, 'C'),
         (4, 'zero-seeded sum', 23, 'H'),
@@ -370,8 +378,6 @@ def exercise_dynamic(images):
             inputs.append((names[slot], seed, count, bytes(ram)))
             if turn == 1:
                 expected += 'Q'
-            elif names[slot] == 'swapped':
-                expected += 'U'
             else:
                 expected += 'F' if count == 33 else 'H' if slot in resident else 'C'
                 resident.add(slot)
@@ -380,7 +386,7 @@ def exercise_dynamic(images):
             seed = ((raw << 7) & ((1 << 64) - 1)) | (raw >> 57)
             struct.pack_into('<Q', ram, ((seed >> 10) & 31) * 8, raw)
         paths.append([pc for pc, _ in calls])
-        if len(set(paths[-1])) != 4 or set(expected) != set('CQHFU'):
+        if len(set(paths[-1])) != 4 or set(expected) != set('CQHF'):
             raise RuntimeError('dynamic path lost cache or fallback coverage')
         frames, routes = exercise(f'dynamic seed {start:#x}', calls,
                                   options + [f'-DSEED={start:#x}'], expected)

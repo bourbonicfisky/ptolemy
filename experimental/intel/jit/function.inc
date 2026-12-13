@@ -75,6 +75,16 @@ static unsigned function_scalar(const uint8_t *p, unsigned i, unsigned len,
         if (len - i < 2)
             return 0;
         op = 0x100 | p[i++];
+        // BSWAP encodes the register in the opcode and has no ModRM.
+        // REV Wd also clears the high half. Neither form changes flags.
+        if (op >= 0x1c8 && op <= 0x1cf) {
+            unsigned reg = (op & 7) | ((rex & 1) << 3);
+            if (!supported(reg))
+                return 0;
+            unsigned r = reg + 1;
+            out[(*words)++] = ((rex & 8) ? 0xdac00c00 : 0x5ac00800) | (r << 5) | r;
+            return i;
+        }
     }
     unsigned m = p[i++], group = (m >> 3) & 7;
     unsigned reg = group | ((rex & 4) << 1), rm = (m & 7) | ((rex & 1) << 3);

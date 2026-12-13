@@ -27,7 +27,33 @@ def reference(op, a, b, bits, initial):
     return flags, a if op == 'cmp' else result
 
 
+def check_bswap():
+    # Serialized GPR order differs from the x86 register numbers.
+    regs = (0, 1, 2, 3, 8, 9, 6, 7)
+    rng = random.Random(106)
+    requests, expected = bytearray(), bytearray()
+    for width in (4, 8):
+        for reg in range(16):
+            rex = 0x40 | (8 if width == 8 else 0) | (reg >> 3)
+            code = bytes([rex, 0x0f, 0xc8 + (reg & 7), 0xc3])
+            for trial in range(16):
+                frame = bytearray(rng.getrandbits(8) for _ in range(FRAME))
+                struct.pack_into('<Q', frame, 0, 2 | (rng.getrandbits(12) & 0x8d5))
+                requests.extend(bytes([len(code)]) + frame + code)
+                if reg not in regs:
+                    expected.extend(b'U')
+                    continue
+                offset = (regs.index(reg)+1) * 8
+                frame[offset:offset+8] = frame[offset:offset+width][::-1] + bytes(8-width)
+                expected.extend((b'H' if trial else b'C') + frame)
+    output = subprocess.check_output(['./jit', '--function'], input=requests, timeout=10)
+    if output != expected:
+        raise RuntimeError('BSWAP result, register isolation, flags or rejection mismatch')
+    print('PASS: 256 BSWAP frames and 256 unsupported-register rejections')
+
+
 def main():
+    check_bswap()
     rng = random.Random(106)
     requests = bytearray()
     cases = []

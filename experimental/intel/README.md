@@ -157,7 +157,7 @@ PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin PT_JIT_CPU=apple-m1 sh test
 The script exits on the first failure. Check the final comparison counts,
 the per-guest continuation checks and the cache assertions separately.
 The Python reference and QEMU cases overlap. Do not sum them as independent
-tests. Each invocation also compares 265 cooperative continuations against
+tests. Each invocation also compares 267 cooperative continuations against
 QEMU-only controls. These use the same physical Mac for both build targets.
 
 ### How to read the measurements
@@ -270,13 +270,13 @@ translation for length 1. Its full four-call trace must match QEMU.
 
 ### Multiple functions in one guest
 
-A seven-sector guest runs 29 calls across five addresses in one boot.
+A seven-sector guest runs 31 calls across five addresses in one boot.
 The schedule selects the destination PC, source image, length and element
 count. The guest copies the selected code into RAM and reports its PC and
 bytes over COM1. The host checks both against the schedule. A single
 `--dispatch` worker receives a one-byte length, little-endian 64-bit PC,
 392-byte frame and code for each native attempt. The guest calls the same
-address directly on fallback. A separate QEMU-only boot supplies all 29
+address directly on fallback. A separate QEMU-only boot supplies all 31
 entry and continuation frames. Python checks each returned value as well.
 
 Four function slots share the executable arena with the counted-loop cache.
@@ -285,7 +285,10 @@ Changing an image retires the old translation at that PC even when the new
 code is unsupported. A successful new translation replaces the least recently
 used entry when full. The fixture covers all nine optimized reductions, a
 same-length replacement, duplicate code at distinct PCs, an out-of-window
-read and an unsupported BSWAP prefix that changes the seed. The unsupported
+read and seed changes using BSWAP RDX, BSWAP EDX and an unsupported
+ROL RDX,1. BSWAP emits ARM64 REV and preserves arithmetic flags. The
+32-bit form clears the high half. Tests compare 256 full frames and
+reject 256 requests targeting unmodeled registers. The unsupported
 call runs in QEMU and the restored function must compile again.
 
 `jit/test_dispatch.py` models 4,096 requests independently with a Python
