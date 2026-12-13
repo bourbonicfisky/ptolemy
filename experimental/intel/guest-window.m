@@ -35,6 +35,7 @@ static void cube(void) {
 int main(void) {
 #ifdef PT_SHAPES
     unsigned previous = 3;
+    BOOL fixedScenes = getenv("PT_SCENES") || getenv("PT_CAPTURE");
     FILE *capture = getenv("PT_CAPTURE") ? fdopen(3, "wb") : NULL;
     if (getenv("PT_CAPTURE") && !capture) { perror("capture"); return 1; }
 #endif
@@ -69,6 +70,8 @@ int main(void) {
 #ifdef PT_SHAPES
     [window setTitle:@"Ptolemy  |  Smooth triangles"];
 #endif
+    if (getenv("PT_HOST_DISPLAY") && !strcmp(getenv("PT_HOST_DISPLAY"), "1"))
+        [window setTitle:@"Ptolemy  |  Rendering on host"];
     glViewport(0, 0, 480, 360);
     glEnable(GL_DEPTH_TEST);
     glClearColor(.035, .055, .12, 1);
@@ -92,7 +95,7 @@ int main(void) {
         glLoadIdentity();
 #ifdef PT_SHAPES
         double seconds = -[start timeIntervalSinceNow];
-        unsigned scene = capture ? frames : benchmark ? frames / perScene :
+        unsigned scene = fixedScenes ? frames : benchmark ? frames / perScene :
                          seconds < 7 ? 0 : seconds < 14 ? 1 : 2;
         BOOL first = previous != scene;
         float angle = first ? 0 : (seconds - scene * 7) * 45;
@@ -121,7 +124,7 @@ int main(void) {
         ++frames;
         [frame drain];
 #ifdef PT_SHAPES
-        if (capture && frames == 3) break;
+        if (fixedScenes && frames == 3) break;
 #endif
     } while (benchmark ? frames < samples : [start timeIntervalSinceNow] > -20);
     if (benchmark) {

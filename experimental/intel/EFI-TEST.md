@@ -669,3 +669,47 @@ Local rendering was faster for the smooth scenes. The small difference
 on the cube needs more samples before drawing conclusions. These tests
 measure the full round trip, including guest presentation. They do not
 establish a GPU speedup or system-wide acceleration.
+
+### Host presentation and offscreen throughput
+
+Use the same disposable NAT installer setup as the fixed-work test.
+Run one command at a time and enter the printed command in the guest.
+
+```sh
+python3 test-gl-bridge.py --reference --offscreen --parity --save-scenes
+python3 test-gl-bridge.py --reference --offscreen --benchmark --shapes
+python3 test-gl-bridge.py --reference --offscreen --benchmark
+python3 test-gl-bridge.py --reference --host-display --shapes
+```
+
+The first command saves three verified PPM images in a new directory
+on the VM test volume. Omit --save-scenes to discard them. Host images
+use top-down RGBA. The comparison reverses row order to match glReadPixels.
+The final command requests a separate AppKit window. A missing screen
+returns 77. Omit --reference to request Metal rasterization on a host
+with a visible Metal device. Both renderers use a CPU-accessible image.
+
+In these opt-in modes, the library sends one 864-byte triangle batch and
+waits for a little-endian 32-bit acknowledgement with bit 31 set and
+the remaining bits equal to the one-based frame number. The host creates
+a Core Graphics image first. The acknowledgement does not guarantee a
+physical display refresh. The guest still clears and swaps its window,
+but the rendered geometry is only on the host. Guest screenshots and
+glReadPixels cannot recover it. Leave both flags off to return pixels
+to the guest. The separate preview does not forward input or integrate
+with WindowServer. This experiment provides no guest Quartz Extreme.
+
+The [offscreen measurements](GL-OFFSCREEN.csv) used Apple Software
+Renderer locally and CPU reference rasterization on the host. Each
+trial ran 240 fixed frames. Rates are frames per guest second.
+
+| Workload | Local guest | Offscreen host | Host reply per trial |
+| --- | --- | --- | ---: |
+| Smooth scenes | 55.20, 54.23 | 174.06, 176.88 | 960 bytes |
+| Cube | 32.04, 32.18 | 169.13, 176.12 | 960 bytes |
+
+These are different output paths. Only local runs displayed the result
+inside Snow Leopard. The three host test images matched all 518400 RGB
+pixels within one level per channel. Guest readback passed separately.
+The test session had no AppKit screen or Metal device, so visible host
+presentation and GPU throughput remain unverified.

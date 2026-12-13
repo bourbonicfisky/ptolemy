@@ -42,7 +42,7 @@ clang -Wall -Werror -O2 test-gl-runs.c -o "$tmp/gl-runs"
 clang -arch x86_64 -mmacosx-version-min=10.6 -dynamiclib -Wall -Werror -O2 -framework OpenGL \
     -DPT_GL_PORT=50000 gl-library.c -o "$tmp/pt.dylib"
 otool -l "$tmp/pt.dylib" | grep -q 'sectname __interpose'
-clang -Wall -Werror -O2 -fobjc-arc -framework Metal -framework Foundation gl-host.m -o "$tmp/gl-host"
+clang -Wall -Werror -O2 -fobjc-arc -framework Metal -framework AppKit gl-host.m -o "$tmp/gl-host"
 "$tmp/gl-host" --reference
 "$tmp/gl-host" --check-bounds
 python3 -B test-gl-wire.py "$tmp/gl-host"

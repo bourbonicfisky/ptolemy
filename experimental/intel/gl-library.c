@@ -11,7 +11,7 @@
 
 static int active, connected;
 static unsigned frames;
-static int fullFrame, bands;
+static int fullFrame, bands, hostDisplay;
 static uint64_t start, geometryTicks, exchangeTicks, decodeTicks, drawTicks, pixelCount;
 static GLfloat savedColor[VERTICES][3];
 static GLfloat savedPoint[VERTICES][3];
@@ -24,7 +24,9 @@ static void begin(GLenum mode) {
         if (!viewport[0] && !viewport[1] && viewport[2] == WIDTH && viewport[3] == HEIGHT) {
             if (!connected) {
                 connected = openHost(PT_GL_PORT) ? 1 : -1;
-                const char *option = getenv("PT_GL_FULL");
+                const char *option = getenv("PT_HOST_DISPLAY");
+                hostDisplay = option && !strcmp(option, "1");
+                option = getenv("PT_GL_FULL");
                 fullFrame = option && !strcmp(option, "1");
                 option = getenv("PT_GL_BANDS");
                 bands = !fullFrame && (!option || !strcmp(option, "1"));
@@ -112,10 +114,12 @@ static void end(void) {
     uint32_t size;
     PixelRect rect = fullFrame ? (PixelRect){0, 0, WIDTH, HEIGHT} : boundsForBatch(&batch);
     uint64_t prepared = mach_absolute_time();
-    int received = transfer(host, &batch, sizeof(batch), 1) && transfer(host, &size, 4, 0) &&
-                   size <= FRAME_BYTES && transfer(host, packet, size, 0);
+    int received = transfer(host, &batch, sizeof(batch), 1) && transfer(host, &size, 4, 0);
+    if (received && !hostDisplay)
+        received = size <= FRAME_BYTES && transfer(host, packet, size, 0);
     uint64_t arrived = mach_absolute_time();
-    if (!received || !unpackFrame((uint8_t *)pixels, packet, size)) {
+    if (!received || (hostDisplay ? size != (PT_ACK | (frames + 1)) :
+                      !unpackFrame((uint8_t *)pixels, packet, size))) {
         close(host);
         connected = -1;
         fputs("Host disconnected, replaying on local OpenGL\n", stderr);
@@ -126,12 +130,13 @@ static void end(void) {
     active = 0;
     glColor3fv(color);
     uint64_t decoded = mach_absolute_time();
-    pixelCount += drawHostPixels(rect, bands);
+    if (!hostDisplay) pixelCount += drawHostPixels(rect, bands);
     drawTicks += mach_absolute_time() - decoded;
     geometryTicks += prepared - start;
     exchangeTicks += arrived - prepared;
     decodeTicks += decoded - arrived;
     if (++frames == 1) {
+        if (hostDisplay) { fputs("Host display acknowledged first frame\n", stderr); return; }
         fputs("Ptolemy received first host frame\n", stderr);
         const char *verify = getenv("PT_GL_VERIFY");
         if (verify && !strcmp(verify, "1")) verifyBackBuffer();

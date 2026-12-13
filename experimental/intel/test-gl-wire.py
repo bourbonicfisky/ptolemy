@@ -1,4 +1,7 @@
 """Exercise the local triangle receiver with fragmented and invalid input."""
+import os
+from pathlib import Path
+import tempfile
 import re
 import socket
 import struct
@@ -80,7 +83,38 @@ def check(exe, invalid=False, packed=False, compare=None):
                 host.kill()
 
 
+def check_display(exe):
+    with tempfile.TemporaryDirectory() as root:
+        capture = Path(root) / 'capture'
+        env = dict(os.environ, PT_DISPLAY_CAPTURE=str(capture))
+        with subprocess.Popen([exe, '--reference', '--offscreen', '--serve'],
+                              stdout=subprocess.PIPE, text=True, env=env) as host:
+            try:
+                assert host.stdout.readline().startswith('PASS')
+                port = int(host.stdout.readline().split()[1])
+                with socket.create_connection(('127.0.0.1', port), timeout=5) as sock:
+                    for seq in (1, 2, 3):
+                        # Upper triangle in GL coordinates maps to the top image rows.
+                        data = b''.join(struct.pack('<6f', x, y, 0, seq/3, 0, 0)
+                                        for x, y in [(-.8, .1), (.8, .1), (0, .9)])
+                        sock.sendall(data.ljust(864, bytes(1)))
+                        assert sock.recv(4, socket.MSG_WAITALL) == struct.pack('<I', 0x80000000 | seq)
+                assert host.wait(timeout=4) == 0
+                assert 'Rendered 3 guest batches, 12 response bytes' in host.stdout.read()
+                frames = capture.read_bytes()
+                assert len(frames) == 3 * 480 * 360 * 4
+                for index in range(3):
+                    top = (index * 360 * 480 + 90 * 480 + 240) * 4
+                    bottom = top + 180 * 480 * 4
+                    assert frames[top:top+4] == bytes([(index+1)*85, 0, 0, 255])
+                    assert frames[bottom:bottom+4] == bytes([9, 14, 31, 255])
+            finally:
+                if host.poll() is None:
+                    host.kill()
+
+
 if __name__ == '__main__':
+    check_display(sys.argv[1])
     check(sys.argv[1])
     check(sys.argv[1], packed=True)
     check(sys.argv[1], packed=True, compare="--compare")

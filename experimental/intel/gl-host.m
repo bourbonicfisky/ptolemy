@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 static uint8_t pixels[HEIGHT][WIDTH][4];
+#include "gl-display.h"
 static float depths[HEIGHT][WIDTH];
 static id<MTLCommandQueue> queue;
 static id<MTLRenderPipelineState> pipeline;
@@ -184,6 +185,13 @@ int main(int argc, char **argv) {
         BOOL compareRuns = argc >= 4 && !strcmp(argv[argc-3], "--compare-runs");
         BOOL compare = compareRuns || (argc >= 4 && !strcmp(argv[argc-3], "--compare"));
         BOOL benchmark = argc >= 4 && !strcmp(argv[argc-3], "--benchmark");
+        BOOL windowed = argc >= 3 && !strcmp(argv[argc-2], "--host-display");
+        BOOL display = windowed || (argc >= 3 && !strcmp(argv[argc-2], "--offscreen"));
+        const char *capture = display ? getenv("PT_DISPLAY_CAPTURE") : NULL;
+        if (display && !prepareDisplay(windowed)) {
+            fputs("Cannot initialize host display. Try --offscreen without a screen.\n", stderr);
+            return windowed ? 77 : 1;
+        }
         int runs = benchmark ? 2 : compare ? 4 : 1;
         alarm(compare || benchmark ? 540 : 300);
         int server=socket(AF_INET,SOCK_STREAM,0);
@@ -194,6 +202,7 @@ int main(int argc, char **argv) {
         printf("PORT %d\n",ntohs(address.sin_port));
         fflush(stdout);
         for (int run=0; run < runs; ++run) {
+            if (!displayReady(server)) return 1;
             int fd=accept(server,NULL,NULL);
             if (fd<0) return 1;
             BOOL literals = !compareRuns || run == 1 || run == 2;
@@ -202,13 +211,26 @@ int main(int argc, char **argv) {
             unsigned long long sent = 0;
             uint64_t renderTicks=0, returnTicks=0;
             unsigned frames=0;
-            while (transfer(fd,&batch,sizeof(batch),0)) {
+            while (displayReady(fd)) {
+                if (!transfer(fd, &batch, sizeof(batch), 0)) break;
                 @autoreleasepool {
                     uint64_t start = mach_absolute_time();
                     if (!render(&batch,cpu)) return 1;
                     uint64_t rendered = mach_absolute_time();
                     renderTicks += rendered - start;
-                    if (packed) {
+                    if (display) {
+                        if (!presentFrame()) return 1;
+                        if (capture) {
+                            if (frames >= 3) return 1;
+                            FILE *file = fopen(capture, frames ? "ab" : "wb");
+                            if (!file) return 1;
+                            size_t written = fwrite(surface, 1, sizeof(surface), file);
+                            if (fclose(file) || written != sizeof(surface)) return 1;
+                        }
+                        uint32_t ack = PT_ACK | (frames + 1);
+                        if (!transfer(fd, &ack, sizeof(ack), 1)) return 1;
+                        sent += sizeof(ack);
+                    } else if (packed) {
                         uint32_t size = packFrame(payload + sizeof(uint32_t), (const uint8_t *)pixels, literals);
                         memcpy(payload, &size, sizeof(size));
                         if (!transfer(fd, payload, sizeof(size) + size, 1)) return 1;
@@ -222,12 +244,15 @@ int main(int argc, char **argv) {
                 }
             }
             close(fd);
-            printf("Host mean ms render %.3f encode and send %.3f\n",
+            if (preview && !preview.visible && !preview.miniaturized) return 1;
+            printf(display ? "Host mean ms render %.3f image and acknowledge %.3f\n" :
+                   "Host mean ms render %.3f encode and send %.3f\n",
                    meanMillis(renderTicks, frames), meanMillis(returnTicks, frames));
             printf("Rendered %u guest batches, %llu response bytes\n", frames, sent);
             fflush(stdout);
             if (!frames) return 1;
         }
+        if (canvas) CGContextRelease(canvas);
         close(server);
         return 0;
     }

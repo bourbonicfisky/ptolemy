@@ -6,6 +6,8 @@
 #include <errno.h>
 #include <stddef.h>
 
+// Distinct from every legal packed size. One acknowledgement per host image.
+#define PT_ACK UINT32_C(0x80000000)
 enum { WIDTH = 480, HEIGHT = 360, VERTICES = 36 };
 typedef struct { float x, y, z, r, g, b; } Vertex;
 typedef struct { Vertex v[VERTICES]; } Batch;

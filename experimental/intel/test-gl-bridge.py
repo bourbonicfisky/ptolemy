@@ -36,6 +36,17 @@ def compare_scenes(local, remote):
             raise ValueError(f"{name}: RGB delta above one")
 
 
+def save_scenes(top_down):
+    folder = Path(tempfile.mkdtemp(prefix='gl-scenes-', dir=vm_root()))
+    for i, name in enumerate(('octahedron', 'fan', 'strip')):
+        rgba = top_down[i*FRAME:(i+1)*FRAME]
+        rgb = bytearray(480 * 360 * 3)
+        for c in range(3):
+            rgb[c::3] = rgba[c::4]
+        (folder / f'{name}.ppm').write_bytes(b'P6\n480 360\n255\n' + rgb)
+    print(f"Verified host images in {folder}")
+
+
 def receive(sender):
     with sender.accept()[0] as client:
         client.settimeout(30)
@@ -55,12 +66,16 @@ def read_report(sender):
     return data.decode('ascii')
 
 
-def benchmark_report(log):
+def benchmark_report(log, display=False):
     # Native, bridge, bridge, native. Require successful presentation and
     # all host frames for the two offloaded runs before reporting results.
     reports = log.split("Benchmark ")
     if len(reports) != 5 or "Host disconnected" in log or "Host unavailable" in log:
         raise ValueError("Incomplete benchmark or local fallback")
+    if display and (log.count("Host display acknowledged first frame") != 2 or
+                    len(re.findall(r"^Mean pixels submitted (\d+)$", log, re.M)) != 2 or
+                    log.count("Mean pixels submitted 0\n") != 2):
+        raise ValueError("Host display was not active for both runs")
     rows = []
     for mode, part in zip(("local", "bridge", "bridge", "local"), reports[1:]):
         match = re.match(r"240 frames in (\d+\.\d+) seconds\n", part)
@@ -70,6 +85,8 @@ def benchmark_report(log):
                 received != (["240"] if mode == "bridge" else [])):
             raise ValueError("Invalid benchmark frame count, mode or time")
         seconds = float(match[1])
+        if display and mode == "bridge":
+            mode = "host"
         rows.append(f"{mode},240,{seconds:.6f},{240/seconds:.3f}")
     print("mode,frames,guest_seconds,frames_per_guest_second")
     print("\n".join(rows))
@@ -117,7 +134,10 @@ def deliver(work, port, options):
         if options.library:
             command += f"cat < {source} > pt.dylib && "
             if options.parity:
-                command += f"PT_CAPTURE=1 ./{name} 3>{source} && PT_CAPTURE=1 "
+                command += f"PT_CAPTURE=1 ./{name} 3>{source} && "
+                command += "PT_SCENES=1 " if options.display else "PT_CAPTURE=1 "
+            if options.display:
+                command += "PT_HOST_DISPLAY=1 "
             command += "DYLD_INSERT_LIBRARIES=./pt.dylib "
         if options.bands and not options.compare:
             command += "PT_GL_BANDS=1 "
@@ -140,19 +160,23 @@ def deliver(work, port, options):
                 order, flags, report = "1 0 0 1", "PT_GL_FULL=$f PT_GL_BANDS=0", ""
             print(f"{setup} && for f in {order}; do {flags} {launch}./{name}; done{report}", flush=True)
         else:
-            print(command + f"./{name}" + (f" 3>{source}" if options.parity else ""), flush=True)
+            print(command + f"./{name}" + (f" 3>{source}" if options.parity and not options.display else ""), flush=True)
         for file in files:
             client, _ = sender.accept()
             with client:
                 client.settimeout(8)
                 client.sendall(file.read_bytes())
         if options.benchmark:
-            return benchmark_report(read_report(sender))
+            return benchmark_report(read_report(sender), options.display)
         if options.compare and (options.bands or options.compare_runs):
             return read_timings(sender, options.compare_runs)
         if options.parity:
             sender.settimeout(45)
-            compare_scenes(receive(sender), receive(sender))
+            local = receive(sender)
+            if options.display:
+                (work / 'local.rgba').write_bytes(local)
+            else:
+                compare_scenes(local, receive(sender))
 
 
 def main():
@@ -170,7 +194,18 @@ def main():
                         help='Compare plain runs with mixed literal and run encoding over four runs')
     parser.add_argument('--benchmark', action='store_true',
                         help='Time 240 identical frames locally and through the bridge without event waits')
+    display = parser.add_mutually_exclusive_group()
+    display.add_argument('--host-display', action='store_true', help='Present in a separate host window')
+    display.add_argument('--offscreen', action='store_true', help='Build host images without a window')
+    parser.add_argument('--save-scenes', action='store_true', help='Keep verified host images on the VM volume')
     options = parser.parse_args()
+    options.display = options.host_display or options.offscreen
+    if options.save_scenes and not (options.display and options.parity):
+        parser.error('--save-scenes requires --parity and --host-display or --offscreen')
+    if options.display:
+        if options.compare or options.compare_runs or options.bands or options.verify:
+            parser.error('Host presentation has no guest pixel return. Use --parity for host verification.')
+        options.guest = options.library = True
     if options.benchmark:
         if options.compare or options.compare_runs or options.bands or options.verify or options.parity:
             parser.error('--benchmark only accepts --shapes and renderer selection')
@@ -199,7 +234,7 @@ def main():
         os.environ['TMPDIR'] = folder + '/'
         exe = work / 'gl-host'
         subprocess.run(['clang', '-Wall', '-Werror', '-O2', '-fobjc-arc', '-framework',
-                        'Metal', '-framework', 'Foundation', 'gl-host.m', '-o', exe], check=True)
+                        'Metal', '-framework', 'AppKit', 'gl-host.m', '-o', exe], check=True)
         args = [exe] + (['--reference'] if options.reference else [])
         if not options.guest:
             return subprocess.run(args, timeout=30).returncode
@@ -207,9 +242,15 @@ def main():
             args.append('--benchmark')
         if options.compare:
             args.append('--compare-runs' if options.compare_runs else '--compare')
-        if options.library:
+        env = os.environ.copy()
+        env.pop('PT_DISPLAY_CAPTURE', None)
+        if options.display:
+            args.append('--host-display' if options.host_display else '--offscreen')
+            if options.parity:
+                env['PT_DISPLAY_CAPTURE'] = str(work / 'host.rgba')
+        elif options.library:
             args.append('--packed')
-        with subprocess.Popen(args + ['--serve'], stdout=subprocess.PIPE, text=True) as host:
+        with subprocess.Popen(args + ['--serve'], stdout=subprocess.PIPE, text=True, env=env) as host:
             try:
                 rendered = []
                 expected = None
@@ -220,11 +261,24 @@ def main():
                         if line.startswith('Rendered '):
                             rendered.append(int(line.split()[1]))
                         print(line, end='', flush=True)
+                result = host.wait()
+                if result != 0:
+                    return result
                 if expected is not None and expected != rendered:
                     raise RuntimeError(f"Guest frames {expected} differ from host batches {rendered}")
                 if options.parity and rendered != [3]:
                     raise RuntimeError(f"Expected three host batches, received {rendered}")
-                return host.wait()
+                if options.parity and options.display:
+                    top_down = (work / 'host.rgba').read_bytes()
+                    if len(top_down) != 3 * FRAME:
+                        raise ValueError('Missing host display capture')
+                    stride = 480 * 4
+                    bottom_up = b''.join(top_down[i:i+stride] for base in range(0, len(top_down), FRAME)
+                                         for i in range(base+FRAME-stride, base-1, -stride))
+                    compare_scenes((work / 'local.rgba').read_bytes(), bottom_up)
+                    if options.save_scenes:
+                        save_scenes(top_down)
+                return result
             finally:
                 if host.poll() is None:
                     host.kill()

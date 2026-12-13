@@ -82,6 +82,16 @@ class BenchmarkTests(ReportTest):
         self.assertEqual([row.split(',')[0] for row in rows], ['local', 'bridge', 'bridge', 'local'])
         self.assertTrue(all(row.endswith(',40.000') for row in rows))
 
+    def test_host_display_requires_acknowledgments_and_no_guest_draws(self):
+        run = "Host display acknowledged first frame\n" + self.remote + "Mean pixels submitted 0\n"
+        log = self.local + run * 2 + self.local
+        self.assertEqual(bridge['benchmark_report'](log, display=True), [240, 240])
+        self.assertEqual(self.output.getvalue().count("host,240,"), 2)
+        for bad in (log.replace("submitted 0", "submitted 400"),
+                    log.replace("Host display acknowledged first frame", "", 1)):
+            with self.assertRaises(ValueError):
+                bridge['benchmark_report'](bad, display=True)
+
     def test_incomplete_or_fallback(self):
         valid = self.local + self.remote * 2 + self.local
         for bad in (self.local * 4, self.remote * 4, valid + self.local,
