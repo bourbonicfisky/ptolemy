@@ -200,7 +200,11 @@ the following medians of the three per-run medians, in milliseconds.
 `test-jit.sh` boots a three-sector guest for each single routine. The guest
 sends its own code and a 392-byte frame over COM1. The frame contains
 RFLAGS, eight GPRs, four XMM registers and the 256-byte memory window.
-A persistent JIT worker runs a private copy. On success the guest restores
+A persistent JIT worker runs a private copy. The host compares all 256
+returned RAM bytes with the input. When they match, the guest receives
+`R` and only the 136 bytes of flags and registers. A memory change
+requires `N` and the entire frame. The guest echoes the command and
+always sends its full continuation frame. On success the guest restores
 the returned state, skips the original routine and executes a continuation
 in QEMU. On rejection or a bounds fault the guest executes the original
 routine with its untouched input. The harness compares all four entry
@@ -318,6 +322,15 @@ Python predicts both 32-call paths independently. It checks each address,
 seed, element count, input array and return value. The guest receives no
 call schedule. Every entry and continuation frame is also compared with a
 QEMU-only boot, including calls following a fallback.
+
+The harness counts serial payload bytes in both directions, including
+registration, acknowledgements and verification frames. It calculates the
+full-transfer baseline from the same calls and fallback decisions.
+
+| Starting seed | Full code and RAM | Registration and compact replies | Reduction |
+|---|---:|---:|---:|
+| `0x163456789abcdef0` | 40,882 | 29,844 | 27.0% |
+| `0x143456789abcdef0` | 40,110 | 29,572 | 26.3% |
 
 This requires explicit cooperation from the test guest. The COM1 round
 trip is for checking correctness. It does not intercept Snow Leopard,

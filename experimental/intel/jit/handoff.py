@@ -41,6 +41,8 @@ def boot(calls, worker=None, directory=None):
                 if worker is not None and worker.stdin.write(directory) != len(directory):
                     raise RuntimeError('incomplete resident registration')
             frames, routes = [], ''
+            wire = len(directory or b'')
+            baseline = 0
             for turn, (pc, code) in enumerate(calls):
                 if read_exact(guest.stdout, 1) != b'H':
                     raise RuntimeError('missing handshake')
@@ -63,7 +65,11 @@ def boot(calls, worker=None, directory=None):
                         raise RuntimeError('incomplete JIT request')
                     route = read_exact(worker.stdout, 1).decode()
                     if route in ('C', 'H'):
-                        response = b'N' + read_exact(worker.stdout, FRAME)
+                        returned = read_exact(worker.stdout, FRAME)
+                        if returned[RAM_OFFSET:] == state[RAM_OFFSET:]:
+                            response = b'R' + returned[:RAM_OFFSET]
+                        else:
+                            response = b'N' + returned
                     elif route not in ('U', 'F'):
                         raise RuntimeError('bad JIT status')
                 if guest.stdin.write(response) != len(response):
@@ -71,10 +77,19 @@ def boot(calls, worker=None, directory=None):
                 if read_exact(guest.stdout, 1) != response[:1]:
                     raise RuntimeError('incorrect continuation')
                 result = read_exact(guest.stdout, FRAME)
+                # Both directions on COM1, including the handshake, PC,
+                # entry frame, reply, acknowledgement and continuation.
+                common = 2 + len(address) + len(state) + len(result)
+                wire += common + len(response) + (len(code) if directory is None else 0)
+                baseline += common + len(code) + 1 + (FRAME if route in 'CH' else 0)
                 frames.append((state, result))
                 routes += route
             if guest.wait(timeout=5) != 33:
                 raise RuntimeError('guest did not finish')
+            if directory is not None and worker is not None:
+                if wire >= baseline:
+                    raise RuntimeError('resident trace did not reduce serial traffic')
+                print(f'COM1 payload {wire} bytes vs {baseline} with full code and RAM')
             return frames, routes
         finally:
             if guest.poll() is None:

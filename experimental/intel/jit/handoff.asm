@@ -121,20 +121,21 @@ request:
     call send
 %endif
     call receive
+    movzx ebp, al
     cmp al, 'Q'
-    je .local
-    cmp al, 'N'
-    jne fail
+    je restore
     mov edi, frame
     mov ecx, frame_size
+    cmp al, 'N'
+    je .read
+    cmp al, 'R'
+    jne fail
+    ; RAM at 0x6000 is already current for a registers-only reply.
+    mov ecx, 0x6000-frame
 .read:
     call receive
     stosb
     loop .read
-    mov ebp, 'N'
-    jmp restore
-.local:
-    mov ebp, 'Q'
 restore:
     mov esp, frame
     popfq
@@ -153,8 +154,11 @@ restore:
     ; Select the continuation without disturbing guest arithmetic flags.
     mov r11, rcx
     mov ecx, ebp
-    lea ecx, [rcx-'N']
-    jrcxz native_return
+    lea ecx, [rcx-'Q']
+    jrcxz local_call
+    mov rcx, r11
+    jmp resume
+local_call:
     mov rcx, r11
 %ifdef DISPATCH
     call r13
@@ -165,9 +169,6 @@ restore:
 %else
     jmp routine
 %endif
-native_return:
-    mov rcx, r11
-    jmp resume
 resume:
     pushfq
     pop r11
