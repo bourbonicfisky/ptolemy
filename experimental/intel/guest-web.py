@@ -21,6 +21,9 @@ class Web(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass  # Keep guest URLs out of the log.
 
+    def extra_headers(self, body):
+        pass  # Test probes can verify the response without logging other traffic.
+
     def do_GET(self):
         try:
             target = destination(self.path, self.server.hosts)
@@ -44,6 +47,7 @@ class Web(BaseHTTPRequestHandler):
         self.send_header('Content-Type', mime.decode('ascii'))
         self.send_header('Content-Length', str(len(body)))
         self.send_header('Cache-Control', 'no-store')
+        self.extra_headers(body)
         self.end_headers()
         self.wfile.write(body)
         print(f'HTTPS upstream returned {len(body)} bytes', flush=True)

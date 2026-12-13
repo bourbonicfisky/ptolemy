@@ -49,7 +49,9 @@ PT_TARGET with `sh boot-snow.sh --installed` after the installer exits.
 
 The [web proxy and graphics bridge tests](EFI-TEST.md#public-web-access-through-the-host)
 cover public GET requests through a host proxy and a cube that sends OpenGL
-quads to the host. Use `python3 test-gl-bridge.py --reference --guest --library`
+quads to the host. With a disposable NAT installer, run
+`python3 -B test-guest-http.py` to verify a CFNetwork download against
+the host's SHA-256 digest. Use `python3 test-gl-bridge.py --reference --guest --library`
 for the standalone cube with an optional per-process library. Use
 `--compare` for [paired draw measurements](EFI-TEST.md#measuring-guest-pixel-submission)
 or `--verify` for guest RGB readback. The library trims blank columns in
