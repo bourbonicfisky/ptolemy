@@ -11,6 +11,8 @@ case "$1" in
 esac
 disc=$(printf '%s' "$1" | sed 's/,/,,/g')
 src=$(dirname "$0")
+. "$src/display-mode.sh"
+echo "Requested GOP mode $resolution" >&2
 contents="${UTM_APP:-/Applications/UTM.app}/Contents"
 f="$contents/Frameworks"
 data="$contents/Resources/qemu"
@@ -21,7 +23,7 @@ echo "VM workspace $tmp" >&2
 mkdir -p "$tmp/esp/EFI/BOOT"
 clang "$src/utm-main.c" "$f/qemu-x86_64-softmmu.framework/qemu-x86_64-softmmu" \
     -Wl,-rpath,"$f" -o "$tmp/qemu"
-clang --target=x86_64-pc-windows-msvc -ffreestanding -mno-red-zone -O2 -Wall \
+clang --target=x86_64-pc-windows-msvc -ffreestanding -mno-red-zone -O2 -Wall "-DPT_WIDTH=$width" "-DPT_HEIGHT=$height" \
     -c "$src/efi-probe.c" -o "$tmp/probe.obj"
 lld-link /subsystem:efi_application /entry:entry /nodefaultlib \
     "/out:$tmp/esp/EFI/BOOT/BOOTX64.EFI" "$tmp/probe.obj"

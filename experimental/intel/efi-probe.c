@@ -1,12 +1,13 @@
-#include "efi.h"
+#include "display-mode.h"
 U entry(void *image, void *table) {
   (void)image;
   Services *bs = *(Services **)((B *)table + 96);
   Graphics *g;
   I pixel = 0x1a87e5, result = 0;
   if (bs->locate(&graphics, 0, (void **)&g) ||
-      g->blt(g, &pixel, 0, 0, 0, 0, 0, 1, 1, 0) ||
-      g->blt(g, &result, 1, 0, 0, 0, 0, 1, 1, 0) ||
+      !select_display(bs, g, PT_WIDTH, PT_HEIGHT) ||
+      g->blt(g, &pixel, 0, 0, 0, PT_WIDTH-1, PT_HEIGHT-1, 1, 1, 0) ||
+      g->blt(g, &result, 1, PT_WIDTH-1, PT_HEIGHT-1, 0, 0, 1, 1, 0) ||
       (result & 0xffffff) != pixel) {
     logline("FAIL: GOP\n");
   } else {

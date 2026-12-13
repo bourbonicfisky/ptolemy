@@ -1,6 +1,6 @@
 // Minimal console control for Apple's EFI loader in a disposable OVMF guest.
 #include "clock.h"
-#include "efi.h"
+#include "display-mode.h"
 static Guid control = {0xf42f7782,
                        0x012e,
                        0x4c12,
@@ -33,35 +33,27 @@ static struct {
 // on separate handles, even when its console has only text protocols.
 static void attach_display(Services *bs, void *out) {
   Graphics *g = 0;
-  if (!out || !bs->handle(out, &graphics, (void **)&g))
+  if (!out)
     return;
-  if (bs->locate(&graphics, 0, (void **)&g) || !g || !g->mode ||
-      !g->mode->base || !g->mode->info || g->mode->info->format > 1) {
-    logline("No direct GOP framebuffer\n");
-    return;
-  }
-  U (*install)(void **, Guid *, I, void *) = *(void **)((B *)bs + 128);
-  if (install(&out, &graphics, 0, g)) {
-    logline("Console GOP install failed\n");
-    return;
-  }
-  logline("Console GOP attached\n");
-  // Prefer a larger desktop where available. Keep the firmware mode otherwise.
-  U (*release)(void *) = *(void **)((B *)bs + 72);
-  for (I i = 0; i < g->mode->count; ++i) {
-    ModeInfo *info = 0;
-    U size = 0;
-    if (g->query(g, i, &size, &info))
-      continue;
-    I match = size >= sizeof(*info) && info->width == 1024 &&
-              info->height == 768 && info->format == 1;
-    release(info);
-    if (match) {
-      if (g->mode->current == i || !g->set(g, i))
-        logline("GOP 1024x768\n");
-      break;
+  if (bs->handle(out, &graphics, (void **)&g)) {
+    if (bs->locate(&graphics, 0, (void **)&g) || !g || !g->mode ||
+        !g->mode->base || !g->mode->info || g->mode->info->format > 1) {
+      logline("No direct GOP framebuffer\n");
+      return;
     }
+    U (*install)(void **, Guid *, I, void *) = *(void **)((B *)bs + 128);
+    if (install(&out, &graphics, 0, g)) {
+      logline("Console GOP install failed\n");
+      return;
+    }
+    logline("Console GOP attached\n");
   }
+  if (select_display(bs, g, PT_WIDTH, PT_HEIGHT))
+    logline("GOP requested mode active\n");
+  else if ((PT_WIDTH != 1024 || PT_HEIGHT != 768) && select_display(bs, g, 1024, 768))
+    logline("GOP fallback 1024x768\n");
+  else
+    logline("GOP requested mode unavailable\n");
 }
 U mount_disc(Services *bs);
 U entry(void *image, void *table) {
