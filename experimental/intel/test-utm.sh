@@ -15,6 +15,9 @@ clang utm-main.c "$frameworks/qemu-x86_64-softmmu.framework/qemu-x86_64-softmmu"
 "$QEMU" --version
 python3 probe.py
 python3 -B test-optics.py
+if [ "${PT_SNOW_IDLE:-0}" = 1 ]; then
+    python3 -B test-snow-idle.py "${PT_OPTICS_QEMU:?Set PT_OPTICS_QEMU for idle tests}" --data "$QEMU_DATA"
+fi
 if [ -n "${PT_OPTICS_QEMU:-}" ]; then
     python3 -B test-optics-pci.py "$PT_OPTICS_QEMU" --data "$QEMU_DATA"
     python3 -B test-optics-pci.py "$PT_OPTICS_QEMU" --data "$QEMU_DATA" --x1600
@@ -75,6 +78,7 @@ check_metal "$tmp/display" --metal-test
 check_metal python3 -B test-optics.py --metal
 if [ -n "${PT_OPTICS_QEMU:-}" ]; then
     check_metal python3 -B test-optics-pci.py "$PT_OPTICS_QEMU" --data "$QEMU_DATA" --metal
+    check_metal python3 -B test-optics-pci.py "$PT_OPTICS_QEMU" --data "$QEMU_DATA" --x1600 --metal
     check_metal python3 -B test-optics-pci.py "$PT_OPTICS_QEMU" --data "$QEMU_DATA" --primary --metal
 fi
 check_metal python3 -B test-gl-overlay.py "$tmp/display" --metal

@@ -20,6 +20,10 @@ def expected(primary=False, x1600=False):
     # Geometric reference, independent of the command processor and shaders.
     triangles = [(16, 16, 32, 31, 'ff0000'), (20, 20, 16, 15, 'bf0040')]
     if x1600:
+        # The sprite samples columns 1 and 2. Row 1 is black.
+        for y in (4, 5):
+            start = (640*y + 36)*3
+            pixels[start:start+24] = bytes.fromhex('123456'*4 + 'abcdef'*4)
         triangles.extend([(50, 50, 12, 11, '123456'), (4, 50, 12, 11, 'ffff00'),
                           (25, 50, 12, 11, 'abcdef')])
     for left, top, width, height, color in triangles:
@@ -116,14 +120,14 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('qemu', type=Path)
     parser.add_argument('--data', type=Path, default=Path('/Applications/UTM.app/Contents/Resources/qemu'))
-    parser.add_argument('--check-permissions', action='store_true', help='exercise both invalid PCIe page permissions')
+    parser.add_argument('--check-permissions', action='store_true', help='exercise invalid PCIe mappings and permissions')
     parser.add_argument('--primary', action='store_true', help='also test RV530 1024x768 linear scanout')
-    parser.add_argument('--x1600', action='store_true', help='test PCIe and indexed RV530 identification with the R300 packet stream')
+    parser.add_argument('--x1600', action='store_true', help='test PCIe, indexed RV530 identification and R500 rendering')
     parser.add_argument('--metal', action='store_true', help='require the production Optics renderer')
     args = parser.parse_args()
     if args.check_permissions and args.primary:
         parser.error('the primary mode exercises disabled permission checks')
-    for deny in (('ring', 'fence') if args.check_permissions else (None,)):
+    for deny in (('ring', 'fence', 'empty', 'address') if args.check_permissions else (None,)):
         with tempfile.TemporaryDirectory(dir=vm_root()) as temp:
             run(Path(temp), args.qemu.resolve(strict=True), args.data.resolve(strict=True),
                 args.metal, args.x1600 or args.check_permissions, args.primary, deny)

@@ -24,13 +24,30 @@ struct PtOptics {
     uint8_t *pixels;
     uint8_t *dma;
     uint32_t *cached;
+    uint32_t touched[256];
+    unsigned touched_count;
     uint32_t pcie[256], mc[256], pcie_index, mc_index;
     bool fault, metal, trace_x1600;
-    unsigned traces, width, height;
+    unsigned traces, ring_reports, width, height;
+    uint64_t reported_draws;
     uint8_t reads[16384];
     QEMUTimer *blank_timer;
     bool core_irq, blank, blank_mask, enabled;
 };
+
+/* Each submission needs a fresh snapshot even when the PTE is
+ * unchanged. Most submissions use only a few of the 131072 pages.
+ * On overflow use the full clear, including pages beyond the list. */
+static void pt_invalidate_pages(PtOptics *s)
+{
+    if (s->touched_count > ARRAY_SIZE(s->touched)) {
+        memset(s->cached, 0, RV_PAGES * sizeof(*s->cached));
+    } else {
+        for (unsigned i = 0; i < s->touched_count; ++i)
+            s->cached[s->touched[i]] = 0;
+    }
+    s->touched_count = 0;
+}
 
 static void pt_irq(void *opaque, int level)
 {
@@ -62,10 +79,14 @@ static int pt_page(void *opaque, const uint8_t *vram, size_t bytes, uint64_t gpu
     }
     uint32_t entry = ldl_le_p(vram + at);
     uint64_t pa = (uint64_t)(entry & ~15u) << 8;
-    /* TX_GART_CNTL.CHK_RW_VALID_EN is clear in Snow Leopard (0x47).
-     * An indirect command buffer may carry only the writable bit. Keep
-     * empty slots invalid and never relax the physical DMA bounds. */
-    if (!(entry & (RV_READ | RV_WRITE)) || pa >= 2 * GiB || (pa >= 0xa0000 && pa < 0x100000)) {
+    /* Snow Leopard clears TX_GART_CNTL.CHK_RW_VALID_EN (0x47).
+     * In this mode a mapped page need not carry access bits. Never
+     * accept an empty slot, a flagless null page or out-of-range DMA. */
+    if ((!pa && !(entry & (RV_READ | RV_WRITE))) || pa >= 2 * GiB ||
+        (pa >= 0xa0000 && pa < 0x100000)) {
+        if (s->trace_x1600)
+            fprintf(stderr, "pt-x1600 invalid mapping gpu=%08" PRIx64 " flags=%x empty=%d write=%d\n",
+                    gpu, entry & 15, !entry, write);
         return -1;
     }
     if (!(r[0x10] & RV_CHECK_RW)) {
@@ -80,6 +101,11 @@ static int pt_page(void *opaque, const uint8_t *vram, size_t bytes, uint64_t gpu
             memset(s->dma + *offset, 0, RV_PAGE);
         } else if (pci_dma_read(pci, pa, s->dma + *offset, RV_PAGE) != MEMTX_OK) {
             return -1;
+        }
+        if (!s->cached[page] && s->touched_count <= ARRAY_SIZE(s->touched)) {
+            if (s->touched_count < ARRAY_SIZE(s->touched))
+                s->touched[s->touched_count] = page;
+            s->touched_count++;
         }
         s->cached[page] = entry;
     }
@@ -265,7 +291,7 @@ static void reg_write(void *opaque, hwaddr addr, uint64_t data, unsigned size)
     if (reg) {
         *reg = deposit32(*reg, (addr & 3) * 8, size * 8, data);
         if (reg == &s->pcie[0x10] && (*reg & 0x100)) {
-            memset(s->cached, 0, RV_PAGES * sizeof(*s->cached));
+            pt_invalidate_pages(s);
         }
         if (reg == &s->mc[4] || reg == &s->mc[5]) {
             pt_radeon_mmio(s->card, reg == &s->mc[4] ? 0x148 : 0x14c, (uint8_t *)reg, 4, 1);
@@ -279,7 +305,7 @@ static void reg_write(void *opaque, hwaddr addr, uint64_t data, unsigned size)
             return;
         }
         if (s->cached) {
-            memset(s->cached, 0, RV_PAGES * sizeof(*s->cached));
+            pt_invalidate_pages(s);
         }
         if (!s->cached && pci_dma_read(pci, 0, s->dma, PT_DMA_BYTES) != MEMTX_OK) {
             s->fault = true;
@@ -296,8 +322,11 @@ static void reg_write(void *opaque, hwaddr addr, uint64_t data, unsigned size)
         s->enabled = (data & 1) && s->width == 1024;
         rv_schedule(s);
     }
-    if (s->trace_x1600 && addr == 0x714 && s->traces < 8192) {
-        pt_optics_report(s->card);
+    /* Mode programming can exhaust the register trace before the
+     * first GL context starts. Bound ring diagnostics independently. */
+    if (s->trace_x1600 && addr == 0x714 && (s->ring_reports < 4096 || s->fault)) {
+        s->ring_reports++;
+        pt_optics_report(s->card, &s->reported_draws, s->ring_reports % 32 == 0 || s->fault);
     }
 }
 
@@ -409,7 +438,8 @@ static void pt_reset(DeviceState *dev)
     PtOptics *s = PT_OPTICS(dev);
     s->core_irq = s->blank_mask = s->blank = s->enabled = false;
     timer_del(s->blank_timer);
-    s->traces = 0;
+    s->traces = s->ring_reports = 0;
+    s->reported_draws = 0;
     memset(s->reads, 0, sizeof(s->reads));
     s->width = PT_WIDTH;
     s->height = PT_HEIGHT;
@@ -417,9 +447,7 @@ static void pt_reset(DeviceState *dev)
     s->pcie_index = s->mc_index = 0;
     memset(s->mc, 0, sizeof(s->mc));
     memset(s->pcie, 0, sizeof(s->pcie));
-    if (s->cached) {
-        memset(s->cached, 0, RV_PAGES * sizeof(*s->cached));
-    }
+    pt_invalidate_pages(s);
     memset(s->dma, 0, PT_DMA_BYTES);
     s->fault = pt_radeon_reset(s->card) != 0;
     if (s->trace_x1600 && !s->fault) {

@@ -240,7 +240,14 @@ mapped:
 %else
     mov dword [edi+0x3b80000], (ring_pa >> 8) | 8
 %endif
-%ifdef DENY_FENCE
+%ifdef DENY_EMPTY
+    mov dword [edi+0x3b80004], 0
+%elifdef RV_BOOT
+    ; The readback target is address-only when page checks are off.
+    mov dword [edi+0x3b80004], fence_pa >> 8
+%elifdef DENY_ADDRESS
+    mov dword [edi+0x3b80004], fence_pa >> 8
+%elifdef DENY_FENCE
     mov dword [edi+0x3b80004], (fence_pa >> 8) | 8
 %else
     mov dword [edi+0x3b80004], (fence_pa >> 8) | 4
@@ -248,7 +255,13 @@ mapped:
     pcie_write 0x13, 0x3b80000
     pcie_write 0x14, gart
     pcie_write 0x16, gart+8192
+%ifdef DENY_EMPTY
+    %define DISABLE_PAGE_CHECKS
+%endif
 %ifdef RV_BOOT
+    %define DISABLE_PAGE_CHECKS
+%endif
+%ifdef DISABLE_PAGE_CHECKS
     pcie_write 0x10, 0x147
     pcie_write 0x10, 0x47
 %else
@@ -289,6 +302,14 @@ mapped:
     check [edi+fb+4*(640*51+51)], 0xff123456
     check [edi+fb+4*(640*51+5)], 0x40ffff00
     check [edi+fb+4*(640*51+26)], 0x00abcdef
+    ; Append a different fence in the same physical ring page. The
+    ; second doorbell must refetch guest bytes even with identical PTEs.
+    mov bl, 'R'
+    mov dword [ring_pa + end_packet-packet], 0x15e0>>2
+    mov dword [ring_pa + end_packet-packet+4], 0x5678dcba
+    mov dword [esi+0x714], (end_packet-packet)/4+2
+    check [fence_pa], 0x5678dcba
+    check [esi+0x710], (end_packet-packet)/4+2
 %endif
 %ifdef RV_BOOT
     mov bl, 'P'
@@ -356,7 +377,7 @@ blank_irq:
     mov dword [esi+0x6534], 16
     jmp irq_done
 %endif
-times 1536-($-$$) db 0
+align 64, db 0
 %include "packet.inc"
 %ifdef X1600
 times 3072-($-$$) db 0

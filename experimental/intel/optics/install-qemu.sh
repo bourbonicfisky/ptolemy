@@ -7,6 +7,7 @@ tree=$1
 [ "$(cat "$tree/VERSION")" = 10.0.2 ] || exit 1
 dest="$tree/hw/display"
 [ ! -e "$dest/pt-optics.c" ] || exit 1
+patch -d "$tree" -p1 < "$here/snow-idle.patch"
 sh "$here/build.sh" "$dest/libptoptics.a" pci
 cp "$here/pt-optics.c" "$here/pci-core.h" "$dest/"
 cat >> "$dest/meson.build" <<'MESON'

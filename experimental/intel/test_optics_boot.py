@@ -1,5 +1,6 @@
 """Reject partial X1600 boots, even when Darwin got to launchd."""
 from pathlib import Path
+import json
 import runpy
 import unittest
 
@@ -36,11 +37,35 @@ class OpticsBootTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'framebuffer mismatch'):
             check(other, True)
 
+    def test_metal_requires_timed_draws(self):
+        metrics = dict(draws=2, passes=1, batches=1, gpuNS=100, unsupported=0)
+
+        def sample(state='ready', **changes):
+            return 'pt-metal ' + json.dumps(dict(state=state, metrics={**metrics, **changes})) + '\n'
+
+        self.assertTrue(check(BOOT + sample(gpuNS=0) + sample(), metal=True))
+        for extra in ['', sample(gpuNS=None), sample(draws=0), sample(batches=0), sample(passes=0),
+                      sample() + sample('failed'), sample(unsupported=1)]:
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, 'Metal'):
+                check(BOOT + extra, metal=True)
+        with self.assertRaisesRegex(ValueError, 'AppleDisplay'):
+            check(BOOT.replace('AppleDisplay', 'missing') + sample(), metal=True)
+
+    def test_malformed_metal_reports(self):
+        for data in ('{', 'null', '{"metrics":[]}', '{"metrics":{"gpuNS":"1"}}',
+                     '{"metrics":{"passes":true}}', '{"metrics":{"draws":-1}}'):
+            with self.subTest(data=data), self.assertRaisesRegex(ValueError, 'Metal'):
+                check(BOOT + 'pt-metal ' + data, metal=True)
+
     def test_primary_requires_draw(self):
         idle = BOOT.replace('draws=1', 'draws=0')
         self.assertTrue(check(idle))
         with self.assertRaisesRegex(ValueError, 'No completed'):
             check(idle, True)
+
+    def test_late_refusal(self):
+        with self.assertRaisesRegex(ValueError, 'refused draw'):
+            check(BOOT + 'optics-frontend: draw refused (opcode 34): unsupported US instruction', True)
 
     def test_initial_clocks(self):
         for old, new in [('00000460', '00000000'), ('000003a0', '00000000'),

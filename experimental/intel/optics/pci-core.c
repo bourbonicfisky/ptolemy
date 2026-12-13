@@ -54,7 +54,7 @@ int pt_optics_scan(PtRadeon *card, uint8_t *out, unsigned width, unsigned height
            w == width && h == height && bpp == 32 && line == width * 4;
 }
 
-void pt_optics_report(PtRadeon *card)
+void pt_optics_report(PtRadeon *card, uint64_t *reported_draws, int force)
 {
     OpticsFrontendStats s;
     optics_frontend_stats(card, &s);
@@ -64,4 +64,16 @@ void pt_optics_report(PtRadeon *card)
             s.packets, s.writebacks, s.draws, s.blits,
             s.packets_refused + s.draws_refused + s.blits_refused,
             s.translate_faults, s.last_fault_address, s.last_refused_opcode, s.failed);
+    // Only the Metal executor exposes renderer counters. Sample after
+    // the ring drain so a queued draw alone cannot establish GPU work.
+    // Avoid a renderer query and JSON serialization for every fence.
+    // Periodic samples still pick up delayed GPU completion times.
+    if (s.draws && (force || s.failed || s.draws != *reported_draws)) {
+        *reported_draws = s.draws;
+        OpticsStatus status;
+        char json[2048];
+        optics_frontend_status(card, &status);
+        if ((status.features & OPTICS_ENGINE) && optics_status_json(&status, json, sizeof json))
+            fprintf(stderr, "pt-metal %s\n", json);
+    }
 }

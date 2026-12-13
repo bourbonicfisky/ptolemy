@@ -10,10 +10,17 @@
 static int solid(unsigned red, unsigned green, unsigned blue) {
     unsigned char pixels[32*32*4];
     glReadPixels(0, 0, 32, 32, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-    if (glGetError() != GL_NO_ERROR) return 0;
+    GLenum error = glGetError();
+    if (error != GL_NO_ERROR) {
+        printf("FAIL OpenGL readback error 0x%x\n", error);
+        return 0;
+    }
     for (int i = 0; i < sizeof pixels; i += 4)
-        if (pixels[i] != red || pixels[i+1] != green || pixels[i+2] != blue || pixels[i+3] != 255)
+        if (pixels[i] != red || pixels[i+1] != green || pixels[i+2] != blue || pixels[i+3] != 255) {
+            printf("FAIL pixel %d,%d RGBA %u %u %u %u\n", (i / 4) % 32, i / 128,
+                   pixels[i], pixels[i+1], pixels[i+2], pixels[i+3]);
             return 0;
+        }
     return 1;
 }
 
@@ -36,11 +43,22 @@ static int draw(CGLContextObj ctx, CGLPixelFormatObj fmt) {
     if (!solid(255, 0, 0)) return 0;
     puts("PASS accelerated OpenGL rectangle");
     // Core Image lived inside QuartzCore on 10.6. Resolve its classes there.
-    if (!dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore", RTLD_NOW))
-        return 0;
+    void *qc = dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore", RTLD_NOW);
+    NSString **working = qc ? dlsym(qc, "kCIContextWorkingColorSpace") : NULL;
+    if (!working || !*working) return 0;
+    // Use one RGB space from input through output. A display profile
+    // conversion would change the code values being checked here.
+    CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceGenericRGBLinear);
+    if (!rgb) return 0;
+    NSDictionary *options = [NSDictionary dictionaryWithObject:(id)rgb forKey:*working];
     CIContext *ci = [NSClassFromString(@"CIContext") contextWithCGLContext:ctx
-                          pixelFormat:fmt colorSpace:NULL options:nil];
-    CIColor *red = [NSClassFromString(@"CIColor") colorWithRed:1 green:0 blue:0 alpha:1];
+                          pixelFormat:fmt colorSpace:rgb options:options];
+    const CGFloat components[] = {1, 0, 0, 1};
+    CGColorRef inputColor = CGColorCreate(rgb, components);
+    CGColorSpaceRelease(rgb);
+    if (!inputColor) return 0;
+    CIColor *red = [NSClassFromString(@"CIColor") colorWithCGColor:inputColor];
+    CGColorRelease(inputColor);
     CIImage *input = [NSClassFromString(@"CIImage") imageWithColor:red];
     CIFilter *invert = [NSClassFromString(@"CIFilter") filterWithName:@"CIColorInvert"];
     if (!ci || !input || !invert) return 0;
@@ -60,6 +78,7 @@ static int draw(CGLContextObj ctx, CGLPixelFormatObj fmt) {
 }
 
 int main(void) {
+    setbuf(stdout, NULL);
     NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
     void *cg = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_NOW);
     unsigned (*mainDisplay)(void) = cg ? dlsym(cg, "CGMainDisplayID") : NULL;

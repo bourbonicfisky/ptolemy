@@ -1224,8 +1224,12 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
      * pointer reaches past the texture coordinates (otherwise refused), so no other draw changes. */
     uint32_t f0 = R(VAP_OUT_VTX_FMT_0), f1 = R(VAP_OUT_VTX_FMT_1);
     /* RV530 bypass can omit the PVS output texture widths. For one
-     * texture vector after position, RS_COUNT gives its scalar count. */
-    if (r500 && bypass && vectors == 2 && f0 == 1 && !f1 && (R(RS_COUNT) & 127) <= 4)
+     * texture vector after position, RS_COUNT gives its scalar count.
+     * WindowServer also sends XY and a padding scalar for a point
+     * with GB_ENABLE.POINT_STUFF and TEX0_SOURCE. In that case the
+     * rasterizer supplies S,T from GA_POINT, not the second vector. */
+    bool point_tex0 = d->sprite && (R(0x4008) & 0x10001) == 0x10001;
+    if (r500 && bypass && !point_tex0 && vectors == 2 && f0 == 1 && !f1 && (R(RS_COUNT) & 127) <= 4)
         f1 = R(RS_COUNT) & 127;
     d->diag_out_fmt[0] = f0;
     d->diag_out_fmt[1] = f1;

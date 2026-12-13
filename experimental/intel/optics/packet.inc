@@ -150,6 +150,18 @@ packet:
     dd 25.0, 50.0, 0.625, 0.25
     dd 37.0, 50.0, 0.625, 0.25
     dd 25.0, 61.0, 0.625, 0.25
+    ; WindowServer copies a framebuffer region using a single point.
+    ; XY and a zero scalar share the stream with generated S,T.
+    reg 0x4008, 0x10001
+    reg 0x20b4, 3
+    reg 0x2150, 0x26000001
+    reg 0x21e0, 0xfb24fb08
+    reg 0x4200, 0x3e800000
+    reg 0x4204, 0x3f800000
+    reg 0x4208, 0x3f400000
+    reg 0x420c, 0
+    reg 0x421c, (48<<16)|24
+    dd 0xc0033500, 0x10031, 40.0, 6.0, 0.0
 %endif
     dd 0x15e0>>2, 0x1234abcd
 end_packet:

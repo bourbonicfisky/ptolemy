@@ -35,6 +35,7 @@ mkdir "$tmp/build"
     ninja -j8 qemu-system-x86_64
 ) > "$out/build.log" 2>&1 || { tail -30 "$out/build.log" >&2; exit 1; }
 cp "$tmp/build/qemu-system-x86_64" "$out/qemu-system-x86_64"
+python3 -B test-snow-idle.py "$out/qemu-system-x86_64"
 python3 -B test-optics-pci.py "$out/qemu-system-x86_64"
 python3 -B test-optics-pci.py "$out/qemu-system-x86_64" --x1600
 python3 -B test-optics-pci.py "$out/qemu-system-x86_64" --primary

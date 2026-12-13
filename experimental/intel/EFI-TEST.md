@@ -503,7 +503,9 @@ Run host-only tests from this directory with
   The 100 ppm offset also clears the 1,000,067,800 Hz threshold for the
   fast commpage clock routine.
 - idlehalt=0 avoids an MWAIT general protection fault in the power management
-  driver under TCG. This can keep the host CPUs busy during the probe.
+  driver under stock TCG. This can keep the host CPUs busy during the probe.
+  The [private X1600 installer](optics/README.md#read-only-retail-installer)
+  supports an experimental PT_SNOW_IDLE=1 override with a rebuilt emulator.
   io=0x4 logs driver starts.
 
 ## Observed results

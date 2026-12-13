@@ -114,13 +114,25 @@ changes the constant between draws and samples two adjacent texels
 using an installer fragment shader on a third triangle. The last two
 triangles check a projected alpha mask with separate colour and UV
 interpolators and a normalized texture lookup in vertex bypass mode.
-The guest checks RGBA samples before switching surfaces. The host
+A final point sprite copies two columns and two rows of a texture
+using the WindowServer bypass stream. The generated coordinates must
+override the extra scalar or all four corners sample the same texel.
+The guest checks RGBA samples before switching surfaces. It also
+appends a second fence in the same mapped ring page and checks that
+the next submission sees the new data. Each submission invalidates
+its cached PCIe pages. Up to 256 distinct pages are tracked individually.
+Larger submissions fall back to clearing the entire page cache. The host
 compares the full RGB scanout. The second checks panel power transitions,
 1024×768 scanout, virtual raster timing, vertical blank interrupt
 delivery and acknowledgement, a framebuffer flip and a clipped ARGB
-cursor blended over blue. The third test denies read access to the ring
-and write access to the fence in separate boots. It checks that both
-fault at the expected GPU address and neither completes a writeback.
+cursor blended over blue. Snow Leopard programs TX_GART_CNTL to 0x47,
+disabling per-page permission checks. Its OpenGL readback target has
+a physical address with no access flags. The primary test exercises
+this mapping for the fence. Empty slots are always invalid. The third
+test checks four rejected mappings, including missing ring read or
+fence write access, an empty slot with checks off and an address-only
+slot with checks on. Each must fault at the expected GPU address with
+no writeback.
 All three repeat after reset. Add `--metal` to
 exercise the Metal backend. A missing device returns 77.
 
@@ -138,6 +150,29 @@ python3 optics/check-boot.py "$LOGDIR/secondary.log"
 PT_RV_BOOT=1 sh boot-snow.sh "$INSTALLER" > "$LOGDIR/primary.log" 2>&1
 python3 optics/check-boot.py --primary "$LOGDIR/primary.log"
 ```
+
+For the optional CPU experiment, rebuild the private emulator with
+`optics/build-pci.sh` and point PT_OPTICS_QEMU at the new binary. With
+the installer exports above, run
+
+```sh
+PT_SNOW_IDLE=1 PT_CPU_SAMPLE=1 PT_RV_BOOT=1 PT_RV_METAL=1 \
+    sh boot-snow.sh "$INSTALLER" > "$LOGDIR/idle.log" 2>&1
+python3 optics/check-boot.py --metal "$LOGDIR/idle.log"
+grep '^CPU_SAMPLE ' "$LOGDIR/idle.log"
+```
+
+PT_SNOW_IDLE removes the default `idlehalt=0` boot argument and enables
+`core2duo,pt-snow-idle=on`. Under multi-threaded TCG, MWAIT with ECX=1
+can sleep until a vCPU kick or a requested 1 ms timeout. The timeout
+allows the guest to recheck memory because TCG lacks MONITOR store
+tracking. Host scheduling can delay wakeups. Leave the option off for
+stock QEMU. The build runs `test-snow-idle.py` to check fault behavior.
+
+PT_CPU_SAMPLE independently logs elapsed seconds, cumulative QEMU CPU
+time, recent CPU percent and resident KiB about every five seconds.
+For average CPU percent, divide the change in CPU seconds by the change
+in elapsed seconds and multiply by 100. One fully busy host core is 100%.
 
 The secondary configuration retains standard VGA. PT_RV_BOOT redirects
 the EFI framebuffer to slot 3 and supplies a preferred 1024×768 EDID.
@@ -159,9 +194,31 @@ offset of 1440 discarded the entire rectangle. The RV530
 path translates single-target multiply and move operations, normalized
 and unscaled 2D texture reads, and projected alpha masks to the shared
 shader decoder. It rejects unsupported instruction ranges and partial
-texture writes that would lose a live channel. The test in test-r500.c
-covers installer texture programs, CPU results and MSL source generation.
-Hardware execution needs a separate Metal test.
+texture writes that would lose a live channel.
+
+Opening the installer Utilities menu exercises a nine-tap filter.
+Optics translates the coordinate arithmetic, groups of unscaled
+lookups and weighted sums into consecutive US nodes. It reserves
+temporaries 16 through 31 for normalized coordinates and rejects
+dependent lookups within a group. The GL passthrough vertex program
+uses slots 1022 and 1023. Short straight-line programs in high slots
+are relocated to the decoder's 256-instruction window. The test in
+test-r500.c covers high slots, installer texture programs, sample
+positions, CPU results and MSL source generation.
+The strict test-utm.sh suite also runs the X1600 pixel test on Metal.
+Use the following commands to check the actual installer workload.
+
+```sh
+PT_RV_BOOT=1 PT_RV_METAL=1 sh boot-snow.sh "$INSTALLER" > "$LOGDIR/metal.log" 2>&1
+python3 optics/check-boot.py --metal "$LOGDIR/metal.log"
+```
+
+The Metal check includes the primary checks and requires the renderer
+to report draws, passes, submitted batches and positive GPU time after
+a ring drain. A failed renderer or unsupported work fails the check.
+The first 4096 ring reports are sampled independently of the
+8192-access register trace. Metal counters are sampled when the draw
+count changes, at every 32nd report after drawing starts and on failure.
 
 ### Guest rendering checks
 
@@ -170,7 +227,16 @@ PT_GPU_DISC adds a second read-only ISO. In the installer Terminal run
 for the strict check. The latter requires Quartz Extreme on the main
 display, an accelerated CGL pixel format with recovery disabled, a red
 OpenGL rectangle and cyan output from Core Image CIColorInvert. Both
-readbacks check all 1024 pixels. A software renderer cannot satisfy the
+readbacks check all 1024 pixels. The Core Image input, working
+space and output use Generic RGB Linear so display profile conversion
+does not change the expected byte values. A software renderer cannot satisfy the
 CGL requirement. To verify host GPU execution, repeat with PT_RV_METAL=1
 and correlate guest results with Metal draw activity. A hardware CGL
 context alone cannot prove where every filter ran.
+
+On the retail 10.6 installer the primary Metal configuration reached
+Terminal through the Utilities menu. The strict check reported Quartz
+Extreme enabled, ATI Radeon X1600 OpenGL Engine 2.0 ATI-1.6.0 and
+passed both readbacks on two cold boots. The Metal counters include
+WindowServer and Terminal. The result covers this installer and filter,
+with installed systems and broader application compatibility still open.

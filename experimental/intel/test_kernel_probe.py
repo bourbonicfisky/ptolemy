@@ -15,6 +15,17 @@ probe = runpy.run_path(str(Path(__file__).with_name('kernel-probe.py')))
 
 
 class BootProbeTests(unittest.TestCase):
+    def test_cpu_sampling(self):
+        with patch.object(subprocess, 'run') as run, patch('builtins.print') as output:
+            run.return_value = subprocess.CompletedProcess([], 0, ' 1:20.50  22.1  4096\n')
+            probe['sample_cpu'](123, 5.123)
+            run.assert_called_once_with(['/bin/ps', '-o', 'time=,pcpu=,rss=', '-p', '123'],
+                                        capture_output=True, text=True)
+            output.assert_called_once_with('CPU_SAMPLE', 5.12, '1:20.50  22.1  4096', flush=True)
+            run.return_value = subprocess.CompletedProcess([], 1, '')
+            probe['sample_cpu'](123, 10)
+            output.assert_called_once()
+
     def test_monitor_disconnect_during_shutdown(self):
         with subprocess.Popen([sys.executable, '-c', 'pass'], stdin=subprocess.PIPE) as guest:
             guest.wait(timeout=4)

@@ -14,4 +14,4 @@ int pt_radeon_mmio(PtRadeon *, uint32_t, uint8_t *, unsigned, int);
 int pt_radeon_vram(PtRadeon *, uint32_t, uint8_t *, unsigned, int);
 int pt_radeon_reset(PtRadeon *);
 void pt_radeon_close(PtRadeon *);
-void pt_optics_report(PtRadeon *);
+void pt_optics_report(PtRadeon *, uint64_t *reported_draws, int force);

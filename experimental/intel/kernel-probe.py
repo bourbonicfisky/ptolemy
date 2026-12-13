@@ -26,6 +26,15 @@ PROC_NAME = 0x2bc  # _proc_name in the same x86_64 kernel
 STARTUP_TASKS = {b'WindowServer', b'LCA', b'fontd', b'ReportCrash', b'Mac OS X Install'}
 
 
+def sample_cpu(pid, elapsed):
+    # Darwin ps reports cumulative CPU time, recent utilization (100% per
+    # logical CPU) and resident KiB. Never include guest command arguments.
+    result = subprocess.run(['/bin/ps', '-o', 'time=,pcpu=,rss=', '-p', str(pid)],
+                            capture_output=True, text=True)
+    if result.returncode == 0 and result.stdout.strip():
+        print('CPU_SAMPLE', round(elapsed, 2), result.stdout.strip(), flush=True)
+
+
 def start_guest(args, descriptors=()):
     options = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     source = os.environ.get('PT_OSK_FILE')
@@ -256,6 +265,8 @@ def main(args):
         stack.enter_context(vm_proxy())
         descriptors = (peer.child.fileno(),) if peer else ()
         guest = stack.enter_context(start_guest(args + devices + target_args(work), descriptors))
+        cpu_start = time.monotonic()
+        next_cpu = cpu_start if os.environ.get('PT_CPU_SAMPLE') == '1' else None
         try:
             if peer:
                 peer.child.close()
@@ -279,6 +290,10 @@ def main(args):
                     next_probe = time.monotonic() + (1 if started else 0.25)
                 if peer:
                     peer.poll()
+                if next_cpu is not None and time.monotonic() >= next_cpu:
+                    now = time.monotonic()
+                    sample_cpu(guest.pid, now - cpu_start)
+                    next_cpu = now + 5
                 log = read(serial)
                 if guest.poll() is not None or 'echo %lasterror%' in log or 'panic(cpu' in log:
                     break

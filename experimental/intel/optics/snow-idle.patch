@@ -1,0 +1,51 @@
+--- a/target/i386/cpu.h
++++ b/target/i386/cpu.h
+@@ -2172,6 +2172,7 @@
+ 
+     bool check_cpuid;
+     bool enforce_cpuid;
++    bool pt_snow_idle;
+     /*
+      * Force features to be enabled even if the host doesn't support them.
+      * This is dangerous and should be done only for testing CPUID
+--- a/target/i386/cpu.c
++++ b/target/i386/cpu.c
+@@ -8843,6 +8843,7 @@
+ 
+     DEFINE_PROP_BOOL("check", X86CPU, check_cpuid, true),
+     DEFINE_PROP_BOOL("enforce", X86CPU, enforce_cpuid, false),
++    DEFINE_PROP_BOOL("pt-snow-idle", X86CPU, pt_snow_idle, false),
+     DEFINE_PROP_BOOL("x-force-features", X86CPU, force_features, false),
+     DEFINE_PROP_BOOL("kvm", X86CPU, expose_kvm, true),
+     DEFINE_PROP_UINT32("phys-bits", X86CPU, phys_bits, 0),
+--- a/target/i386/tcg/system/misc_helper.c
++++ b/target/i386/tcg/system/misc_helper.c
+@@ -528,11 +528,27 @@
+ {
+     CPUState *cs = env_cpu(env);
+ 
+-    if ((uint32_t)env->regs[R_ECX] != 0) {
++    uint32_t extensions = env->regs[R_ECX];
++    bool snow = env_archcpu(env)->pt_snow_idle && qemu_tcg_mttcg_enabled();
++
++    if (extensions && !(snow && extensions == 1)) {
+         raise_exception_ra(env, EXCP0D_GPF, GETPC());
+     }
+     cpu_svm_check_intercept_param(env, SVM_EXIT_MWAIT, 0, GETPC());
+     env->eip += next_eip_addend;
++
++    /* Snow Leopard uses the interrupt-break extension advertised by
++     * CPUID.05H. A vCPU kick wakes this wait even with IF clear. TCG
++     * does not track MONITOR stores, so recheck after at most one
++     * requested millisecond. Never block a shared TCG thread. */
++    if (snow && extensions == 1) {
++        bql_lock();
++        if (!cs->interrupt_request && !qatomic_read(&cs->exit_request)) {
++            qemu_cond_timedwait_bql(cs->halt_cond, 1);
++        }
++        bql_unlock();
++        helper_pause(env);
++    }
+ 
+     /* XXX: not complete but not completely erroneous */
+     if (cs->cpu_index != 0 || CPU_NEXT(cs) != NULL) {

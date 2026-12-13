@@ -50,8 +50,10 @@ OpticsStateResult optics_r300_write(OpticsR300State *s, uint32_t a, uint32_t v) 
     if (external(a))
         return OPTICS_STATE_EXTERNAL;
     if (a == 0x2200) {
-        if ((v & ~0x7ffu) || (v & 0x7ffu) >= 1536)
+        if (v >= PVS_WORDS / 4) {
+            s->upload_valid = 0;
             return OPTICS_STATE_RANGE;
+        }
         s->upload = v * 4;
         s->upload_valid = 1;
     } else if (a == 0x2208 || a == 0x2204) { /* VAP_PVS_VECTOR_DATA_REG_128 and VAP_PVS_VECTOR_DATA_REG: both fill the
@@ -61,14 +63,16 @@ OpticsStateResult optics_r300_write(OpticsR300State *s, uint32_t a, uint32_t v) 
             return OPTICS_STATE_UNKNOWN;
         if (s->upload >= PVS_WORDS)
             return OPTICS_STATE_RANGE;
-        if (s->upload < 512 * 4)
+        if (s->upload < (s->r500 ? 1024 : 512) * 4 && s->pvs[s->upload] != v)
             s->pvs_generation = ++generations;
         s->pvs[s->upload++] = v;
     }
-    if (a >= 0x4600 && a < 0x4ac0)
-        s->us_generation = ++generations;
-    if (a == 0x22d0 || a == 0x22d8 || a == 0x22dc)
-        s->pvs_generation = ++generations;
+    if (s->reg[a / 4] != v) {
+        if (a >= 0x4600 && a < 0x4ac0)
+            s->us_generation = ++generations;
+        if (a == 0x22d0 || a == 0x22d8 || a == 0x22dc)
+            s->pvs_generation = ++generations;
+    }
     s->reg[a / 4] = v;
     return OPTICS_STATE_OK;
 }
@@ -115,13 +119,119 @@ static int r500_source(uint32_t address) {
            (int)((address & 31) | ((address & 256) >> 3));
 }
 
+/* WindowServer's separable filter alternates coordinate arithmetic,
+ * unscaled LD groups and weighted sums. Each shared US node runs TEX
+ * before ALU. Finish the preceding node with one normalization per
+ * sample, keeping the original pixel coordinates live for later taps.
+ * Reserve temps 16..31 for those copies and C31 for inverse dimensions. */
+static OpticsStateResult r500_filter(const OpticsR300State *s, unsigned first, unsigned end, OpticsR300Program *out) {
+    uint32_t alu[64][4], tex[16], node[4] = {0};
+    unsigned na = 0, nt = 0, nodes = 0, start = 0, base = 0;
+    unsigned pending = 0;
+    for (unsigned i = first; i <= end; ++i) {
+        const uint32_t *p = s->code[i];
+        if (s->written[i] != 6)
+            return OPTICS_STATE_UNKNOWN;
+        if ((p[0] & 3) == 3) {
+            if (!na || nt == 16 || na == 64 || i == end || (p[0] & ~0x404u) != 0x7803 ||
+                (p[1] & ~0x02000000u) != 0x0c400000 || (p[2] & ~0x000f000fu) != 0xe4000400 ||
+                p[3] || p[4] || p[5])
+                return OPTICS_STATE_UNSUPPORTED;
+            unsigned src = p[2] & 15, dst = (p[2] >> 16) & 15, tmp = 16 + nt;
+            /* All input coordinates are copied before this TEX group. */
+            if (pending & (1u << src))
+                return OPTICS_STATE_UNSUPPORTED;
+            pending |= 1u << dst;
+            alu[na][0] = src | (63 << 6) | (tmp << 18) | (3 << 23);
+            alu[na][1] = 0;
+            alu[na][2] = (4 << 7) | (20 << 14);
+            alu[na++][3] = 16 << 14;
+            tex[nt++] = (1 << 15) | (dst << 6) | tmp;
+            if ((s->code[i + 1][0] & 3) != 3) {
+                if (nodes == 3)
+                    return OPTICS_STATE_UNSUPPORTED;
+                node[nodes] |= start | ((na - start - 1) << 6);
+                start = na;
+                node[++nodes] = (base << 12) | ((nt - base - 1) << 17);
+                base = nt;
+                pending = 0;
+            }
+            continue;
+        }
+        unsigned mask = (p[0] >> 11) & 15, rd = (p[5] >> 4) & 255, ad = (p[4] >> 4) & 255;
+        if (na == 64 || rd >= 16 || ad >= 16 || (p[4] & 0xfc00000f) || (p[5] & 15) ||
+            (i == end ? p[0] != 0x78101 || rd || ad : (p[0] & ~0x7804u) || !mask))
+            return OPTICS_STATE_UNSUPPORTED;
+        uint32_t ra = i == end ? 7 << 26 : (rd << 18) | ((mask & 7) << 23);
+        uint32_t aa = i == end ? 1 << 24 : (ad << 18) | ((mask >> 3) << 23);
+        int a = r500_source(p[1]), b = r500_source(p[1] >> 10), c = r500_source(p[1] >> 20);
+        if (a < 0 || b < 0 || c < 0 || (a >= 16 && a < 32) || (b >= 16 && b < 32) ||
+            (c >= 16 && c < 32) || p[2] >> 30)
+            return OPTICS_STATE_UNSUPPORTED;
+        unsigned add = (p[5] >> 12) & 8191;
+        uint32_t ri;
+        unsigned increment = 0;
+        if (p[3] != 0x2220 && (i == end || (mask & 7) != 3))
+            return OPTICS_STATE_UNSUPPORTED;
+        if (p[3] == 0xdb2420 && add == 0x421 && !(p[1] >> 30)) {
+            ri = (21 << 7) | (4 << 14); /* A.xy + B.xy */
+        } else if ((add == 0x498 || add == 0x4d0) &&
+                   ((p[3] == 0xdb0423 && (p[1] >> 30) == 2) || (p[3] == 0xdb0420 && !(p[1] >> 30)))) {
+            /* A or presub A+B plus literal (1,0,0) or (0,1,0). */
+            ri = (21 << 7) | ((p[3] == 0xdb0423 ? 4 : 20) << 14);
+            increment = add == 0x498 ? 1 : 2;
+        } else if (p[3] == 0x2220 && (add == 0x490 || add == 0x222) && !(p[1] >> 30)) {
+            ri = (5 << 7) | ((add == 0x490 ? 20 : 8) << 14); /* A.rgb * B.xxx + C.rgb */
+        } else
+            return OPTICS_STATE_UNSUPPORTED;
+        uint32_t ai = 16 << 14;
+        if ((mask & 8) || i == end) {
+            int x = r500_source(p[2]), y = r500_source(p[2] >> 10);
+            unsigned args = p[4] >> 12, acc = p[5] >> 25;
+            if (x < 0 || y < 0 || (x >= 16 && x < 32) || (y >= 16 && y < 32) ||
+                (args != 0x8c && args != 0x10c) || (acc != 16 && acc != 13))
+                return OPTICS_STATE_UNSUPPORTED;
+            aa |= x | (y << 6);
+            ai = 9 | ((args == 0x8c ? 3 : 6) << 7) | ((acc == 16 ? 16 : 10) << 14);
+        }
+        alu[na][0] = ra | a | (b << 6) | (c << 12);
+        alu[na][1] = aa;
+        alu[na][2] = ri;
+        alu[na++][3] = ai;
+        if (increment) {
+            if (na == 64)
+                return OPTICS_STATE_UNSUPPORTED;
+            alu[na][0] = rd | (rd << 18) | (increment << 23);
+            alu[na][1] = 0;
+            alu[na][2] = (21 << 7) | (21 << 14);
+            alu[na++][3] = 16 << 14;
+        }
+    }
+    if (!nt || na <= start)
+        return OPTICS_STATE_UNSUPPORTED;
+    node[nodes] |= start | ((na - start - 1) << 6) | (1 << 22);
+    uint32_t *w = out->words;
+    w[0] = nodes;
+    w[1] = 31;
+    w[2] = ((na - 1) << 6) | ((nt - 1) << 18);
+    memcpy(w + 6 - nodes, node, (nodes + 1) * sizeof *node);
+    memcpy(w + 7, tex, nt * sizeof *tex);
+    for (unsigned j = 0; j < 4; ++j)
+        for (unsigned i = 0; i < na; ++i)
+            w[7 + nt + j * na + i] = alu[i][j];
+    out->count = 7 + nt + 4 * na;
+    return OPTICS_STATE_OK;
+}
+
 /* Lower straight-line single-target MAD with a zero addend and an
  * optional 2D LD or projected lookup to the shared shader decoder. */
 static OpticsStateResult r500_program(const OpticsR300State *s, OpticsR300Program *out) {
     uint32_t addr = s->reg[0x4630 / 4];
     unsigned first = addr & 65535, end = addr >> 16;
-    if (end >= 512 || first > end || end - first > 1 || s->reg[0x4638 / 4])
+    if (end >= 512 || first > end || s->reg[0x4638 / 4])
         return OPTICS_STATE_UNSUPPORTED;
+    if (end - first > 1)
+        return r500_filter(s, first, end, out);
     if (s->written[first] != 6 || s->written[end] != 6)
         return OPTICS_STATE_UNKNOWN;
     const uint32_t *alu = s->code[end];
@@ -263,7 +373,7 @@ OpticsStateResult optics_r300_packet(OpticsR300State *s, const PtR2Pm4Packet *p,
             upload = v * 4;
             valid = 1;
         }
-        if (a == 0x2208) {
+        if (a == 0x2208 || a == 0x2204) {
             if (!valid)
                 return OPTICS_STATE_UNKNOWN;
             if (upload++ >= PVS_WORDS)
@@ -318,9 +428,20 @@ OpticsStateResult optics_r300_program(const OpticsR300State *s, PtR2ShaderStage 
         if (r != OPTICS_STATE_OK)
             return r;
         unsigned first = out->words[0] & 1023, last = (out->words[0] >> 20) & 1023;
-        if (last < first || last >= 256)
+        if (last < first || last - first >= 256)
             return OPTICS_STATE_RANGE;
         out->flow = s->reg[0x22dc / 4];
+        if (last >= 256) {
+            /* X1600 places the GL passthrough at slots 1022 and 1023.
+             * Relocate straight-line programs into the shared decoder's
+             * 256-slot window. Never truncate absolute flow targets. */
+            unsigned pos = (out->words[0] >> 10) & 1023, tail = out->words[1];
+            if (!s->r500 || out->flow || (out->words[0] >> 30) ||
+                pos < first || pos > last || tail < first || tail > last)
+                return OPTICS_STATE_RANGE;
+            out->words[0] = ((pos - first) << 10) | ((last - first) << 20);
+            out->words[1] = tail - first;
+        }
         for (unsigned i = first * 4; i < (last + 1) * 4; i++)
             out->words[out->count++] = s->pvs[i];
         return OPTICS_STATE_OK;

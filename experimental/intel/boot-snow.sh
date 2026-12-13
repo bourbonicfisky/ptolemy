@@ -28,6 +28,20 @@ case "$1" in
         set -- -drive "if=ide,media=cdrom,format=$fmt,readonly=on,file=$disc"
         ;;
 esac
+cpu=core2duo
+idle=idlehalt=0
+case "${PT_SNOW_IDLE:-0}" in
+    0) ;;
+    1)
+        if [ "${PT_TRACE_X1600:-0}" != 1 ]; then
+            echo "PT_SNOW_IDLE requires the private X1600 installer emulator" >&2
+            exit 2
+        fi
+        cpu=core2duo,pt-snow-idle=on
+        idle=
+        ;;
+    *) echo "PT_SNOW_IDLE must be 0 or 1" >&2; exit 2 ;;
+esac
 src=$(dirname "$0")
 . "$src/display-mode.sh"
 echo "Requested GOP mode $resolution" >&2
@@ -118,9 +132,9 @@ if [ "${PT_STOCK_OVMF:-0}" != 1 ]; then
 fi
 printf '%s\r\n' 'if exist fs0:\pt.efi then' 'load -nc fs0:\pt.efi' \
     'else' 'load -nc fs1:\pt.efi' 'endif' 'map -r' 'memmap' \
-    "$bootfs"':\System\Library\CoreServices\boot.efi -v arch=x86_64 serial=3 debug=0x108 keepsyms=1 idlehalt=0 io='"$iolog" \
+    "$bootfs"':\System\Library\CoreServices\boot.efi -v arch=x86_64 serial=3 debug=0x108 keepsyms=1 '"$idle"' io='"$iolog" \
     'echo %lasterror%' 'reset -s' > "$tmp/esp/startup.nsh"
-python3 "$src/kernel-probe.py" "$qemu" -L "$data" -machine q35,accel=tcg -cpu core2duo \
+python3 "$src/kernel-probe.py" "$qemu" -L "$data" -machine q35,accel=tcg -cpu "$cpu" \
     -global ICH9-LPC.disable_s3=1 -smbios 'type=1,manufacturer=Apple,product=MacPro3,,1' \
     -m "${PT_RAM_MB:-4096}" -smp 2 -display none -nic none -no-reboot \
     -device pci-ohci,id=usb -device usb-kbd,bus=usb.0 -device usb-tablet,bus=usb.0 \

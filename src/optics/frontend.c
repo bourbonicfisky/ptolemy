@@ -2975,6 +2975,17 @@ static int run_draw(PtRadeon *d, uint8_t opcode, const uint32_t *payload, uint32
                     fprintf(f, " | t%u off %08x f0 %08x f1 %08x f2 %08x", u, d->reg[(0x4540 + 4 * u) / 4],
                             d->reg[(0x4480 + 4 * u) / 4], d->reg[(0x44c0 + 4 * u) / 4], d->reg[(0x4500 + 4 * u) / 4]);
             fputc('\n', f);
+            if (r500 && opcode == 0x35 && payload && en) {
+                static unsigned immediate_samples;
+                if (immediate_samples < 16) {
+                    immediate_samples++;
+                    fprintf(f, "rv530 immediate %u", words);
+                    for (unsigned i = 0; i < words && i < 33; ++i)
+                        fprintf(f, " %08x", payload[i]);
+                    fputc('\n', f);
+                    fflush(f);
+                }
+            }
             if (!done && r500)
                 fflush(f); /* Preserve the failing upload even if the guest stops submitting. */
             static unsigned dumped[2]; /* the R200 state of the first 64 refused and 64 executed draws, non-zero registers */
