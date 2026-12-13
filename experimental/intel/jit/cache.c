@@ -1,5 +1,5 @@
 // Single-threaded cache for one code image at guest offset zero. No native
-// entry points escape this file. Validate the full path before dispatch.
+// entry points escape this file. Validate the reachable graph before dispatch.
 #include "jit.h"
 #include <libkern/OSCacheControl.h>
 #include <pthread.h>
@@ -9,10 +9,10 @@
 
 typedef struct {
     uint64_t used;
-    unsigned pc;
+    unsigned pc, prefix;
     Layout layout;
     uint8_t bytes[MAX_CODE];
-    int successor;
+    int successor[2];
 } Slot;
 
 struct Cache {
@@ -20,12 +20,16 @@ struct Cache {
     Slot slots[CACHE_SLOTS];
     Stats stats;
     uint64_t clock;
+    // Last fully validated graph. Never rely on the caller's pointer identity.
+    uint8_t image[MAX_CODE];
+    unsigned length, blocks;
+    int first;
 };
 
 enum { ARENA_BYTES = CACHE_SLOTS * MAX_WORDS * sizeof(uint32_t) };
-// Each prefix consumes at least four bytes, leaving >=8 for the loop.
+// Each prefix consumes at least two bytes, leaving >=8 for the loop.
 // LRU therefore cannot evict a slot already selected for this dispatch.
-_Static_assert(CACHE_SLOTS >= (MAX_CODE - 8) / 4 + 1, "chain exceeds cache");
+_Static_assert(CACHE_SLOTS >= (MAX_CODE - 8) / 2 + 1, "chain exceeds cache");
 _Static_assert(ARENA_BYTES < (1u << 27), "B displacement out of range");
 
 Cache *cache_create(void) {
@@ -61,13 +65,18 @@ static void publish(uint32_t *dst, const uint32_t *src, size_t words) {
 }
 
 static void discard(Cache *c, int id) {
+    c->length = 0;
     c->slots[id].used = 0;
     for (int i = 0; i < CACHE_SLOTS; ++i) {
         Slot *s = &c->slots[i];
-        if (s->used && s->successor == id) {
-            uint32_t trap = 0xd4200000;
-            publish(entry(c, i) + s->layout.words - 1, &trap, 1);
-            s->successor = -1;
+        if (!s->used)
+            continue;
+        for (unsigned edge = 0; edge < 2; edge++) {
+            if (s->successor[edge] == id) {
+                uint32_t trap = 0xd4200000;
+                publish(entry(c, i) + s->layout.words - 1 - edge, &trap, 1);
+                s->successor[edge] = -1;
+            }
         }
     }
 }
@@ -85,13 +94,13 @@ void cache_invalidate(Cache *c, unsigned offset, unsigned length) {
     }
 }
 
-static int lookup(Cache *c, const uint8_t *code, unsigned len, unsigned pc) {
+static int lookup(Cache *c, const uint8_t *code, unsigned len, unsigned pc, unsigned prefix) {
     int victim = 0;
     for (int i = 0; i < CACHE_SLOTS; ++i) {
         Slot *s = &c->slots[i];
         if (s->used && s->pc == pc) {
             unsigned size = s->layout.length;
-            if (size <= len && (s->layout.advance || size == len) &&
+            if (s->prefix == prefix && size <= len && (s->layout.advance || size == len) &&
                 !memcmp(code, s->bytes, size)) {
                 s->used = ++c->clock;
                 c->stats.hits++;
@@ -106,7 +115,7 @@ static int lookup(Cache *c, const uint8_t *code, unsigned len, unsigned pc) {
             victim = i;
     }
     uint32_t words[MAX_WORDS];
-    Layout layout = translate_block(code, len, pc, words);
+    Layout layout = translate_block(code, len, pc, prefix, words);
     if (!layout.words)
         return -1;
     Slot *s = &c->slots[victim];
@@ -115,43 +124,89 @@ static int lookup(Cache *c, const uint8_t *code, unsigned len, unsigned pc) {
         c->stats.evictions++;
     }
     publish(entry(c, victim), words, layout.words);
-    *s = (Slot){.used = ++c->clock, .pc = pc, .layout = layout, .successor = -1};
+    *s = (Slot){.used = ++c->clock, .pc = pc, .layout = layout, .prefix = prefix, .successor = {-1, -1}};
     memcpy(s->bytes, code, layout.length);
     c->stats.translations++;
     return victim;
 }
 
+static void link_edge(Cache *c, int from, unsigned edge, int to) {
+    Slot *s = &c->slots[from];
+    if (s->successor[edge] == to)
+        return;
+    uint32_t *branch = entry(c, from) + s->layout.words - 1 - edge;
+    // Skip the three GPR loads. XMM state crosses via State.
+    ptrdiff_t delta = entry(c, to) + 3 - branch;
+    uint32_t jump = 0x14000000 | ((uint32_t)delta & 0x03ffffff);
+    publish(branch, &jump, 1);
+    s->successor[edge] = to;
+    c->stats.links++;
+}
+
 int cache_run(Cache *c, const uint8_t *code, size_t len, State *state) {
-    if (len > MAX_CODE || !state->gpr[1] || state->gpr[1] > 100000000)
+    if (len < 8 || len > MAX_CODE || !state->gpr[1] || state->gpr[1] > 100000000)
         return -1;
-    int first = -1, prev = -1;
+    if (c->length == len && !memcmp(code, c->image, len)) {
+        c->stats.hits += c->blocks;
+        unsigned (*run)(State *) = (void *)entry(c, c->first);
+        return (int)run(state);
+    }
+    // A different dispatch can replace or relink any part of the graph.
+    c->length = 0;
+    // The final JNZ encodes the sole backward edge. Its destination is
+    // the loop header and an upper bound on every prefix branch.
+    unsigned distance = 256 - code[len - 1];
+    if (distance < 8 || distance > len)
+        return -1;
+    unsigned loop = (unsigned)len - distance;
+    enum { UNSEEN, VALID_FLAGS, MISSING_FLAGS };
+    uint8_t incoming[MAX_CODE] = {MISSING_FLAGS};
+    int slots[MAX_CODE];
+    unsigned order[CACHE_SLOTS], count = 0;
     unsigned pc = 0;
     for (;;) {
-        if (len - pc < 8)
-            return -1;
-        int id = lookup(c, code + pc, (unsigned)len - pc, pc);
+        // Visit pending starts in address order. A previously discovered
+        // target splits the fallthrough path even without an explicit JMP.
+        unsigned limit = pc + 1;
+        while (limit < loop && incoming[limit] == UNSEEN)
+            limit++;
+        unsigned prefix = pc == loop ? 0 : limit - pc;
+        int id = lookup(c, code + pc, (unsigned)len - pc, pc, prefix);
         if (id < 0)
             return -1;
-        if (first < 0)
-            first = id;
-        if (prev >= 0 && c->slots[prev].successor != id) {
-            Slot *from = &c->slots[prev];
-            uint32_t *branch = entry(c, prev) + from->layout.words - 1;
-            // Enter after the three GPR loads. XMM state crosses via State.
-            ptrdiff_t delta = entry(c, id) + 3 - branch;
-            uint32_t jump = 0x14000000 | ((uint32_t)delta & 0x03ffffff);
-            publish(branch, &jump, 1);
-            from->successor = id;
-            c->stats.links++;
-        }
-        unsigned advance = c->slots[id].layout.advance;
-        if (!advance)
-            break;
-        if (advance > len - pc)
+        Layout l = c->slots[id].layout;
+        if (l.needs_flags && incoming[pc] != VALID_FLAGS)
             return -1;
-        pc += advance;
-        prev = id;
+        slots[pc] = id;
+        order[count++] = pc;
+        if (pc == loop)
+            break;
+        if (!l.advance || l.advance > loop - pc)
+            return -1;
+        unsigned flags = l.defines_flags ? VALID_FLAGS : incoming[pc];
+        // A join may consume incoming flags only if every path defines them.
+        for (unsigned edge = 0; edge <= l.conditional; edge++) {
+            unsigned dest = pc + (edge ? l.length : l.advance);
+            if (incoming[dest] < flags)
+                incoming[dest] = flags;
+        }
+        pc += l.length;
+        while (pc < loop && incoming[pc] == UNSEEN)
+            pc++;
     }
-    unsigned (*run)(State *) = (void *)entry(c, first);
+    // Nothing executes until both arms have valid code and resolved exits.
+    for (unsigned i = 0; i + 1 < count; i++) {
+        pc = order[i];
+        int id = slots[pc];
+        Layout l = c->slots[id].layout;
+        link_edge(c, id, 0, slots[pc + l.advance]);
+        if (l.conditional)
+            link_edge(c, id, 1, slots[pc + l.length]);
+    }
+    memcpy(c->image, code, len);
+    c->length = (unsigned)len;
+    c->blocks = count;
+    c->first = slots[0];
+    unsigned (*run)(State *) = (void *)entry(c, c->first);
     return (int)run(state);
 }

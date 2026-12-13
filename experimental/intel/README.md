@@ -61,7 +61,7 @@ QEMU is a separate reference process. The Snow Leopard launcher still
 uses QEMU for all guest execution.
 
 The input is at most 128 bytes and ends with one counted loop. Optional
-blocks before the loop end with a forward short JMP. Each body accepts
+blocks before the loop may end with forward short JMP or Jcc. Each body accepts
 register forms of ADD, SUB, XOR, AND, OR, MOV, CMP and TEST
 on RAX, RCX, RDX, RBX, R8 and R9 and their low 32-bit counterparts.
 RCX is read-only except for the required final SUB RCX,1 followed by
@@ -82,7 +82,7 @@ high-bit zeroing while ignoring bits 4 through 6. The test covers all
 
 ### Translation cache and direct links
 
-Each native runner owns a single-threaded 32-slot cache in one MAP_JIT
+Each native runner owns a single-threaded 64-slot cache in one MAP_JIT
 mapping. A slot records its guest byte offset, source bytes and length.
 Each dispatch validates the entire chain before entering generated code.
 Changing a block or evicting it unlinks all incoming branches before its
@@ -90,15 +90,18 @@ slot can be reused. Call `cache_invalidate` for explicit byte-range
 invalidation. Empty ranges have no effect. Data writes to the separate
 RAM array cannot overwrite code.
 
-A prefix must contain at least one supported instruction before its JMP.
-The next block starts at the jump destination, skipping any padding.
-Every prefix advances at least four bytes. At most 31 blocks fit in
-the input, so least-recently-used replacement keeps a validated path
-resident. A direct ARM64 B transfers control after the successor's GPR
-loads. GPRs stay in registers, XMM values pass through the state array,
-and incoming flags across blocks are unsupported. The final loop remains
-bounded by RCX. This is a linear chain with local branches, without
-indirect jumps or arbitrary cycles.
+The final JNZ displacement identifies the loop header. The dispatcher
+validates both arms of each forward branch in guest address order. A join
+splits the fallthrough path at the next known target. Each prefix consumes
+at least two bytes, so at most 61 blocks fit. A local conditional hop picks
+one of two direct ARM64 branches. Invalidating a destination removes every
+incoming link. The last graph can be reused after an exact byte comparison.
+
+Registers and the supported flags cross these links in ARM registers,
+including W11 for parity. XMM values pass through the state array.
+A flag consumer requires a producer on every incoming path. On loop
+reentry the decrement produces fresh flags. The final loop is the only
+back edge. Indirect jumps and arbitrary cycles remain unsupported.
 
 `jit/test_cache.c` tests changes to guest bytes, invalid replacements,
 partial invalidation, relinking, slot reuse and fault offsets. It times a
@@ -136,7 +139,7 @@ and a bare-metal guest includes the same bytes verbatim in long mode.
 The harness compares all six final registers against a Python reference
 for 64 reproducible programs, including eight also run in QEMU. It checks
 20 invalid inputs and 25 out-of-window accesses. QEMU comparisons cover
-48 flag and branch cases, 31 vector cases, 29 memory cases, 15 linked cases and each of
+92 flag and branch cases, 31 vector cases, 29 memory cases, 15 linked cases and each of
 seven benchmarks at 1, 31 and 20 million iterations. The guest returns
 six GPRs, three XMM registers and all 256 memory bytes for comparison.
 

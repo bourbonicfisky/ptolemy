@@ -12,14 +12,16 @@ typedef struct {
 
 size_t translate(const uint8_t *, size_t, uint32_t *, size_t);
 
-// A block ends at a forward JMP rel8 or the final counted loop.
+// advance is the taken edge. Conditional blocks also exit at length.
+// A zero advance identifies the terminal counted loop.
 typedef struct {
     unsigned length, advance, words;
+    unsigned conditional, needs_flags, defines_flags;
 } Layout;
 
-Layout translate_block(const uint8_t *, unsigned, unsigned, uint32_t *);
+Layout translate_block(const uint8_t *, unsigned, unsigned, unsigned, uint32_t *);
 
-enum { CACHE_SLOTS = 32 };
+enum { CACHE_SLOTS = 64 };
 typedef struct Cache Cache;
 typedef struct {
     uint64_t hits, translations, invalidations, evictions, links;

@@ -73,6 +73,49 @@ static void changes(Cache *c) {
     assert(cache_run(c, buf + 10, sizeof buf - 10, &s) == 1);
 }
 
+static void diamond(Cache *c) {
+    // CMP RAX,RBX / JB alternate / ADD RAX,RDX / JMP join /
+    // alternate: SUB RAX,RDX / join: counted ADD RAX,R8
+    uint8_t code[] = {0x48,0x39,0xd8, 0x72,5, 0x48,0x01,0xd0, 0xeb,3,
+                      0x48,0x29,0xd0, 0x4c,0x01,0xc0, 0x48,0x83,0xe9,1,0x75,0xf7};
+    cache_invalidate(c, 0, MAX_CODE);
+    expect(c, code, sizeof code, 19);
+    State alt = seed;
+    alt.gpr[0] = 2;
+    State s = alt;
+    assert(!cache_run(c, code, sizeof code, &s) && s.gpr[0] == 1);
+    Stats t = cache_stats(c);
+    code[11] = 0x01; // replace the untaken arm first
+    expect(c, code, sizeof code, 19);
+    assert(cache_stats(c).translations == t.translations + 1);
+    s = alt;
+    assert(!cache_run(c, code, sizeof code, &s) && s.gpr[0] == 11);
+    code[6] = 0x29;
+    expect(c, code, sizeof code, 9);
+    t = cache_stats(c);
+    cache_invalidate(c, 14, 1); // both predecessors must relink
+    expect(c, code, sizeof code, 9);
+    assert(cache_stats(c).links == t.links + 2);
+    code[4] = 1; // splits the following REX-prefixed instruction
+    s = seed;
+    assert(cache_run(c, code, sizeof code, &s) == -1);
+    code[4] = 5;
+    code[1] = 0x89; // MOV no longer supplies the condition
+    assert(cache_run(c, code, sizeof code, &s) == -1);
+    code[1] = 0x39;
+    code[11] = 0xff; // reject even if the current input skips this arm
+    assert(cache_run(c, code, sizeof code, &s) == -1);
+
+    uint8_t full[MAX_CODE];
+    memcpy(full, "\x39\xd8", 2); // CMP EAX,EBX
+    for (unsigned i = 2; i < 120; i += 2)
+        memcpy(full + i, "\x74\x00", 2); // both links share a destination
+    memcpy(full + 120, "\x01\xd8\x48\x83\xe9\x01\x75\xf8", 8);
+    expect(c, full, sizeof full, 16);
+    cache_invalidate(c, 4, 2);
+    expect(c, full, sizeof full, 16);
+}
+
 static void pressure(Cache *c) {
     uint8_t buf[MAX_CODE];
     for (unsigned round = 0; round < 3; ++round) {
@@ -85,7 +128,7 @@ static void pressure(Cache *c) {
         }
     }
     assert(cache_stats(c).evictions > CACHE_SLOTS);
-    // Maximum chain length with two-byte ADD EAX,EBX and JMP +0.
+    // Linear chain with two-byte ADD EAX,EBX and JMP +0.
     for (unsigned i = 0; i < 120; i += 4)
         memcpy(buf + i, "\x01\xd8\xeb\x00", 4);
     memcpy(buf + 120, "\x01\xd8\x48\x83\xe9\x01\x75\xf8", 8);
@@ -123,6 +166,7 @@ int main(void) {
     Cache *c = cache_create();
     assert(c);
     changes(c);
+    diamond(c);
     pressure(c);
     puts("PASS: cache hits, code changes, relinking, range invalidation, faults and eviction");
     measure(c);

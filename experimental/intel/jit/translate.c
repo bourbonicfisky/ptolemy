@@ -108,12 +108,12 @@ static unsigned memory(const Insn *ins, unsigned pc, uint32_t *out) {
 }
 
 // Index by guest byte offset. Interior bytes have next == 0.
-static int decode(const uint8_t *p, unsigned *limit, Insn *block, unsigned *vectors) {
+static int decode(const uint8_t *p, unsigned *limit, Insn *block, unsigned *vectors, int prefix) {
     unsigned end = *limit;
     for (unsigned i = 0; i < end;) {
         Insn *ins = &block[i];
-        if (p[i] == 0xeb) {
-            if (!i || end - i < 2 || p[i+1] > 127)
+        if (prefix && (p[i] == 0xeb || (p[i] & 0xf0) == 0x70)) {
+            if (end - i < 2 || p[i+1] > 127)
                 return 0;
             *limit = end = i;
             break;
@@ -175,6 +175,10 @@ static int decode(const uint8_t *p, unsigned *limit, Insn *block, unsigned *vect
         }
         ins->next = i;
     }
+    // Prefix exits keep all supported flags live for independently
+    // compiled successors. W11 and NZCV survive both direct links.
+    if (prefix)
+        block[end].live = NZCV | CARRY | PARITY;
     // Forward edges only. Merge both successors before deciding which
     // flags must survive. MOV preserves all flags, even across a join.
     for (unsigned i = end; i-- > 0;) {
@@ -194,29 +198,58 @@ static int decode(const uint8_t *p, unsigned *limit, Insn *block, unsigned *vect
             ins->live = ins->needed;
         }
     }
-    return !block[0].live; // The harness supplies no incoming flags.
+    return 1;
+}
+
+// Emit a conditional branch with its relative displacement left blank.
+static unsigned condition(uint32_t *out, unsigned n, unsigned op) {
+    if ((op & 14) == 10) {
+        // XOR fold the low byte into bit 0 without disturbing NZCV.
+        out[n++] = 0x4a4b116c; // EOR W12,W11,W11,LSR #4
+        out[n++] = 0x4a4c098c; // EOR W12,W12,W12,LSR #2
+        out[n++] = 0x4a4c058c; // EOR W12,W12,W12,LSR #1
+        out[n++] = (op & 1) ? 0x3700000c : 0x3600000c; // TBNZ/TBZ
+    } else {
+        // ARM C is always !CF, so LS/HI implement JBE/JA.
+        static const unsigned cc[16] = {6,7,3,2,0,1,9,8,4,5,0,0,11,10,13,12};
+        out[n++] = 0x54000000 | cc[op & 15];
+    }
+    return n;
 }
 
 // Caller bounds RCX. The only back edge is SUB RCX,1 followed by JNZ to 0.
 // All body instructions consume >=2 bytes and emit at most 12 words.
-Layout translate_block(const uint8_t *p, unsigned len, unsigned pc, uint32_t *out) {
+// A nonzero prefix limit stops at the next known guest block boundary.
+// The decoder can end earlier at a forward branch.
+Layout translate_block(const uint8_t *p, unsigned len, unsigned pc, unsigned prefix,
+                       uint32_t *out) {
     Layout bad = {0};
-    if (len < 8 || len > MAX_CODE || pc > MAX_CODE - len)
+    if (len < 8 || len > MAX_CODE || pc > MAX_CODE - len || prefix > len - 8)
         return bad;
-    unsigned end = len - 6;
+    unsigned end = prefix ? prefix : len - 6;
     Insn block[MAX_CODE] = {0};
     unsigned vectors = 0;
-    if (!decode(p, &end, block, &vectors))
+    if (!decode(p, &end, block, &vectors, prefix != 0))
         return bad;
-    unsigned advance = 0;
-    if (end != len - 6) {
-        advance = end + 2 + p[end+1];
-        if (advance > len - 8)
+    Layout layout = {.length = len};
+    if (prefix) {
+        layout.length = end;
+        layout.advance = end;
+        if (end < prefix) {
+            layout.length += 2;
+            layout.advance = layout.length + p[end+1];
+            layout.conditional = p[end] != 0xeb;
+        }
+        layout.defines_flags = !block[0].live;
+        layout.needs_flags = layout.conditional && !layout.defines_flags;
+    } else {
+        if (p[end] != 0x48 || p[end+1] != 0x83 || p[end+2] != 0xe9 ||
+            p[end+3] != 1 || p[end+4] != 0x75 || p[end+5] != 256 - len)
             return bad;
-    } else if (p[end] != 0x48 || p[end+1] != 0x83 || p[end+2] != 0xe9 ||
-               p[end+3] != 1 || p[end+4] != 0x75 || p[end+5] != 256 - len) {
-        return bad;
+        layout.needs_flags = block[0].live != 0;
     }
+    if (!pc && layout.needs_flags)
+        return bad;
     unsigned n = 0;
     // Transfer the three adjacent GPR pairs without touching unused state.
     out[n++] = 0xa9400801; // LDP X1,X2,[X0]
@@ -233,17 +266,7 @@ Layout translate_block(const uint8_t *p, unsigned len, unsigned pc, uint32_t *ou
         Insn *ins = &block[i];
         ins->offset = n;
         if (ins->target) {
-            if ((ins->op & 14) == 10) {
-                // XOR fold the low byte into bit 0 without disturbing NZCV.
-                out[n++] = 0x4a4b116c; // EOR W12,W11,W11,LSR #4
-                out[n++] = 0x4a4c098c; // EOR W12,W12,W12,LSR #2
-                out[n++] = 0x4a4c058c; // EOR W12,W12,W12,LSR #1
-                out[n++] = (ins->op & 1) ? 0x3700000c : 0x3600000c; // TBNZ/TBZ
-            } else {
-                // ARM C is always !CF, so LS/HI implement JBE/JA.
-                static const unsigned cc[16] = {6,7,3,2,0,1,9,8,4,5,0,0,11,10,13,12};
-                out[n++] = 0x54000000 | cc[ins->op & 15];
-            }
+            n = condition(out, n, ins->op);
             continue;
         }
         if (ins->base) {
@@ -295,8 +318,10 @@ Layout translate_block(const uint8_t *p, unsigned len, unsigned pc, uint32_t *ou
             out[branch] |= (block[block[i].target].offset - branch) << 5;
         }
     }
-    if (!advance) {
+    if (!prefix) {
         out[n++] = 0xf1000442; // SUBS X2,X2,#1
+        if (block[0].live & PARITY)
+            out[n++] = 0x2a0203eb; // MOV W11,W2 for the next iteration
         unsigned delta = (loop - n) & 0x7ffff;
         out[n++] = 0x54000001 | (delta << 5); // B.NE
         out[n++] = 0xa9000801; // STP X1,X2,[X0]
@@ -306,19 +331,26 @@ Layout translate_block(const uint8_t *p, unsigned len, unsigned pc, uint32_t *ou
     for (unsigned v = 0; v < 3; v++)
         if (vectors & (1u << v))
             out[n++] = 0x3d802000 | (v << 10) | v; // STR Qv
-    if (advance) {
-        // Leave GPRs in place. The successor skips its three entry LDPs.
-        out[n++] = 0xd4200000; // BRK until linked
-        return (Layout){end + 2, advance, n};
+    if (prefix) {
+        // A local conditional hop selects one of two full-range B slots.
+        // This also works when a TBZ cannot reach the destination directly.
+        if (layout.conditional) {
+            n = condition(out, n, p[end]);
+            out[n-1] |= 2u << 5;
+            out[n++] = 0xd4200000; // fallthrough
+        }
+        out[n++] = 0xd4200000; // taken or unconditional
+    } else {
+        out[n++] = 0x52800000; // success
+        out[n++] = 0xd65f03c0; // RET
     }
-    out[n++] = 0x52800000; // success
-    out[n++] = 0xd65f03c0; // RET
-    return (Layout){len, 0, n};
+    layout.words = n;
+    return layout;
 }
 
 size_t translate(const uint8_t *p, size_t len, uint32_t *out, size_t capacity) {
     if (len > MAX_CODE || capacity < 7 * len + 24)
         return 0;
-    Layout layout = translate_block(p, (unsigned)len, 0, out);
+    Layout layout = translate_block(p, (unsigned)len, 0, 0, out);
     return layout.advance ? 0 : layout.words;
 }

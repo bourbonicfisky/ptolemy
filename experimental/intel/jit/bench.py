@@ -139,6 +139,34 @@ def check_branches():
                     raise RuntimeError((op, branch, pair, actual.hex()))
                 checks += 1
 
+    # Produce flags in one block, preserve them across a memory operation,
+    # and select a different cached destination on each outcome.
+    linked = 0
+    for yes, no, op, positive, negative in cases:
+        for branch in (yes, no):
+            code = assemble([op, 'jmp short decide', 'decide: mov rdx, [r8]',
+                             f'{branch} short taken', 'mov r9, rcx', 'jmp short start',
+                             'taken: mov r9, r8', 'start: xor rax, rdx'], linked=True)
+            for pair in (positive, negative):
+                state = struct.pack('<6Q', pair[0], 1, 0, pair[1], 0x6000, 39) + XMM
+                actual, _ = native(state, code)
+                taken = (branch == yes) == (pair == positive)
+                if actual != oracle(state)[0] or struct.unpack_from('<6Q', actual)[5] != (0x6000 if taken else 1):
+                    raise RuntimeError(('linked', op, branch, pair))
+                linked += 1
+    # On entry flags come from the selected arm. Subsequent iterations
+    # must instead see the flags from SUB RCX,1 on the back edge.
+    for branch in ('jp', 'jb', 'jz', 'jl'):
+        code = assemble(['cmp rax, rbx', 'jb short alt', 'add rax, rbx',
+                         'jmp short start', 'alt: sub rax, rbx',
+                         f'start: {branch} short end', 'add r9, rcx', 'end:'], linked=True)
+        for a, b in [(1, 2), (MASK, 1), (1 << 62, 1 << 62)]:
+            state = struct.pack('<6Q', a, 9, 0, b, 17, 39) + XMM
+            if native(state, code)[0] != oracle(state)[0]:
+                raise RuntimeError(('loop entry', branch, a, b))
+            linked += 1
+    print(f'PASS: {linked} cross-block flag comparisons against QEMU', flush=True)
+
     # A forward edge can preserve flags from an earlier producer at a join.
     # Test parity followed by carry, and carry clearing after logical ops.
     for body in [
