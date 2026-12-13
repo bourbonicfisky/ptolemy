@@ -1,5 +1,6 @@
 """Build and run the fixed-function OpenGL bridge on an Apple silicon host."""
 import argparse
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import re
@@ -7,7 +8,7 @@ import socket
 import subprocess
 import tempfile
 
-from vm_storage import vm_root
+from vm_storage import require_nonboot, vm_root
 
 
 FRAME = 480 * 360 * 4
@@ -136,6 +137,8 @@ def deliver(work, port, options):
             if options.parity:
                 command += f"PT_CAPTURE=1 ./{name} 3>{source} && "
                 command += "PT_SCENES=1 " if options.display else "PT_CAPTURE=1 "
+            if options.overlay:
+                command += "PT_OVERLAY=1 "
             if options.display:
                 command += "PT_HOST_DISPLAY=1 "
             command += "DYLD_INSERT_LIBRARIES=./pt.dylib "
@@ -196,10 +199,21 @@ def main():
                         help='Time 240 identical frames locally and through the bridge without event waits')
     display = parser.add_mutually_exclusive_group()
     display.add_argument('--host-display', action='store_true', help='Present in a separate host window')
+    display.add_argument('--overlay', action='store_true', help='Publish to PT_GL_OVERLAY for the desktop preview')
     display.add_argument('--offscreen', action='store_true', help='Build host images without a window')
     parser.add_argument('--save-scenes', action='store_true', help='Keep verified host images on the VM volume')
     options = parser.parse_args()
-    options.display = options.host_display or options.offscreen
+    options.display = options.host_display or options.offscreen or options.overlay
+    if options.overlay:
+        if not os.getenv("PT_GL_OVERLAY"):
+            parser.error('--overlay requires PT_GL_OVERLAY set to a private directory')
+        if options.benchmark or options.parity:
+            parser.error('Use --offscreen for isolated parity and timing')
+        folder = require_nonboot(os.environ['PT_GL_OVERLAY'])
+        if not folder.is_dir():
+            parser.error('PT_GL_OVERLAY must point to an existing private directory')
+        overlay = folder / 'gl.rgba'
+
     if options.save_scenes and not (options.display and options.parity):
         parser.error('--save-scenes requires --parity and --host-display or --offscreen')
     if options.display:
@@ -229,7 +243,7 @@ def main():
     if options.library and not options.guest:
         parser.error('--library requires --guest')
     os.chdir(Path(__file__).resolve().parent)
-    with tempfile.TemporaryDirectory(dir=vm_root()) as folder:
+    with ExitStack() as resources, tempfile.TemporaryDirectory(dir=vm_root()) as folder:
         work = Path(folder)
         os.environ['TMPDIR'] = folder + '/'
         exe = work / 'gl-host'
@@ -244,13 +258,23 @@ def main():
             args.append('--compare-runs' if options.compare_runs else '--compare')
         env = os.environ.copy()
         env.pop('PT_DISPLAY_CAPTURE', None)
+        env.pop('PT_OVERLAY_FD', None)
+        descriptors = ()
+        if options.overlay:
+            try:
+                shared = resources.enter_context(overlay.open('xb'))
+            except FileExistsError:
+                parser.error('Overlay already exists. Choose a separate directory for this session.')
+            resources.callback(overlay.unlink, missing_ok=True)
+            descriptors = (shared.fileno(),)
+            env['PT_OVERLAY_FD'] = str(shared.fileno())
         if options.display:
             args.append('--host-display' if options.host_display else '--offscreen')
             if options.parity:
                 env['PT_DISPLAY_CAPTURE'] = str(work / 'host.rgba')
         elif options.library:
             args.append('--packed')
-        with subprocess.Popen(args + ['--serve'], stdout=subprocess.PIPE, text=True, env=env) as host:
+        with subprocess.Popen(args + ['--serve'], stdout=subprocess.PIPE, text=True, env=env, pass_fds=descriptors) as host:
             try:
                 rendered = []
                 expected = None

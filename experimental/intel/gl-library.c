@@ -11,7 +11,7 @@
 
 static int active, connected;
 static unsigned frames;
-static int fullFrame, bands, hostDisplay;
+static int fullFrame, bands, hostDisplay, overlay;
 static uint64_t start, geometryTicks, exchangeTicks, decodeTicks, drawTicks, pixelCount;
 static GLfloat savedColor[VERTICES][3];
 static GLfloat savedPoint[VERTICES][3];
@@ -26,6 +26,8 @@ static void begin(GLenum mode) {
                 connected = openHost(PT_GL_PORT) ? 1 : -1;
                 const char *option = getenv("PT_HOST_DISPLAY");
                 hostDisplay = option && !strcmp(option, "1");
+                option = getenv("PT_OVERLAY");
+                overlay = hostDisplay && option && !strcmp(option, "1");
                 option = getenv("PT_GL_FULL");
                 fullFrame = option && !strcmp(option, "1");
                 option = getenv("PT_GL_BANDS");
@@ -108,6 +110,25 @@ static void verifyBackBuffer(void) {
     if (error || mismatches) exit(1);
 }
 
+// Mark the demo drawable only after a successful host acknowledgment.
+// Top corners are magenta, bottom corners cyan. The compositor needs
+// one unobscured pair to locate the window in the guest desktop.
+static void markOverlay(void) {
+    glPushAttrib(GL_COLOR_BUFFER_BIT | GL_SCISSOR_BIT);
+    glDisable(GL_SCISSOR_TEST);
+    glClearColor(0, .5f, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glEnable(GL_SCISSOR_TEST);
+    for (int top = 0; top <= 1; ++top) {
+        glClearColor(top, 1-top, 1, 1);
+        for (int side = 0; side <= 1; ++side) {
+            glScissor(side * (WIDTH-3), top * (HEIGHT-3), 3, 3);
+            glClear(GL_COLOR_BUFFER_BIT);
+        }
+    }
+    glPopAttrib();
+}
+
 static void end(void) {
     if (!active) { glEnd(); return; }
     if (!assemble(&batch, primitive, input, count)) { replay(); glEnd(); return; }
@@ -130,6 +151,7 @@ static void end(void) {
     active = 0;
     glColor3fv(color);
     uint64_t decoded = mach_absolute_time();
+    if (overlay) markOverlay();
     if (!hostDisplay) pixelCount += drawHostPixels(rect, bands);
     drawTicks += mach_absolute_time() - decoded;
     geometryTicks += prepared - start;

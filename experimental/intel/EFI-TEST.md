@@ -713,3 +713,54 @@ inside Snow Leopard. The three host test images matched all 518400 RGB
 pixels within one level per channel. Guest readback passed separately.
 The test session had no AppKit screen or Metal device, so visible host
 presentation and GPU throughput remain unverified.
+
+### Desktop overlay for the OpenGL demo
+
+The opt-in preview combines the guest desktop with one host-rendered
+480×360 demo window before scaling. The library clears the guest drawable
+to a blue key with magenta and cyan corner markers after the host
+acknowledges each frame. The Swift preview locates a pair of markers
+and replaces only keyed pixels. A darkened key attenuates the host
+color to approximate a foreground window's black shadow. The raw guest
+framebuffer and guest screenshots contain the markers.
+
+In the Intel experiment directory, create a private directory on the
+external VM volume and note its absolute path.
+
+```sh
+export PT_GL_OVERLAY="$(python3 vm_storage.py)"
+echo "$PT_GL_OVERLAY"
+PT_NETWORK=nat PT_WINDOW=1 PT_RAM_MB=2048 PT_OSK_FILE="/path/to/local-file" sh boot-snow.sh "/path/to/installer.dmg"
+```
+
+In a second terminal in the same working directory, use the printed path
+for the same VM. Open the guest installer Terminal and run the guest
+command printed by the bridge.
+
+```sh
+export PT_GL_OVERLAY="/absolute/path/printed/above"
+python3 test-gl-bridge.py --reference --overlay --shapes
+```
+
+The bridge exclusively creates gl.rgba in that directory and removes
+it when the launcher exits normally. The host and preview lock this
+single top-down RGBA slot during writes and reads. The preview samples
+the latest available frame at the desktop refresh cadence. Acknowledged
+frames can outnumber preview updates. A second publisher must use its
+own directory. Without --overlay, normal pixel return remains available.
+
+Limitations include key-colored foreground pixels, translucent windows
+and views with fewer than two visible markers. If tracking fails, the
+raw guest image can show through. This is a demo-specific host effect.
+It does not accelerate WindowServer, enable Quartz Extreme or provide
+OpenGL readback to guest applications.
+
+On the retail installer the CPU reference acknowledged 634 batches with
+2536 response bytes. The Swift compositor processed six paired desktop
+and host captures from that run without a physical display. Terminal
+covered part of the drawable at (272, 135). Dragging the demo brought
+it to the front at (420, 229), in top-left desktop coordinates. The
+foreground capture preserved 37967 covered pixels and shaded 9940.
+Synthetic cases in test-gl-overlay.py cover all four clipped edges,
+lost markers, missing and short frames, foreground coverage and shadows.
+Live AppKit presentation and Metal execution remain unverified.

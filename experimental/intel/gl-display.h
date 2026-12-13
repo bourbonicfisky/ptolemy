@@ -1,13 +1,20 @@
 // Host presentation for the isolated, fixed-size OpenGL demo. Main thread only.
 #pragma once
 #import <AppKit/AppKit.h>
+#include <sys/file.h>
 
 static uint8_t surface[HEIGHT][WIDTH][4];
 static CGContextRef canvas;
+static int overlayFD = -1;
 static NSWindow *preview;
 static NSImageView *view;
 
 static BOOL prepareDisplay(BOOL windowed) {
+    const char *fd = getenv("PT_OVERLAY_FD");
+    if (fd) {
+        overlayFD = atoi(fd);
+        if (overlayFD < 3) return NO;
+    }
     CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
     canvas = CGBitmapContextCreate(surface, WIDTH, HEIGHT, 8, WIDTH * 4, space,
                                    kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
@@ -36,6 +43,11 @@ static BOOL presentFrame(void) {
     // GL row zero is the bottom. Core Graphics images store the top row first.
     for (int y = 0; y < HEIGHT; ++y)
         memcpy(surface[y], pixels[HEIGHT-1-y], sizeof(surface[y]));
+    if (overlayFD >= 0) {
+        if (flock(overlayFD, LOCK_EX)) return NO;
+        ssize_t n = pwrite(overlayFD, surface, sizeof(surface), 0);
+        if (flock(overlayFD, LOCK_UN) || n != sizeof(surface)) return NO;
+    }
     CGImageRef image = CGBitmapContextCreateImage(canvas);
     if (!image) return NO;
     if (view) {

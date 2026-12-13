@@ -128,6 +128,103 @@ func frame(_ data: Data) -> CGImage? {
                    shouldInterpolate: false, intent: .defaultIntent)
 }
 
+// One opt-in host-rendered drawable. Compose at guest resolution before
+// scaling. Never modify the guest framebuffer or write through its mapping.
+enum GLOverlay {
+    static let width = 480, height = 360
+    static let length = width * height * 4
+    static let path = ProcessInfo.processInfo.environment["PT_GL_OVERLAY"].map {
+        URL(fileURLWithPath: $0).appendingPathComponent("gl.rgba").path
+    }
+
+    static func snapshot() -> Data? {
+        guard let path = path else { return nil }
+        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0,
+              info.st_mode & S_IFMT == S_IFREG, info.st_size == length, flock(fd, LOCK_SH) == 0 else { return nil }
+        var frame = Data(count: length)
+        let n = frame.withUnsafeMutableBytes { read(fd, $0.baseAddress, length) }
+        return n == length ? frame : nil
+    }
+
+    // The key is (0, 0.5, 1). A black window shadow attenuates both
+    // nonzero channels equally. Preserve that opacity on the host pixels.
+    static func keyStrength(_ pixel: UInt32) -> Int {
+        let blue = Int((pixel >> 16) & 255)
+        let green = Int((pixel >> 8) & 255)
+        guard pixel & 255 == 0, blue >= 96, abs(2 * green - blue) <= 2 else { return 0 }
+        return blue
+    }
+
+    static func shade(_ pixel: UInt32, _ strength: Int) -> UInt32 {
+        if strength == 255 { return pixel }
+        let s = UInt32(strength)
+        let r = ((pixel & 255) * s + 127) / 255
+        let g = (((pixel >> 8) & 255) * s + 127) / 255
+        let b = (((pixel >> 16) & 255) * s + 127) / 255
+        return 0xff000000 | (b << 16) | (g << 8) | r
+    }
+
+    // Packed RGBA on the little-endian host. Require at least two matching
+    // corners at their exact separation, so a covered corner is harmless.
+    static func origin(_ dst: UnsafeMutableBufferPointer<UInt32>, _ w: Int, _ h: Int) -> (Int, Int)? {
+        let top: UInt32 = 0xffff00ff, bottom: UInt32 = 0xffffff00
+        let dx = width - 3, dy = height - 3
+        func marker(_ x: Int, _ y: Int, _ color: UInt32) -> Bool {
+            if x < 0 || y < 0 || x + 3 > w || y + 3 > h { return false }
+            for row in y..<y+3 {
+                let i = row * w + x
+                if dst[i] != color || dst[i+1] != color || dst[i+2] != color { return false }
+            }
+            return true
+        }
+        for i in dst.indices where dst[i] == top || dst[i] == bottom {
+            let x = i % w, y = i / w
+            guard marker(x, y, dst[i]) else { continue }
+            let baseY = dst[i] == top ? y : y - dy
+            if marker(x+dx, y, dst[i]) && keyStrength(dst[i+3]) > 0 { return (x, baseY) }
+            if dst[i] == top {
+                if marker(x+dx, y+dy, bottom) { return (x, y) }
+                if marker(x-dx, y+dy, bottom) { return (x-dx, y) }
+            }
+            if dst[i] == top && marker(x, y+dy, bottom) {
+                if x+3 < w && keyStrength(dst[i+3]) > 0 { return (x, y) }
+                if x > 0 && keyStrength(dst[i-1]) > 0 { return (x-dx, y) }
+            }
+        }
+        return nil
+    }
+
+    static func compose(_ desktop: CGImage) -> CGImage? {
+        guard let data = snapshot() else { return nil }
+        let w = desktop.width, h = desktop.height
+        let flags = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
+                                  bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: flags), let raw = ctx.data else { return nil }
+        ctx.draw(desktop, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let dst = UnsafeMutableBufferPointer(start: raw.assumingMemoryBound(to: UInt32.self), count: w*h)
+        guard let (x, y) = origin(dst, w, h) else { return nil }
+        data.withUnsafeBytes { buffer in
+            let src = buffer.bindMemory(to: UInt32.self)
+            for j in max(0, -y)..<min(height, h-y) {
+                for i in max(0, -x)..<min(width, w-x) {
+                    let k = (y+j)*w + x+i
+                    let pixel = dst[k]
+                    let corner = (i < 3 || i >= width-3) && (j < 3 || j >= height-3)
+                    let marker = corner && pixel == (j < 3 ? 0xffff00ff : 0xffffff00)
+                    let strength = marker ? 255 : keyStrength(pixel)
+                    if strength > 0 { dst[k] = shade(src[j*width+i], strength) }
+                }
+            }
+        }
+        return ctx.makeImage()
+    }
+}
+
 // Keep the guest pixel aspect ratio through firmware resolution changes.
 func screenRect(_ bounds: NSRect, width: Int, height: Int) -> NSRect {
     let scale = min(bounds.width / CGFloat(width), bounds.height / CGFloat(height))
@@ -233,6 +330,19 @@ if CommandLine.arguments[1] == "--geometry-test" {
     exit(0)
 }
 let url = URL(fileURLWithPath: CommandLine.arguments[1])
+if let output = ProcessInfo.processInfo.environment["PT_OVERLAY_TEST"] {
+    guard let source = frame(try Data(contentsOf: url)), let result = GLOverlay.compose(source)
+    else { exit(1) }
+    let target = URL(fileURLWithPath: output)
+    if target.pathExtension == "rgba", let bytes = result.dataProvider?.data {
+        try (bytes as Data).write(to: target)
+    } else {
+        guard let png = NSBitmapImageRep(cgImage: result).representation(using: .png, properties: [:])
+        else { exit(1) }
+        try png.write(to: target)
+    }
+    exit(0)
+}
 if ProcessInfo.processInfo.environment["PT_FRAME_TEST"] == "1" {
     guard let image = frame(try Data(contentsOf: url)) else { exit(1) }
     print("\(image.width)x\(image.height)")
@@ -319,7 +429,8 @@ func nextFrame() -> CGImage? {
 }
 Timer.scheduledTimer(withTimeInterval: direct ? 1.0/30 : 0.1, repeats: true) { _ in
     if getppid() != parent || (!window.isVisible && !window.isMiniaturized) { exit(0) }
-    guard !window.isMiniaturized, let image = nextFrame() else { return }
+    guard !window.isMiniaturized, let desktop = nextFrame() else { return }
+    let image = GLOverlay.compose(desktop) ?? desktop
     if view.image?.width != image.width || view.image?.height != image.height {
         window.title = "Ptolemy • Snow Leopard • \(image.width)×\(image.height)"
     }

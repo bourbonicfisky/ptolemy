@@ -21,6 +21,7 @@ clang -O2 -Wall -Werror test_display.c -o "$tmp/test-display"
 swiftc -O -module-cache-path "$tmp/swift-cache" GuestDisplay.swift -o "$tmp/display"
 "$tmp/display" --geometry-test
 "$tmp/display" --reference-test
+python3 -B test-gl-overlay.py "$tmp/display"
 python3 -B -m unittest test_kernel_probe test_devices test_guest_web test_gl_parity
 python3 - "$tmp" <<'PY'
 from pathlib import Path
