@@ -248,9 +248,15 @@ textures or additional entry points are outside this experiment. The
 cube window title reports the local GL context. Check the guest library's
 received frame count against the host count to verify offloading.
 
-Only library mode uses length-prefixed RGBA runs. Four-byte run counts
-and RGBA colors are little-endian. A 691200-byte payload is raw pixel
-data. The receiver rejects malformed or oversized runs. With no host,
+Only library mode uses length-prefixed RGBA packets. A 691200-byte
+payload is raw pixel data. Otherwise each little-endian 32-bit tag
+contains a nonzero pixel count in bits 0–30. With bit 31 clear, one
+RGBA value repeats for that count. With bit 31 set, the count specifies
+how many consecutive RGBA pixels follow. The encoder groups short runs
+of one or two pixels into literal blocks. Build the guest library and
+host together because older decoders reject literal tags.
+
+The receiver rejects malformed or oversized packets. With no host,
 the demo uses local GL. A partial reply causes local replay of the
 interrupted draw and disables offloading for the rest of the process.
 
@@ -584,3 +590,32 @@ run including three captures per process presented 447 local frames and
 with 0.20 ms of host CPU rendering. These are single samples with event
 waits and extra verification on the bridged side. They establish neither
 a speedup nor Metal or Quartz Extreme support.
+
+### Measuring mixed RGBA encoding
+
+Run each command separately and use its printed command in the disposable
+installer Terminal. The host chooses the encoding on each connection.
+Both paths use the same banded guest draws and decoder.
+
+```sh
+python3 test-gl-bridge.py --reference --shapes --compare-runs
+python3 test-gl-bridge.py --reference --compare-runs
+```
+
+The [eight CPU reference samples](GL-ENCODING.csv) use runs only, mixed,
+mixed, runs only. Each lasts 20 guest seconds with event waits. Bytes
+per frame divide total response bytes by total frames for each pair.
+
+| Workload | Encoding | Frames | Bytes per frame | Mean guest decode |
+| --- | --- | --- | ---: | ---: |
+| Smooth scenes | Runs | 337, 340 | 209054 | 1.89 ms |
+| Smooth scenes | Mixed | 361, 362 | 110792 | 0.31 ms |
+| Cube | Runs | 351, 352 | 5514 | 0.29 ms |
+| Cube | Mixed | 353, 352 | 5526 | 0.30 ms |
+
+Mixed encoding reduced gradient traffic per frame by 47.0% and raised
+the mean gradient frame count by 6.8%. The cube results were effectively
+unchanged. Guest and host counts agreed in every run. The separate
+`--reference --parity --verify` check passed with a maximum RGB delta of
+one across all three scenes. These samples measure the CPU reference
+bridge. GPU execution remains unverified.

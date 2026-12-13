@@ -54,7 +54,8 @@ for the standalone cube with an optional per-process library. Use
 `--compare` for [paired draw measurements](EFI-TEST.md#measuring-guest-pixel-submission)
 or `--verify` for guest RGB readback. The library trims blank columns in
 eight-row bands by default. Use `--compare --bands` to measure this
-against the previous single rectangle. Run
+against the previous single rectangle. To benchmark gradient compression,
+run `python3 test-gl-bridge.py --reference --shapes --compare-runs`. Run
 `python3 test-gl-bridge.py --reference --parity` to compare three smooth
 triangle scenes against Snow Leopard's local renderer.
 Metal hardware execution and Quartz Extreme remain outstanding.

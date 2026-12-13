@@ -43,7 +43,7 @@ def receive(sender):
             return stream.read(3 * FRAME + 1)
 
 
-def read_timings(sender):
+def read_timings(sender, runs=False):
     # The guest writes the four runs to one stream with stderr merged.
     sender.settimeout(60)
     with sender.accept()[0] as client:
@@ -60,7 +60,8 @@ def read_timings(sender):
     if len(timings) != 4 or len(received) != 4 or received != presented or "0" in received:
         raise ValueError("Missing guest timings or local fallback")
     print("mode,frames,pixels,geometry_ms,exchange_ms,decode_ms,draw_ms")
-    for mode, frames, values in zip(('bounded', 'bands', 'bands', 'bounded'), received, timings):
+    labels = ('runs', 'mixed') if runs else ('bounded', 'bands')
+    for mode, frames, values in zip(labels + labels[::-1], received, timings):
         print(','.join((mode, frames, values[4], *values[:4])))
     return list(map(int, received))
 
@@ -101,7 +102,9 @@ def deliver(work, port, options):
             # Each process gets the same library and GL workload. Reverse
             # the order in the second pair to reduce warm-up bias.
             setup, _, launch = command.rpartition(' && ')
-            if options.bands:
+            if options.compare_runs:
+                order, flags, report = "1 2 3 4", "PT_GL_FULL=0 PT_GL_BANDS=1", f" >{source} 2>&1"
+            elif options.bands:
                 order, flags, report = "0 1 1 0", "PT_GL_FULL=0 PT_GL_BANDS=$f", f" >{source} 2>&1"
             else:
                 order, flags, report = "1 0 0 1", "PT_GL_FULL=$f PT_GL_BANDS=0", ""
@@ -113,8 +116,8 @@ def deliver(work, port, options):
             with client:
                 client.settimeout(8)
                 client.sendall(file.read_bytes())
-        if options.compare and options.bands:
-            return read_timings(sender)
+        if options.compare and (options.bands or options.compare_runs):
+            return read_timings(sender, options.compare_runs)
         if options.parity:
             sender.settimeout(45)
             compare_scenes(receive(sender), receive(sender))
@@ -131,7 +134,13 @@ def main():
     parser.add_argument('--parity', action='store_true', help='Compare three local and bridged scenes')
     parser.add_argument('--bands', action='store_true',
                         help='Trim empty columns per band, or compare against a single rectangle')
+    parser.add_argument('--compare-runs', action='store_true',
+                        help='Compare plain runs with mixed literal and run encoding over four runs')
     options = parser.parse_args()
+    if options.compare_runs:
+        if options.compare or options.bands:
+            parser.error('--compare-runs cannot be combined with --compare or --bands')
+        options.compare = options.guest = options.library = True
     if options.parity:
         if options.compare:
             parser.error('--parity cannot run with --compare')
@@ -157,7 +166,7 @@ def main():
         if not options.guest:
             return subprocess.run(args, timeout=30).returncode
         if options.compare:
-            args.append('--compare')
+            args.append('--compare-runs' if options.compare_runs else '--compare')
         if options.library:
             args.append('--packed')
         with subprocess.Popen(args + ['--serve'], stdout=subprocess.PIPE, text=True) as host:

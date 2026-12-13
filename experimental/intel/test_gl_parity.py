@@ -46,18 +46,23 @@ class TimingTests(ReportTest):
               b"Mean pixels submitted 42000\nPtolemy received 302 host frames\n"
               b"Presented 302 frames using Apple Software Renderer\n")
 
-    def read(self, data):
+    def read(self, data, runs=False):
         with socket.socket() as listener:
             listener.bind(('127.0.0.1', 0))
             listener.listen(1)
             with socket.create_connection(listener.getsockname()) as guest:
                 guest.sendall(data)
-            return bridge['read_timings'](listener)
+            return bridge['read_timings'](listener, runs)
 
     def test_complete_report(self):
         self.assertEqual(self.read(self.report * 4), [302] * 4)
         modes = [line.split(',')[0] for line in self.output.getvalue().splitlines()]
         self.assertEqual(modes, ['mode', 'bounded', 'bands', 'bands', 'bounded'])
+
+    def test_encoding_order(self):
+        self.assertEqual(self.read(self.report * 4, runs=True), [302] * 4)
+        modes = [line.split(',')[0] for line in self.output.getvalue().splitlines()]
+        self.assertEqual(modes, ['mode', 'runs', 'mixed', 'mixed', 'runs'])
 
     def test_reject_fallback_and_invalid_reports(self):
         for data in (self.report * 3, self.report.replace(b'Presented 302', b'Presented 303') * 4,

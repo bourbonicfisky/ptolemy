@@ -181,7 +181,8 @@ int main(int argc, char **argv) {
         printf("PASS: %s depth, gradient orientation and RGBA readback\n",cpu ? "CPU reference" : "Metal");
         if (argc<2 || strcmp(argv[argc-1],"--serve")) return 0;
         signal(SIGPIPE,SIG_IGN);
-        BOOL compare = argc >= 4 && !strcmp(argv[argc-3], "--compare");
+        BOOL compareRuns = argc >= 4 && !strcmp(argv[argc-3], "--compare-runs");
+        BOOL compare = compareRuns || (argc >= 4 && !strcmp(argv[argc-3], "--compare"));
         alarm(compare ? 540 : 300);
         int server=socket(AF_INET,SOCK_STREAM,0);
         struct sockaddr_in address={.sin_family=AF_INET,.sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
@@ -193,6 +194,7 @@ int main(int argc, char **argv) {
         for (int run=0; run < (compare ? 4 : 1); ++run) {
             int fd=accept(server,NULL,NULL);
             if (fd<0) return 1;
+            BOOL literals = !compareRuns || run == 1 || run == 2;
             BOOL packed = argc >= 3 && !strcmp(argv[argc-2], "--packed");
             static uint8_t payload[sizeof(uint32_t) + FRAME_BYTES];
             unsigned long long sent = 0;
@@ -205,7 +207,7 @@ int main(int argc, char **argv) {
                     uint64_t rendered = mach_absolute_time();
                     renderTicks += rendered - start;
                     if (packed) {
-                        uint32_t size = packFrame(payload + sizeof(uint32_t), (const uint8_t *)pixels);
+                        uint32_t size = packFrame(payload + sizeof(uint32_t), (const uint8_t *)pixels, literals);
                         memcpy(payload, &size, sizeof(size));
                         if (!transfer(fd, payload, sizeof(size) + size, 1)) return 1;
                         sent += size + sizeof(size);

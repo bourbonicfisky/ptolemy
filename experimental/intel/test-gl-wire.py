@@ -1,4 +1,5 @@
 """Exercise the local triangle receiver with fragmented and invalid input."""
+import re
 import socket
 import struct
 import subprocess
@@ -10,25 +11,35 @@ def read_frame(stream, packed):
     if not packed:
         return stream.read(size)
     length, = struct.unpack('<I', stream.read(4))
-    assert 0 < length <= size and length % 8 == 0
+    assert 0 < length <= size and length % 4 == 0
     if length == size:
         return stream.read(size)
     data = bytearray()
-    for count, color in struct.iter_unpack('<I4s', stream.read(length)):
+    packet = stream.read(length)
+    i = 0
+    while i < length:
+        tag, = struct.unpack_from('<I', packet, i)
+        i += 4
+        count = tag & 0x7fffffff
         assert 0 < count <= (size - len(data)) // 4
-        data.extend(color * count)
+        literal = tag >> 31
+        stored = 4 * count if literal else 4
+        assert i + stored <= length
+        data.extend(packet[i:i+stored] * (1 if literal else count))
+        i += stored
     assert len(data) == size
     return data
 
 
-def check(exe, invalid=False, packed=False, compare=False):
+def check(exe, invalid=False, packed=False, compare=None):
     args = [exe, '--reference'] + (['--packed'] if packed else []) + ['--serve']
     if compare:
-        args.insert(2, "--compare")
+        args.insert(2, compare)
     with subprocess.Popen(args, stdout=subprocess.PIPE, text=True) as host:
         try:
             assert host.stdout.readline().startswith('PASS')
             port = int(host.stdout.readline().split()[1])
+            baseline = {}
             for _ in range(4 if compare else 1):
                 with socket.create_connection(('127.0.0.1', port), timeout=5) as client:
                     stream = client.makefile('rb')
@@ -47,6 +58,8 @@ def check(exe, invalid=False, packed=False, compare=False):
                                 client.sendall(batch[7:])
                                 pixels = read_frame(stream, packed)
                                 assert len(pixels) == 480 * 360 * 4
+                                if compare:
+                                    assert baseline.setdefault(rgb, pixels) == pixels
                                 center = (180 * 480 + 240) * 4
                                 sample = pixels[center:center+4]
                                 if rgb:
@@ -59,6 +72,9 @@ def check(exe, invalid=False, packed=False, compare=False):
                 summaries = host.stdout.read()
                 assert summaries.count('Rendered 3 guest batches') == 4
                 assert summaries.count('Host mean ms') == 4
+                if compare == '--compare-runs':
+                    sizes = list(map(int, re.findall(r'(\d+) response bytes', summaries)))
+                    assert len(sizes) == 4 and sizes[0] == sizes[3] > sizes[1] == sizes[2]
         finally:
             if host.poll() is None:
                 host.kill()
@@ -67,6 +83,7 @@ def check(exe, invalid=False, packed=False, compare=False):
 if __name__ == '__main__':
     check(sys.argv[1])
     check(sys.argv[1], packed=True)
-    check(sys.argv[1], packed=True, compare=True)
+    check(sys.argv[1], packed=True, compare="--compare")
+    check(sys.argv[1], packed=True, compare="--compare-runs")
     check(sys.argv[1], invalid=True)
-    print('PASS: raw and compressed host frames and rejection of nonfinite vertices')
+    print('PASS: raw, run and mixed host frames and rejection of nonfinite vertices')
