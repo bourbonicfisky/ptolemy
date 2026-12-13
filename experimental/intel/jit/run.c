@@ -23,18 +23,19 @@ static int write_state(const State *s, int handoff) {
 
 // One input frame per request. A failed translation or a memory fault
 // returns a status only. All speculative guest writes stay in this copy.
-static int worker(Cache *cache, int function) {
+static int worker(Cache *cache, int function, int dispatch) {
     int len;
     while ((len = getchar()) != EOF) {
-        uint64_t flags;
+        uint64_t flags, pc = 0;
         State state = {0};
         uint8_t code[MAX_FUNCTION];
-        if (!len || len > (function ? MAX_FUNCTION : MAX_CODE) || fread(&flags, 8, 1, stdin) != 1 ||
+        if (!len || len > (function ? MAX_FUNCTION : MAX_CODE) ||
+            (dispatch && fread(&pc, 8, 1, stdin) != 1) || fread(&flags, 8, 1, stdin) != 1 ||
             !read_registers(&state, 1) || fread(state.ram, 1, RAM_SIZE, stdin) != RAM_SIZE ||
             fread(code, 1, len, stdin) != (size_t)len)
             return 2;
         Stats before = cache_stats(cache);
-        int fault = function ? function_run(cache, code, len, &state, &flags) :
+        int fault = function ? function_run_at(cache, pc, code, len, &state, &flags) :
                                cache_run(cache, code, len, &state);
         if (fault) {
             putchar(fault < 0 ? 'U' : 'F');
@@ -80,7 +81,8 @@ static int benchmark(Cache *cache) {
 }
 
 int main(int argc, char **argv) {
-    int function = argc == 2 && !strcmp(argv[1], "--function");
+    int dispatch = argc == 2 && !strcmp(argv[1], "--dispatch");
+    int function = dispatch || (argc == 2 && !strcmp(argv[1], "--function"));
     if (!function && argc != 1 && (argc != 2 || strcmp(argv[1], "--handoff")))
         return 2;
     Cache *cache = cache_create();
@@ -88,7 +90,7 @@ int main(int argc, char **argv) {
         perror("cache_create");
         return 1;
     }
-    int status = argc == 2 ? worker(cache, function) : benchmark(cache);
+    int status = argc == 2 ? worker(cache, function, dispatch) : benchmark(cache);
     cache_destroy(cache);
     return status;
 }

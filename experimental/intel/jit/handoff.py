@@ -27,7 +27,7 @@ def read_exact(pipe, size):
     return bytes(data)
 
 
-def boot(code, worker=None):
+def boot(calls, worker=None):
     args = ['./qemu', '-L', os.environ['QEMU_DATA'], '-machine', 'q35,accel=tcg',
             '-cpu', 'core2duo', '-m', '64', '-smp', '1', '-nodefaults',
             '-display', 'none', '-nic', 'none', '-no-reboot', '-monitor', 'none',
@@ -36,9 +36,14 @@ def boot(code, worker=None):
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as guest:
         try:
             frames, routes = [], ''
-            for turn in range(4):
+            for turn, (pc, code) in enumerate(calls):
                 if read_exact(guest.stdout, 1) != b'H':
                     raise RuntimeError('missing handshake')
+                address = b''
+                if pc is not None:
+                    address = read_exact(guest.stdout, 8)
+                    if address != struct.pack('<Q', pc):
+                        raise RuntimeError(f'unexpected guest PC on call {turn}')
                 state = read_exact(guest.stdout, FRAME)
                 if read_exact(guest.stdout, len(code)) != code:
                     raise RuntimeError('guest routine differs from assembled code')
@@ -46,7 +51,7 @@ def boot(code, worker=None):
                 route = 'Q'
                 # Deliberately run the second invocation in QEMU.
                 if worker is not None and turn != 1:
-                    request = bytes([len(code)]) + state + code
+                    request = bytes([len(code)]) + address + state + code
                     if worker.stdin.write(request) != len(request):
                         raise RuntimeError('incomplete JIT request')
                     route = read_exact(worker.stdout, 1).decode()
@@ -155,6 +160,9 @@ def compile_reduction(name, mode):
 
 def reduce_reference(name, x, values):
     mask = (1 << 64) - 1
+    if name == 'swapped':
+        x = int.from_bytes(x.to_bytes(8, 'little'), 'big')
+        name = 'sum'
     if name == 'zero-seeded sum':
         x = 0
     for value in reversed(values):
@@ -214,22 +222,26 @@ def check_lengths(name, code):
 
 
 def check_reduction(name, frames, optimized, overrun=False):
-    mask = (1 << 64) - 1
     lengths = (32, 7, 33 if overrun else 31, 1) if optimized else (32,) * 4
     for turn, (initial, result) in enumerate(frames):
-        x = struct.unpack_from('<Q', initial, 24)[0]
-        count, pointer = struct.unpack_from('<QQ', initial, 56)
-        if (count, pointer) != (lengths[turn], 0x6000):
-            raise RuntimeError('unexpected reduction arguments')
-        values = struct.unpack_from('<32Q', initial, RAM_OFFSET)[:count]
-        if count == 33:
-            values += (123,)  # handoff.asm sentinel in QEMU RAM at 0x6100
-        x, carry = reduce_reference(name, x, values)
-        flags, rax = struct.unpack_from('<QQ', result)
-        if rax != ((x << 7) & mask | x >> 57) or (not optimized and flags & 0x8d5 != 0x44 | carry):
-            raise RuntimeError(f'{name}: incorrect return value or flags')
-        if not optimized and struct.unpack_from('<QQ', result, 56) != (0, pointer):
-            raise RuntimeError(f'{name}: incorrect final RSI or RDI')
+        check_result(name, initial, result, lengths[turn], optimized)
+
+
+def check_result(name, initial, result, length, optimized):
+    mask = (1 << 64) - 1
+    x = struct.unpack_from('<Q', initial, 24)[0]
+    count, pointer = struct.unpack_from('<QQ', initial, 56)
+    if (count, pointer) != (length, 0x6000):
+        raise RuntimeError('unexpected reduction arguments')
+    values = struct.unpack_from('<32Q', initial, RAM_OFFSET)[:count]
+    if count == 33:
+        values += (123,)  # handoff.asm sentinel in QEMU RAM at 0x6100
+    x, carry = reduce_reference(name, x, values)
+    flags, rax = struct.unpack_from('<QQ', result)
+    if rax != ((x << 7) & mask | x >> 57) or (not optimized and flags & 0x8d5 != 0x44 | carry):
+        raise RuntimeError(f'{name}: incorrect return value or flags')
+    if not optimized and struct.unpack_from('<QQ', result, 56) != (0, pointer):
+        raise RuntimeError(f'{name}: incorrect final RSI or RDI')
 
 
 def check_leaf(frames, name):
@@ -260,11 +272,14 @@ def exercise(name, code, options, expected):
                     HERE / 'guest.asm', '-o', 'swap.img'], check=True)
     with Path('swap.img').open('ab') as image:
         image.truncate(1024 * 1024)
-    control, _ = boot(code)
-    with subprocess.Popen(['./jit', '--function' if '-DOPTIMIZED' in options else '--handoff'], stdin=subprocess.PIPE,
+    dispatch = '-DDISPATCH' in options
+    calls = code if dispatch else [(None, code)] * 4
+    mode = '--dispatch' if dispatch else '--function' if '-DOPTIMIZED' in options else '--handoff'
+    control, _ = boot(calls)
+    with subprocess.Popen(['./jit', mode], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, bufsize=0) as worker:
         try:
-            resumed, routes = boot(code, worker)
+            resumed, routes = boot(calls, worker)
             worker.stdin.close()
             if worker.wait(timeout=5):
                 raise RuntimeError('JIT worker failed')
@@ -273,8 +288,62 @@ def exercise(name, code, options, expected):
                 worker.kill()
     if routes != expected or control != resumed:
         raise RuntimeError((name, routes, expected, 'state match', control == resumed))
-    print(f'PASS: {name} {routes}, four QEMU continuations matched', flush=True)
+    print(f'PASS: {name} {routes}, {len(calls)} QEMU continuations matched', flush=True)
     return resumed, routes
+
+
+def exercise_dispatch(images):
+    # The same PC may be rewritten. The same bytes may also run at two PCs.
+    # Route expectations include hits following both eviction and fallback.
+    # BSWAP RDX changes the seed and forces QEMU to handle this replacement.
+    images = dict(images, swapped=bytes.fromhex('48 0f ca') + images['sum'])
+    plan = [
+        (0, 'sum', 32, 'C'),
+        (1, 'xor', 7, 'Q'),
+        (1, 'xor', 31, 'C'),
+        (0, 'sum', 8, 'H'),
+        (2, 'and', 24, 'C'),
+        (3, 'product', 9, 'C'),
+        (1, 'xor', 12, 'H'),
+        (0, 'sum', 33, 'F'),
+        (2, 'and', 13, 'H'),
+        (0, 'sum', 16, 'H'),
+        (4, 'sum', 17, 'C'),  # same bytes, new PC evicts product
+        (1, 'xor', 32, 'H'),
+        (3, 'product', 5, 'C'),
+        (0, 'subtract', 31, 'C'),  # same PC and length, changed instructions
+        (0, 'subtract', 2, 'H'),
+        (0, 'sum', 11, 'C'),
+        (4, 'sum', 4, 'H'),
+        (1, 'min', 19, 'C'),
+        (2, 'max', 20, 'C'),
+        (3, 'or', 15, 'C'),
+        (4, 'zero-seeded sum', 29, 'C'),
+        (1, 'min', 6, 'H'),
+        (2, 'max', 32, 'H'),
+        (3, 'or', 3, 'H'),
+        (4, 'zero-seeded sum', 1, 'H'),
+        (4, 'swapped', 21, 'U'),
+        (3, 'or', 30, 'H'),
+        (4, 'zero-seeded sum', 19, 'C'),
+        (4, 'zero-seeded sum', 23, 'H'),
+    ]
+    offsets, data, rows, calls = {}, bytearray(), bytearray(), []
+    for slot, name, count, _ in plan:
+        pc = 0x9000 + slot * 256
+        code = images[name]
+        if name not in offsets:
+            offsets[name] = len(data)
+            data.extend(code)
+        rows.extend(struct.pack('<QHBB', pc, offsets[name], len(code), count))
+        calls.append((pc, code))
+    Path('images.bin').write_bytes(data)
+    Path('schedule.bin').write_bytes(rows)
+    expected = ''.join(row[3] for row in plan)
+    frames, routes = exercise('O2 mixed dispatch', calls, ['-DREDUCE', '-DDISPATCH'], expected)
+    for (_, name, count, _), (initial, result) in zip(plan, frames):
+        check_result(name, initial, result, count, True)
+    return routes
 
 
 def main():
@@ -308,16 +377,20 @@ def main():
             check_leaf(resumed, name)
         history += routes
 
+    images = {}
     for mode in ('O2', 'Oz', 'scalar O2'):
         optimized = mode == 'O2'
         options = ['-DLEAF', '-DREDUCE'] + (['-DOPTIMIZED'] if optimized else [])
         for name in (OPTIMIZED if optimized else REDUCTIONS):
             code = compile_reduction(name, mode)
             if optimized:
+                images[name] = code
                 check_lengths(name, code)
             frames, routes = exercise(f'{mode} {name}', code, options, 'CQHH')
             check_reduction(name, frames, optimized)
             history += routes
+
+    history += exercise_dispatch(images)
 
     # Reuse a compiled vector function after a cached load crossed the window.
     code = compile_reduction('sum', 'O2')

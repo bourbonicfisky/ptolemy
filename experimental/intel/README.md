@@ -157,7 +157,7 @@ PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin PT_JIT_CPU=apple-m1 sh test
 The script exits on the first failure. Check the final comparison counts,
 the per-guest continuation checks and the cache assertions separately.
 The Python reference and QEMU cases overlap. Do not sum them as independent
-tests. Each invocation also compares 172 cooperative continuations against
+tests. Each invocation also compares 201 cooperative continuations against
 QEMU-only controls. These use the same physical Mac for both build targets.
 
 ### How to read the measurements
@@ -197,7 +197,7 @@ the following medians of the three per-run medians, in milliseconds.
 
 ### Cooperative routine handoff
 
-`test-jit.sh` also boots a separate three-sector test guest. The guest
+`test-jit.sh` boots a three-sector guest for each single routine. The guest
 sends its own code and a 392-byte frame over COM1. The frame contains
 RFLAGS, eight GPRs, four XMM registers and the 256-byte memory window.
 A persistent JIT worker runs a private copy. On success the guest restores
@@ -206,7 +206,7 @@ in QEMU. On rejection or a bounds fault the guest executes the original
 routine with its untouched input. The harness compares all four entry
 and continuation frames with a second boot running entirely under QEMU.
 
-The four letters in each result identify the route per invocation.
+The letters in each result identify the route per invocation.
 C means translation, H means cached execution, Q forces a QEMU control,
 U indicates unsupported code and F indicates a bounds fault. The guest
 resets the loop counter for each call and carries the other results forward. The counted-loop worker
@@ -249,8 +249,8 @@ output before updating the hashes.
 
 The separate `--function` worker accepts up to 192 bytes. It decodes the
 whole image, validates short branch targets against instruction boundaries
-and emits a shared return path. It keeps one cached translation alongside
-the counted-loop cache. The worker tracks arithmetic flags across branches
+and emits a shared return path. Single-function requests use guest PC zero
+in the separate function cache. The worker tracks arithmetic flags across branches
 and lowers supported packed operations and shuffles to NEON. Memory reads
 stay within the same 256-byte window. A guard rejects the 4096th visit
 to a backward branch instruction. No guest registers are written back on
@@ -260,13 +260,38 @@ The arithmetic suite compares 5,064 ADD, CMP, NEG and DEC cases against
 Python at 32 and 64 bits. It checks the result and all six arithmetic flags,
 including carry preservation across DEC.
 
-Each optimized guest runs lengths 32, 7, 31 and 1 in order. The second
+Each single-function optimized guest runs lengths 32, 7, 31 and 1 in order. The second
 call stays in QEMU. The other three cover the main loop, a remainder
 and the small-input path. Separate direct worker tests check all 32
 lengths against Python for each variant, verify unchanged RAM and
 require a bounds fault at length 33. An extra guest runs a cached sum
 with length 33, falls back to QEMU for that call and reuses the cached
 translation for length 1. Its full four-call trace must match QEMU.
+
+### Multiple functions in one guest
+
+A seven-sector guest runs 29 calls across five addresses in one boot.
+The schedule selects the destination PC, source image, length and element
+count. The guest copies the selected code into RAM and reports its PC and
+bytes over COM1. The host checks both against the schedule. A single
+`--dispatch` worker receives a one-byte length, little-endian 64-bit PC,
+392-byte frame and code for each native attempt. The guest calls the same
+address directly on fallback. A separate QEMU-only boot supplies all 29
+entry and continuation frames. Python checks each returned value as well.
+
+Four function slots share the executable arena with the counted-loop cache.
+A hit requires an exact match on PC, length and all bytes including literals.
+Changing an image retires the old translation at that PC even when the new
+code is unsupported. A successful new translation replaces the least recently
+used entry when full. The fixture covers all nine optimized reductions, a
+same-length replacement, duplicate code at distinct PCs, an out-of-window
+read and an unsupported BSWAP prefix that changes the seed. The unsupported
+call runs in QEMU and the restored function must compile again.
+
+`jit/test_dispatch.py` models 4,096 requests independently with a Python
+ordered dictionary. It checks the route and every returned byte, including
+for addresses with identical low halves. Native tests cover overlapping
+range invalidation, the final byte of the address space and wrapping images.
 
 This requires explicit cooperation from the test guest. The COM1 round
 trip is for checking correctness. It does not intercept Snow Leopard,

@@ -29,6 +29,9 @@ default abs
 %endif
     mov qword [frame+48], 31
     mov qword [0x6100], 123 ; valid guest RAM outside JIT window
+%ifdef DISPATCH
+    mov r12d, schedule
+%else
     mov r10d, 4
 %ifdef OPTIMIZED
     jmp request
@@ -38,8 +41,20 @@ counts: db 1,33,7,32
 counts: db 1,31,7,32
 %endif
 %endif
+%endif
 request:
-%ifdef OPTIMIZED
+%ifdef DISPATCH
+    ; Each row contains the destination PC, image offset, length and count.
+    ; R12 and R13 are callee-saved and outside the translated register set.
+    mov r13, [r12]
+    mov rdi, r13
+    movzx esi, word [r12+8]
+    add esi, images
+    movzx ecx, byte [r12+10]
+    rep movsb
+    movzx eax, byte [r12+11]
+    mov [frame+56], rax
+%elifdef OPTIMIZED
     movzx eax, byte [counts+r10-1]
     mov [frame+56], rax
 %elifdef REDUCE
@@ -51,11 +66,21 @@ request:
 %endif
     mov al, 'H'
     out dx, al
+%ifdef DISPATCH
+    mov rsi, r12
+    mov ecx, 8
+    call send
+%endif
     mov esi, frame
     mov ecx, frame_size
     call send
+%ifdef DISPATCH
+    mov rsi, r13
+    movzx ecx, byte [r12+10]
+%else
     mov esi, routine
     mov ecx, routine_end-routine
+%endif
     call send
     call receive
     cmp al, 'Q'
@@ -93,7 +118,10 @@ restore:
     lea ecx, [rcx-'N']
     jrcxz native_return
     mov rcx, r11
-%ifdef LEAF
+%ifdef DISPATCH
+    call r13
+    jmp resume
+%elifdef LEAF
     call routine
     jmp resume
 %else
@@ -128,7 +156,12 @@ resume:
     mov esi, frame
     mov ecx, frame_size
     call send
+%ifdef DISPATCH
+    add r12, 12
+    cmp r12, schedule_end
+%else
     dec r10d
+%endif
     jnz request
     mov al, 0x10
     out 0xf4, al

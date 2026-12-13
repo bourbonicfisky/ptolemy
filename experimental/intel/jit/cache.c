@@ -1,4 +1,4 @@
-// Single-threaded cache for one code image at guest offset zero. No native
+// Single-threaded cache for a loop graph and independent guest leaves. No native
 // entry points escape this file. Validate the reachable graph before dispatch.
 #include "jit.h"
 #include <libkern/OSCacheControl.h>
@@ -15,6 +15,12 @@ typedef struct {
     int successor[2];
 } Slot;
 
+typedef struct {
+    uint64_t pc, used;
+    unsigned length;
+    uint8_t bytes[MAX_FUNCTION];
+} FunctionSlot;
+
 struct Cache {
     uint32_t *arena;
     Slot slots[CACHE_SLOTS];
@@ -24,11 +30,10 @@ struct Cache {
     uint8_t image[MAX_CODE];
     unsigned length, blocks;
     int first;
-    unsigned function_len;
-    uint8_t function[MAX_FUNCTION];
+    FunctionSlot functions[FUNCTION_SLOTS];
 };
 
-enum { ARENA_BYTES = (CACHE_SLOTS * MAX_WORDS + FUNCTION_WORDS) * sizeof(uint32_t) };
+enum { ARENA_BYTES = (CACHE_SLOTS * MAX_WORDS + FUNCTION_SLOTS * FUNCTION_WORDS) * sizeof(uint32_t) };
 // Each prefix consumes at least two bytes, leaving >=8 for the loop.
 // LRU therefore cannot evict a slot already selected for this dispatch.
 _Static_assert(CACHE_SLOTS >= (MAX_CODE - 8) / 2 + 1, "chain exceeds cache");
@@ -83,11 +88,21 @@ static void discard(Cache *c, int id) {
     }
 }
 
-void cache_invalidate(Cache *c, unsigned offset, unsigned length) {
-    if (length && offset < c->function_len) {
-        c->function_len = 0;
-        c->stats.invalidations++;
+void function_invalidate(Cache *c, uint64_t pc, uint64_t length) {
+    if (!length)
+        return;
+    for (unsigned i = 0; i < FUNCTION_SLOTS; i++) {
+        FunctionSlot *s = &c->functions[i];
+        // Difference comparisons also handle a range ending at UINT64_MAX.
+        if (s->length && (pc >= s->pc ? pc - s->pc < s->length : s->pc - pc < length)) {
+            *s = (FunctionSlot){0};
+            c->stats.invalidations++;
+        }
     }
+}
+
+void cache_invalidate(Cache *c, unsigned offset, unsigned length) {
+    function_invalidate(c, offset, length);
     if (!length || offset >= MAX_CODE)
         return;
     for (int i = 0; i < CACHE_SLOTS; ++i) {
@@ -224,21 +239,46 @@ int cache_run(Cache *c, const uint8_t *code, size_t len, State *state) {
 }
 
 int function_run(Cache *c, const uint8_t *code, size_t len, State *s, uint64_t *flags) {
-    if (!len || len > MAX_FUNCTION)
+    return function_run_at(c, 0, code, len, s, flags);
+}
+
+int function_run_at(Cache *c, uint64_t pc, const uint8_t *code, size_t len,
+                    State *s, uint64_t *flags) {
+    if (!len || len > MAX_FUNCTION || len - 1 > UINT64_MAX - pc)
         return -1;
-    uint32_t *dst = entry(c, CACHE_SLOTS);
-    if (len != c->function_len || memcmp(code, c->function, len)) {
+    unsigned id = 0;
+    for (unsigned i = 0; i < FUNCTION_SLOTS; i++) {
+        FunctionSlot *candidate = &c->functions[i];
+        if (candidate->length && candidate->pc == pc) {
+            id = i;
+            break;
+        }
+        if (candidate->used < c->functions[id].used)
+            id = i;
+    }
+    FunctionSlot *slot = &c->functions[id];
+    uint32_t *dst = entry(c, CACHE_SLOTS) + id * FUNCTION_WORDS;
+    if (slot->pc == pc && slot->length == len && !memcmp(code, slot->bytes, len)) {
+        c->stats.hits++;
+    } else {
+        // Even an unsupported replacement retires the old image at this PC.
+        if (slot->length && slot->pc == pc) {
+            *slot = (FunctionSlot){0};
+            c->stats.invalidations++;
+        }
         uint32_t words[FUNCTION_WORDS];
         unsigned n = translate_function(code, (unsigned)len, words);
         if (!n)
             return -1;
+        if (slot->length)
+            c->stats.evictions++;
         publish(dst, words, n);
-        memcpy(c->function, code, len);
-        c->function_len = (unsigned)len;
+        slot->pc = pc;
+        slot->length = (unsigned)len;
+        memcpy(slot->bytes, code, len);
         c->stats.translations++;
-    } else {
-        c->stats.hits++;
     }
+    slot->used = ++c->clock;
     // ARM C represents !CF. Keep the low result byte for deferred parity.
     uint64_t f = *flags;
     s->nzcv = ((f & 0xc0) << 24) | ((~f & 1) << 29) | ((f & 0x800) << 17);

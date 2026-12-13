@@ -283,7 +283,53 @@ static void optimized_functions(Cache *c) {
     }
 }
 
+// Check 64-bit identity, overlapping ranges and exact LRU counters independently
+// from the guest's observed compile/hit responses.
+static void function_addresses(void) {
+    Cache *c = cache_create();
+    assert(c);
+    State state = seed;
+    uint64_t flags = 2;
+    const uint8_t code[] = {0x90, 0xc3};
+    const uint8_t invalid[] = {0xcc, 0xc3};
+    const uint64_t high = UINT64_C(0xffffffff00009000);
+    const uint64_t pcs[] = {0x9000, high, high+2, UINT64_MAX-1};
+    _Static_assert(sizeof pcs / sizeof *pcs == FUNCTION_SLOTS, "test fills the cache");
+    for (unsigned i = 0; i < FUNCTION_SLOTS; i++)
+        assert(!function_run_at(c, pcs[i], code, sizeof code, &state, &flags));
+    assert(cache_stats(c).translations == FUNCTION_SLOTS);
+    assert(function_run_at(c, UINT64_MAX, code, sizeof code, &state, &flags) < 0);
+    assert(!function_run_at(c, pcs[0], code, sizeof code, &state, &flags));
+    assert(cache_stats(c).hits == 1);
+    // Invalid code at a new PC must not evict a working entry.
+    assert(function_run_at(c, 0x8000, invalid, sizeof invalid, &state, &flags) < 0);
+    assert(!cache_stats(c).evictions);
+    assert(!function_run_at(c, 0x8000, code, sizeof code, &state, &flags));
+    assert(cache_stats(c).evictions == 1);
+    assert(!function_run_at(c, pcs[0], code, sizeof code, &state, &flags));
+    assert(cache_stats(c).hits == 2);
+    assert(!function_run_at(c, high, code, sizeof code, &state, &flags));
+    assert(cache_stats(c).evictions == 2);
+    function_invalidate(c, high+2, 1);
+    function_invalidate(c, high, 0);
+    assert(!cache_stats(c).invalidations);
+    function_invalidate(c, UINT64_MAX, 1);
+    assert(cache_stats(c).invalidations == 1);
+    assert(!function_run_at(c, high+2, code, sizeof code, &state, &flags));
+    function_invalidate(c, high+1, 2);
+    assert(cache_stats(c).invalidations == 3);
+    assert(!function_run_at(c, pcs[0], code, sizeof code, &state, &flags));
+    assert(cache_stats(c).hits == 3);
+    assert(function_run_at(c, pcs[0], invalid, sizeof invalid, &state, &flags) < 0);
+    assert(cache_stats(c).invalidations == 4);
+    assert(!function_run_at(c, pcs[0], code, sizeof code, &state, &flags));
+    assert(cache_stats(c).translations == FUNCTION_SLOTS+4);
+    cache_destroy(c);
+}
+
 int main(void) {
+    function_addresses();
+    puts("PASS: 64-bit guest PCs, function LRU and selective invalidation");
     Cache *c = cache_create();
     assert(c);
     changes(c);

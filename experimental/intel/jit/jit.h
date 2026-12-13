@@ -48,7 +48,9 @@ void cache_invalidate(Cache *, unsigned offset, unsigned length);
 // -1 on invalid input, 0 on success, positive faulting byte offset + 1.
 int cache_run(Cache *, const uint8_t *, size_t, State *);
 
-// Whole leaf functions have a separate cache entry and a bounded back-edge budget.
-enum { MAX_FUNCTION = 192, FUNCTION_WORDS = 16 * MAX_FUNCTION + 40 };
+// Whole leaf functions have a separate cache and a bounded back-edge budget.
+enum { FUNCTION_SLOTS = 4, MAX_FUNCTION = 192, FUNCTION_WORDS = 16 * MAX_FUNCTION + 40 };
 unsigned translate_function(const uint8_t *, unsigned, uint32_t *);
 int function_run(Cache *, const uint8_t *, size_t, State *, uint64_t *flags);
+int function_run_at(Cache *, uint64_t pc, const uint8_t *, size_t, State *, uint64_t *flags);
+void function_invalidate(Cache *, uint64_t pc, uint64_t length);

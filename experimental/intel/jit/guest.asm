@@ -11,7 +11,11 @@ org 0x7c00
     mov ss, ax
     mov sp, 0x5000
     mov bx, 0x7e00
+%ifdef DISPATCH
+    mov ax, 0x0206 ; schedule, handoff code and four sectors of guest functions
+%else
     mov ax, 0x0202
+%endif
     mov cx, 2
     xor dh, dh
     int 0x13
@@ -102,12 +106,21 @@ initial: incbin "initial.bin"
 times 510-($-$$) db 0
 dw 0xaa55
 %ifdef HANDOFF
+%ifdef DISPATCH
+schedule: incbin "schedule.bin"
+schedule_end:
+%else
 routine:
     incbin "loop.bin"
 routine_end:
     jmp resume
+%endif
 times 1024-($-$$) db 0
 handoff_entry:
 %include "handoff.asm"
 times 1536-($-$$) db 0
+%ifdef DISPATCH
+images: incbin "images.bin"
+times 3584-($-$$) db 0
+%endif
 %endif
