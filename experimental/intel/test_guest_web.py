@@ -1,5 +1,7 @@
 """Local tests for guest web requests. Never connect to a remote host."""
 import hashlib
+import os
+import socket
 from http.client import HTTPConnection
 from http.server import HTTPServer
 from pathlib import Path
@@ -10,14 +12,14 @@ from threading import Thread
 import unittest
 from unittest.mock import patch
 
-web = runpy.run_path(str(Path(__file__).with_name('guest-web.py')))
+from guest_web import Web, vm_proxy
 
 
 probe = runpy.run_path(str(Path(__file__).with_name('test-guest-http.py')))
 
 
 class GuestWebTests(unittest.TestCase):
-    def request(self, method, path, output=b'contents\n200\ntext/plain', handler=web['Web']):
+    def request(self, method, path, output=b'contents\n200\ntext/plain', handler=Web):
         with HTTPServer(('127.0.0.1', 0), handler) as server:
             server.hosts = {'example.org', 'chatgpt.com'}
             server.timeout = 2
@@ -36,12 +38,43 @@ class GuestWebTests(unittest.TestCase):
                     conn.close()
                     thread.join()
 
+    @patch.dict(os.environ, {}, clear=True)
+    def test_proxy_requires_explicit_nat_and_hosts(self):
+        with vm_proxy() as port:
+            self.assertIsNone(port)
+        for settings in [dict(PT_WEB_PORT='45000'), dict(PT_WEB_HOSTS='example.org'),
+                         dict(PT_NETWORK='isolated', PT_WEB_HOSTS='example.org'),
+                         dict(PT_NETWORK='nat', PT_WEB_HOSTS='example.org,*.test'),
+                         dict(PT_NETWORK='nat', PT_WEB_HOSTS='-bad.org'),
+                         dict(PT_NETWORK='nat', PT_WEB_HOSTS='example.org', PT_WEB_PORT='65536')]:
+            with patch.dict(os.environ, settings), self.assertRaises(SystemExit), vm_proxy():
+                self.fail('invalid proxy settings accepted')
+
+    @patch.dict(os.environ, {'PT_NETWORK': 'nat', 'PT_WEB_HOSTS': 'example.org,example.net'}, clear=True)
+    def test_vm_proxy_lifetime(self):
+        with patch('subprocess.run') as curl:
+            curl.return_value.stdout = b'test\n200\ntext/plain'
+            with vm_proxy() as port:
+                for host, status in [('example.net', 200), ('elsewhere.org', 403), ('example.org', 200)]:
+                    conn = HTTPConnection('127.0.0.1', port, timeout=2)
+                    try:
+                        conn.request('GET', f'http://{host}/')
+                        self.assertEqual(conn.getresponse().status, status)
+                    finally:
+                        conn.close()
+                self.assertEqual(curl.call_count, 2)
+            with self.assertRaises(ConnectionRefusedError):
+                socket.create_connection(('127.0.0.1', port), timeout=1).close()
+
     def test_cfnetwork_binary(self):
         with tempfile.TemporaryDirectory() as tmp:
             exe = probe['build'](tmp, 55000)
             links = subprocess.check_output(['otool', '-L', exe], text=True)
             self.assertIn('CoreServices.framework/Versions/A/Frameworks/CFNetwork.framework', links)
             self.assertIn('LC_UNIXTHREAD', subprocess.check_output(['otool', '-l', exe], text=True))
+
+            native = probe['build'](tmp, 0)
+            self.assertIn('_getaddrinfo', subprocess.check_output(['nm', '-u', native], text=True))
 
     def test_probe_path_and_digest(self):
         url = 'http://chatgpt.com/robots.txt'

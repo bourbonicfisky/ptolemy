@@ -162,6 +162,13 @@ path may fail. Run the following on the host for a disposable NAT guest.
 python3 guest-web.py chatgpt.com
 ```
 
+Alternatively, set `PT_NETWORK=nat PT_WEB_HOSTS=chatgpt.com` on
+`boot-snow.sh` to start the same loopback service with the VM and close
+it when the launcher exits. Use comma-separated lowercase names for
+multiple hosts. Set `PT_WEB_PORT` to a free port from 1024 through 65535
+to reuse a guest proxy setting across boots. By default the launcher
+selects a free port. Without PT_WEB_HOSTS no proxy starts.
+
 Set the guest's HTTP proxy to the printed 10.0.2.2 address and port.
 Use an explicit HTTP URL such as `http://chatgpt.com/robots.txt`. The
 host retrieves that path using HTTPS and its configured network policy.
@@ -204,8 +211,15 @@ The host cannot see the guest's comparison result.
 The retail installer received HTTP 200 and matched all 4616 bytes from
 the public robots file. A deliberately incorrect digest failed the check.
 This tests transfer integrity only. The header travels over the same
-cleartext connection as the body. Native DNS, direct guest HTTPS and
-general browser connectivity are still unverified.
+cleartext connection as the body.
+
+Use `python3 -B test-guest-http.py --native` to test the default guest
+resolver and then CFNetwork HTTPS with normal trust checks and no
+Ptolemy proxy. Read the result in the guest. Delivery alone only proves
+a connection to the host. On the managed test host, both host and guest
+failed to resolve chatgpt.com. Setting the disposable guest's DNS entry
+to 10.0.2.3 via scutil did not change the result. The HTTPS stage was
+therefore untested. General browser connectivity remains unverified.
 
 ### OpenGL quad translation experiment
 

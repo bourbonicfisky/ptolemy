@@ -1,17 +1,17 @@
 """Deliver a CFNetwork probe and serve one public HTTPS fetch via guest-web."""
+import argparse
 import hashlib
 from http.server import HTTPServer
 import os
 from pathlib import Path
-import runpy
 import socket
 import subprocess
 import tempfile
 
+from guest_web import Web
 from vm_storage import vm_root
 
 here = Path(__file__).resolve().parent
-Web = runpy.run_path(str(here / 'guest-web.py'))['Web']
 
 
 class Probe(Web):
@@ -41,23 +41,35 @@ def build(tmp, port):
     return exe
 
 
+def deliver(exe):
+    with socket.socket() as sender:
+        sender.bind(('127.0.0.1', 0))
+        sender.listen(1)
+        sender.settimeout(180)
+        print('In installer Terminal within three minutes', flush=True)
+        print(f'cd /var/tmp && cat < /dev/tcp/10.0.2.2/{sender.getsockname()[1]} > pt-http '
+              '&& chmod +x pt-http && ./pt-http', flush=True)
+        client, _ = sender.accept()
+        with client:
+            client.settimeout(10)
+            client.sendall(exe.read_bytes())
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--native', action='store_true',
+                        help='test guest DNS and HTTPS without the Ptolemy proxy')
+    args = parser.parse_args()
+    if args.native:
+        with tempfile.TemporaryDirectory(dir=vm_root()) as tmp:
+            deliver(build(tmp, 0))
+        return
     with HTTPServer(('127.0.0.1', 0), Probe) as proxy, tempfile.TemporaryDirectory(dir=vm_root()) as tmp:
         proxy.hosts = {'chatgpt.com'}
         proxy.timeout = 45
         proxy.digest = None
         exe = build(tmp, proxy.server_port)
-        with socket.socket() as sender:
-            sender.bind(('127.0.0.1', 0))
-            sender.listen(1)
-            sender.settimeout(180)
-            print('In installer Terminal within three minutes', flush=True)
-            print(f'cd /var/tmp && cat < /dev/tcp/10.0.2.2/{sender.getsockname()[1]} > pt-http '
-                  '&& chmod +x pt-http && ./pt-http', flush=True)
-            client, _ = sender.accept()
-            with client:
-                client.settimeout(10)
-                client.sendall(exe.read_bytes())
+        deliver(exe)
         proxy.handle_request()
         if not proxy.digest:
             raise SystemExit('No successful guest HTTP request')

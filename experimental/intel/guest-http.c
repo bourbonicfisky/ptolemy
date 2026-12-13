@@ -5,22 +5,38 @@
 #include <stdio.h>
 #include <unistd.h>
 #include <string.h>
+#include <netdb.h>
+#include <sys/socket.h>
 
 int main(void) {
     alarm(35);
     int port = PT_PROXY_PORT;
+    if (!port) {
+        struct addrinfo hints = {0}, *addresses = NULL;
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        int result = getaddrinfo("chatgpt.com", "443", &hints, &addresses);
+        if (result || !addresses) {
+            printf("FAIL: guest IPv4 DNS (%d), HTTPS untested\n", result);
+            return 1;
+        }
+        freeaddrinfo(addresses);
+        puts("PASS: guest IPv4 DNS");
+        fflush(stdout);
+    }
     CFNumberRef number = CFNumberCreate(NULL, kCFNumberIntType, &port);
     const void *keys[] = {kCFNetworkProxiesHTTPEnable, kCFNetworkProxiesHTTPProxy,
                           kCFNetworkProxiesHTTPPort};
     const void *values[] = {kCFBooleanTrue, CFSTR("10.0.2.2"), number};
     CFDictionaryRef proxy = CFDictionaryCreate(NULL, keys, values, 3,
         &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    CFURLRef url = CFURLCreateWithString(NULL, CFSTR("http://chatgpt.com/robots.txt"), NULL);
+    CFURLRef url = CFURLCreateWithString(NULL, port ? CFSTR("http://chatgpt.com/robots.txt")
+                                                     : CFSTR("https://chatgpt.com/robots.txt"), NULL);
     CFHTTPMessageRef request = CFHTTPMessageCreateRequest(NULL, CFSTR("GET"), url, kCFHTTPVersion1_1);
     CFReadStreamRef stream = CFReadStreamCreateForHTTPRequest(NULL, request);
-    if (!stream || !CFReadStreamSetProperty(stream, kCFStreamPropertyHTTPProxy, proxy) ||
+    if (!stream || (port && !CFReadStreamSetProperty(stream, kCFStreamPropertyHTTPProxy, proxy)) ||
         !CFReadStreamOpen(stream)) {
-        puts("FAIL: CFNetwork proxy setup");
+        puts("FAIL: CFNetwork setup");
         return 1;
     }
     CC_SHA256_CTX hash;
@@ -47,12 +63,17 @@ int main(void) {
     for (int i = 0; i < sizeof(digest); ++i)
         snprintf(actual + 2*i, 3, "%02x", digest[i]);
     puts(actual);
-    CFStringRef header = CFHTTPMessageCopyHeaderFieldValue(reply, CFSTR("X-Ptolemy-SHA256"));
-    int matches = header && CFStringGetLength(header) == 64 &&
-        CFStringGetCString(header, expected, sizeof(expected), kCFStringEncodingASCII) &&
-        !strcmp(expected, actual);
-    if (header) CFRelease(header);
-    puts(matches ? "PASS: host and guest SHA-256 match" : "FAIL: missing or incorrect digest");
+    int matches = 1;
+    if (!port) {
+        puts("PASS: guest CFNetwork HTTPS using system trust");
+    } else {
+        CFStringRef header = CFHTTPMessageCopyHeaderFieldValue(reply, CFSTR("X-Ptolemy-SHA256"));
+        matches = header && CFStringGetLength(header) == 64 &&
+            CFStringGetCString(header, expected, sizeof(expected), kCFStringEncodingASCII) &&
+            !strcmp(expected, actual);
+        if (header) CFRelease(header);
+        puts(matches ? "PASS: host and guest SHA-256 match" : "FAIL: missing or incorrect digest");
+    }
     CFReadStreamClose(stream);
     CFRelease(reply);
     CFRelease(stream);

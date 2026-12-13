@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 import scanout
+from guest_web import vm_proxy
 from network import NetworkTest, network_args
 from vm_storage import require_nonboot, target_args
 
@@ -248,6 +249,7 @@ def main(args):
         if peer:
             stack.callback(peer.close)
         devices = network_args(peer.child if peer else None)
+        stack.enter_context(vm_proxy())
         descriptors = (peer.child.fileno(),) if peer else ()
         guest = stack.enter_context(start_guest(args + devices + target_args(work), descriptors))
         try:
