@@ -113,6 +113,43 @@ packet:
     dd 50.0, 50.0, 0.0, 1.0, 1.5, 0.5, 0.0, 1.0
     dd 62.0, 50.0, 0.0, 1.0, 2.5, 0.5, 0.0, 1.0
     dd 50.0, 61.0, 0.0, 1.0, 1.5, 0.5, 0.0, 1.0
+    ; Projected X8 mask. (3,1,0,2) selects (1.5,0.5) after division.
+    ; Two independent interpolators feed colour and texture coordinates.
+    reg 0x20b4, 12
+    reg 0x2150, 0x01030003
+    reg 0x2154, 0x2203
+    reg 0x21e4, 0xf688
+    reg 0x2090, 3
+    reg 0x4300, 0x40084
+    reg 0x4320, 0x10030
+    reg 0x44c0, 0x124000
+    reg 0x4250, 0
+    dd (11<<16)|(1<<15)|(0x4254>>2)
+    dd 0x4007, 0x0ec00000, 0xe401e401, 0, 0, 0
+    dd 0x78105, 0x10040000, 0x10000400, 0xdb0220, 0x68c000, 0x20490000
+    dd 0xc0243500, 4|(3<<4)|(3<<16)
+    dd 4.0, 50.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.5, 3.0, 1.0, 0.0, 2.0
+    dd 16.0, 50.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.5, 3.0, 1.0, 0.0, 2.0
+    dd 4.0, 61.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.5, 3.0, 1.0, 0.0, 2.0
+    ; Normalized framebuffer lookup. Position and UV bypass the PVS.
+    ; Only RS_COUNT supplies the two texture components.
+    reg 0x20b4, 4
+    reg 0x2150, 0x26010001
+    reg 0x21e0, 0xfb08fb08
+    reg 0x2090, 1
+    reg 0x2094, 0
+    reg 0x4300, 2
+    reg 0x4320, 0x10
+    reg 0x4074, 0xffe040
+    reg 0x44c0, 0xa60c
+    reg 0x4250, 0
+    dd (11<<16)|(1<<15)|(0x4254>>2)
+    dd 0x7803, 0x2400000, 0xe400e400, 0, 0, 0
+    dd 0x78105, 0, 0, 0xdb0220, 0xc0c000, 0x20490000
+    dd 0xc00c3500, 4|(3<<4)|(3<<16)
+    dd 25.0, 50.0, 0.625, 0.25
+    dd 37.0, 50.0, 0.625, 0.25
+    dd 25.0, 61.0, 0.625, 0.25
 %endif
     dd 0x15e0>>2, 0x1234abcd
 end_packet:

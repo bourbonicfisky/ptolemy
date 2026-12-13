@@ -26,7 +26,7 @@ org 0x7c00
     sti
     mov bx, 0x7e00
 %ifdef X1600
-    mov ax, 0x0204
+    mov ax, 0x0205
 %else
     mov ax, 0x0203
 %endif
@@ -227,6 +227,7 @@ mapped:
     mov dword [fence_pa], 0
 %ifdef X1600
     ; Adjacent BGRA texels in a 4 by 2 texture.
+    mov byte [edi+0x920001], 0x80
     mov dword [edi+0x920004], 0x00123456
     mov dword [edi+0x920008], 0x00abcdef
     ; Driver-format PCIe PTEs in VRAM. Neither page is in the low DMA snapshot.
@@ -286,6 +287,8 @@ mapped:
     check [edi+fb+4*(640*21+21)], 0xffbf0040
 %ifdef X1600
     check [edi+fb+4*(640*51+51)], 0xff123456
+    check [edi+fb+4*(640*51+5)], 0x40ffff00
+    check [edi+fb+4*(640*51+26)], 0x00abcdef
 %endif
 %ifdef RV_BOOT
     mov bl, 'P'
@@ -356,7 +359,7 @@ blank_irq:
 times 1536-($-$$) db 0
 %include "packet.inc"
 %ifdef X1600
-times 2560-($-$$) db 0
+times 3072-($-$$) db 0
 %else
 times 2048-($-$$) db 0
 %endif

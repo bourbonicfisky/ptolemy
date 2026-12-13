@@ -111,8 +111,11 @@ python3 -B test-optics-pci.py "$PT_OPTICS_QEMU" --check-permissions
 The first test uploads an RV530 fragment program and FP32 constants
 through the indexed vector ports. It draws two overlapping triangles,
 changes the constant between draws and samples two adjacent texels
-using an installer fragment shader on a third triangle. The reference
-checks every pixel. The second checks panel power transitions,
+using an installer fragment shader on a third triangle. The last two
+triangles check a projected alpha mask with separate colour and UV
+interpolators and a normalized texture lookup in vertex bypass mode.
+The guest checks RGBA samples before switching surfaces. The host
+compares the full RGB scanout. The second checks panel power transitions,
 1024×768 scanout, virtual raster timing, vertical blank interrupt
 delivery and acknowledgement, a framebuffer flip and a clipped ARGB
 cursor blended over blue. The third test denies read access to the ring
@@ -153,9 +156,11 @@ using the 65 MHz display mode. With 486 and 405 MHz clocks the retail
 installer gets past menu bar creation and submits draws to 1024-wide
 targets. RV530 uses unbiased scissor coordinates. The previous R300
 offset of 1440 discarded the entire rectangle. The RV530
-path translates a small subset of fragment output and unscaled texture
-operations to the shared shader decoder. The test in test-r500.c covers
-an installer texture program, its CPU result and MSL source generation.
+path translates single-target multiply and move operations, normalized
+and unscaled 2D texture reads, and projected alpha masks to the shared
+shader decoder. It rejects unsupported instruction ranges and partial
+texture writes that would lose a live channel. The test in test-r500.c
+covers installer texture programs, CPU results and MSL source generation.
 Hardware execution needs a separate Metal test.
 
 ### Guest rendering checks

@@ -1223,6 +1223,10 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
      * and RS_IP7 takes S, T, R from texture components 0-2 (Unverified: that is colour 2). Applied only where a texture
      * pointer reaches past the texture coordinates (otherwise refused), so no other draw changes. */
     uint32_t f0 = R(VAP_OUT_VTX_FMT_0), f1 = R(VAP_OUT_VTX_FMT_1);
+    /* RV530 bypass can omit the PVS output texture widths. For one
+     * texture vector after position, RS_COUNT gives its scalar count. */
+    if (r500 && bypass && vectors == 2 && f0 == 1 && !f1 && (R(RS_COUNT) & 127) <= 4)
+        f1 = R(RS_COUNT) & 127;
     d->diag_out_fmt[0] = f0;
     d->diag_out_fmt[1] = f1;
     if (!(f0 & 1))

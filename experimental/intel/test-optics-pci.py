@@ -18,14 +18,15 @@ def expected(primary=False, x1600=False):
     for y in range(3, 7):
         pixels[(y*640+2)*3:(y*640+7)*3] = bytes.fromhex('1a334d') * 5
     # Geometric reference, independent of the command processor and shaders.
-    triangles = [(16, 32, 31, 'ff0000'), (20, 16, 15, 'bf0040')]
+    triangles = [(16, 16, 32, 31, 'ff0000'), (20, 20, 16, 15, 'bf0040')]
     if x1600:
-        triangles.append((50, 12, 11, '123456'))
-    for left, width, height, color in triangles:
+        triangles.extend([(50, 50, 12, 11, '123456'), (4, 50, 12, 11, 'ffff00'),
+                          (25, 50, 12, 11, 'abcdef')])
+    for left, top, width, height, color in triangles:
         for y in range(height):
             for x in range(width):
                 if (x + .5)/width + (y + .5)/height < 1:
-                    offset = 3*((y+left)*640 + x+left)
+                    offset = 3*((y+top)*640 + x+left)
                     pixels[offset:offset+3] = bytes.fromhex('abcdef' if left == 50 and x >= 6 else color)
     if primary:
         # The new surface has a half-green cursor over blue at the origin.

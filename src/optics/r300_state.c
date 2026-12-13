@@ -108,10 +108,15 @@ uint32_t optics_r500_constant(const OpticsR300State *s, unsigned word) {
     return s && word < 256 * 4 ? s->constants[word] : 0;
 }
 
-/* Lower the single-target MOV subset of R500 MAD (A * 1 + 0) to
- * the shared shader decoder. Optional 2D LD replaces RGB, preserving
- * alpha. Unscaled coordinates need a reciprocal-size MAD before LD.
- * Temp and constant 31 are private to this lowering. */
+/* R500 source addresses use eight index bits, constant and relative.
+ * Reserve temporary and constant 31 for unscaled texture coordinates. */
+static int r500_source(uint32_t address) {
+    return (address & 0x200) || (address & 255) >= 31 ? -1 :
+           (int)((address & 31) | ((address & 256) >> 3));
+}
+
+/* Lower straight-line single-target MAD with a zero addend and an
+ * optional 2D LD or projected lookup to the shared shader decoder. */
 static OpticsStateResult r500_program(const OpticsR300State *s, OpticsR300Program *out) {
     uint32_t addr = s->reg[0x4630 / 4];
     unsigned first = addr & 65535, end = addr >> 16;
@@ -120,39 +125,79 @@ static OpticsStateResult r500_program(const OpticsR300State *s, OpticsR300Progra
     if (s->written[first] != 6 || s->written[end] != 6)
         return OPTICS_STATE_UNKNOWN;
     const uint32_t *alu = s->code[end];
-    unsigned rgb = alu[1] & 511, alpha = alu[2] & 511;
-    /* Only source zero is read. The other address slots can name either
-     * constants or temporaries, since B and C select literal 1 and 0. */
-    if ((alu[0] & ~4u) != 0x78101 || ((alu[1] | alu[2]) & (1 << 9)) ||
-        alu[3] != 0xdb0220 ||
-        (alu[4] != 0xc0c000 && alu[4] != 0xc18000) || alu[5] != 0x20490000 ||
-        (rgb & 255) >= 31 || (alpha & 255) >= 31)
+    /* RGB and alpha each have independent address and selector banks.
+     * Support identity RGB/alpha or literal one per multiplicand. */
+    if ((alu[0] & ~0x180004u) != 0x78101 || alu[3] >> 26 || (alu[4] & 0xfc000fff) ||
+        alu[5] != 0x20490000)
         return OPTICS_STATE_UNSUPPORTED;
+    uint32_t ra = 7 << 26, aa = 1 << 24;
+    uint32_t ri = (20 << 14) | ((alu[0] & (1 << 19)) << 11);
+    uint32_t ai = (16 << 14) | ((alu[0] & (1 << 20)) << 10);
+    unsigned rgb_used = 0, alpha_used = 0;
+    for (unsigned i = 0; i < 2; i++) {
+        unsigned rgb = (alu[3] >> (13 * i)) & 8191;
+        unsigned alpha = (alu[4] >> (12 + 7 * i)) & 127;
+        if ((rgb >> 2) == 0x1b6)
+            ri |= 21 << (7 * i);
+        else {
+            int r = r500_source(alu[1] >> (10 * (rgb & 3)));
+            if ((rgb >> 2) != 0x88 || (rgb & 3) == 3 || r < 0)
+                return OPTICS_STATE_UNSUPPORTED;
+            if (r < 32)
+                rgb_used |= 1u << r;
+            ra |= (unsigned)r << (6 * i);
+            ri |= (4 * i) << (7 * i);
+        }
+        if ((alpha >> 2) == 6)
+            ai |= 17 << (7 * i);
+        else {
+            int a = r500_source(alu[2] >> (10 * (alpha & 3)));
+            if ((alpha >> 2) != 3 || (alpha & 3) == 3 || a < 0)
+                return OPTICS_STATE_UNSUPPORTED;
+            if (a < 32)
+                alpha_used |= 1u << a;
+            aa |= (unsigned)a << (6 * i);
+            ai |= (9 + i) << (7 * i);
+        }
+    }
     uint32_t *w = out->words;
     unsigned n = 1;
     w[6] = 1u << 22; /* final node writes colour */
     if (first != end) {
         const uint32_t *tex = s->code[first];
         unsigned src = tex[2] & 127, dst = tex[2] >> 16 & 127;
-        if ((tex[0] & ~4u) != 0x3803 || (tex[1] & ~0x06000000u) != 0x08400000 ||
-            (tex[2] & ~0x007f007fu) != 0xe4000400 || tex[3] || tex[4] || tex[5] ||
-            src >= 31 || dst != rgb || (alpha == dst && alu[4] != 0xc18000))
+        unsigned op = (tex[1] >> 22) & 7, mask = (tex[0] >> 11) & 15;
+        /* The shared TEX writes all channels. Reject partial writes if
+         * the following MAD observes any preserved component. */
+        int unscaled = (tex[1] >> 27) & 1;
+        uint32_t routing = tex[2] & ~0x007f007fu;
+        if ((tex[0] & ~0x7804u) != 3 || (tex[1] & ~0x0fc00000u) ||
+            (op != 1 && op != 3) || tex[3] || tex[4] || tex[5] ||
+            (routing != 0xe400e400u && !(op == 1 && routing == 0xe4000400u)) ||
+            src >= 31 || dst >= 31 || !mask ||
+            ((rgb_used >> dst & 1) && (mask & 7) != 7) ||
+            ((alpha_used >> dst & 1) && !(mask & 8)))
             return OPTICS_STATE_UNSUPPORTED;
-        n = 2;
-        w[0] = 1; /* ALU then TEX + ALU */
-        w[1] = 31;
-        w[2] = 1 << 6;
-        w[6] |= 1;
-        w[7] = (1 << 15) | (dst << 6) | 31;
-        w[8] = src | (63 << 6) | (31 << 18) | (7 << 23);
-        w[10] = (31 << 18) | (1 << 23);
-        w[12] = (4 << 7) | (20 << 14);
-        w[14] = 17 | (17 << 7) | (16 << 14);
+        if (!unscaled) {
+            w[0] = 8; /* first node has a texture lookup */
+            w[7] = (op << 15) | (dst << 6) | src;
+        } else {
+            n = 2;
+            w[0] = 1; /* ALU then TEX + ALU */
+            w[1] = 31;
+            w[2] = 1 << 6;
+            w[6] |= 1;
+            w[7] = (op << 15) | (dst << 6) | 31;
+            w[8] = src | (63 << 6) | (31 << 18) | (7 << 23);
+            w[10] = src | (31 << 18) | (1 << 23);
+            w[12] = (4 << 7) | (20 << 14);
+            w[14] = 9 | (17 << 7) | (16 << 14);
+        }
     }
-    w[7 + n] = (7 << 26) | (rgb & 31) | ((rgb & 256) >> 3);
-    w[7 + 2 * n] = (1 << 24) | (alpha & 31) | ((alpha & 256) >> 3);
-    w[7 + 3 * n] = (21 << 7) | (20 << 14);
-    w[7 + 4 * n] = (alu[4] == 0xc18000 ? 17 : 9) | (17 << 7) | (16 << 14);
+    w[7 + n] = ra;
+    w[7 + 2 * n] = aa;
+    w[7 + 3 * n] = ri;
+    w[7 + 4 * n] = ai;
     out->count = 8 + 4 * n;
     return OPTICS_STATE_OK;
 }
