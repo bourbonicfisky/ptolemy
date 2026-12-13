@@ -56,7 +56,9 @@ PT_TARGET with `sh boot-snow.sh --installed` after the installer exits.
 The [Intel Optics probe](optics/README.md) drives the existing Radeon
 command processor from a disposable x86 boot program. It tests shared
 memory, 2D fills, blend state and shader execution independently of the
-OpenGL demo. Snow Leopard still uses its previous display device.
+OpenGL demo. A separate QEMU build also runs the commands through a
+PCI device with interrupt delivery, DMA and full scanout verification.
+Snow Leopard still uses its previous display device.
 
 The [web proxy and graphics bridge tests](EFI-TEST.md#public-web-access-through-the-host)
 cover public GET requests through a host proxy and a cube that sends OpenGL

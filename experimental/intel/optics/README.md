@@ -7,7 +7,51 @@ reference executable and a separate executable linked to the production
 Optics Metal renderer. The latter returns 77 when Metal is unavailable.
 Use `PT_REQUIRE_METAL=1` to propagate that result.
 
-## What crosses the machine boundary
+## PCI device on a private QEMU build
+
+The UTM framework lacks the registration hooks needed to add a device.
+From experimental/intel, build a separate x86_64 TCG executable with
+Apple command line tools, Python 3.12, Ninja, pkg-config, GLib, pixman,
+NASM and UTM firmware installed. The script downloads QEMU 10.0.2
+(or accepts an absolute path to its tar.xz), verifies its SHA-256 and
+installs distlib in a temporary venv. Compilation uses a temporary local
+directory for symlinks. The executable, build log and disposable guest
+disks use the external VM workspace. UTM remains unchanged.
+
+```sh
+sh optics/build-pci.sh
+# Set this to the executable in the printed workspace.
+export PT_OPTICS_QEMU=/path/to/workspace/qemu-system-x86_64
+python3 -B test-optics-pci.py "$PT_OPTICS_QEMU"
+python3 -B test-optics-pci.py "$PT_OPTICS_QEMU" --metal
+PT_REQUIRE_METAL=1 PT_TEST_NAT=1 sh test-utm.sh
+```
+
+The build runs the CPU reference test automatically. The combined suite
+uses the private executable only for the PCI tests when PT_OPTICS_QEMU
+is set. NAT continues to run on the UTM adapter.
+
+* The three-sector x86 program discovers 1002:4e44 and reads the
+  firmware-assigned BARs through PCI configuration ports. It checks
+  VRAM aliasing across both 64 MiB apertures in BAR0, subword writes,
+  and the configuration mirror in the 64 KiB register window in BAR2.
+* Twice per boot, the guest triggers a software interrupt, checks PCI
+  status and takes INTx through the slave PIC. Its protected-mode
+  handler checks the source, acknowledges the card and sends both EOIs.
+* With bus mastering disabled the ring must stay idle. Once enabled,
+  the guest submits the same packet stream as the mailbox probe and
+  verifies DMA fence completion, ring progress and two pixel samples.
+  The host compares every RGB pixel of a QMP screen dump against an
+  independent geometric reference, then resets the VM and repeats.
+  OPTICS_2D_CONTRACT=1 selects the fill byte order used by this guest.
+
+Use only this trusted image and one card. The adapter snapshots the
+first 64 KiB via PCI DMA on ring submission and writes completions back
+through PCI. It assumes synchronous execution and a fixed 640×480
+scanout. It has no option ROM, legacy VGA decode or migration support.
+A general driver needs DMA beyond this range and display mode handling.
+
+## Original mailbox probe
 
 The disposable VM and the Optics process share 64 MiB of low guest RAM
 in the external test directory. A single-request mailbox at physical
@@ -51,11 +95,9 @@ describe the installer extensions, not every later system update.
 
 The X1600 is the first candidate. The current test still sends R300
 commands. Changing an ID alone would leave X1600 register, memory,
-display and shader behavior unimplemented. The installed UTM QEMU
-framework does not export the PCI registration and memory-region hooks
-needed for a direct device adapter. A guest-visible device needs a
-compatible bus integration, BAR mapping, interrupt delivery, reset and
-a tested initialization path for the matching driver. Keep the existing
-boot display until that works. Only an accelerated CGL context and
-a positive CGDisplayUsesOpenGLAcceleration result in Snow Leopard can
-confirm the corresponding guest capabilities.
+display and shader behavior unimplemented. The PCI probe covers
+transport for the R300 test image. Next trace the X1600 driver's
+initialization requirements before adding a separate device profile.
+Keep the existing Snow Leopard boot display until that works.
+Verify accelerated CGL context creation and CGDisplayUsesOpenGLAcceleration
+inside Snow Leopard before claiming guest OpenGL acceleration or Quartz Extreme.

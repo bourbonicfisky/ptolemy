@@ -12,7 +12,7 @@ src = Path(__file__).resolve().parent / 'optics'
 
 def run(work, host):
     disk = work / 'probe.img'
-    subprocess.run(['nasm', '-f', 'bin', src / 'probe.asm', '-o', disk], check=True)
+    subprocess.run(['nasm', '-f', 'bin', '-I', str(src) + '/', src / 'probe.asm', '-o', disk], check=True)
     with disk.open('ab') as f:
         f.truncate(1024 * 1024)
     with (work / 'guest.ram').open('xb') as f:

@@ -15,6 +15,9 @@ clang utm-main.c "$frameworks/qemu-x86_64-softmmu.framework/qemu-x86_64-softmmu"
 "$QEMU" --version
 python3 probe.py
 python3 -B test-optics.py
+if [ -n "${PT_OPTICS_QEMU:-}" ]; then
+    python3 -B test-optics-pci.py "$PT_OPTICS_QEMU" --data "$QEMU_DATA"
+fi
 python3 -B test-hardware.py
 if [ "${PT_TEST_NAT:-0}" = 1 ]; then python3 -B test-nat.py; fi
 clang -O2 -Wall -Werror test_display.c -o "$tmp/test-display"
@@ -57,6 +60,9 @@ check_metal() {
 }
 check_metal "$tmp/display" --metal-test
 check_metal python3 -B test-optics.py --metal
+if [ -n "${PT_OPTICS_QEMU:-}" ]; then
+    check_metal python3 -B test-optics-pci.py "$PT_OPTICS_QEMU" --data "$QEMU_DATA" --metal
+fi
 check_metal python3 -B test-gl-overlay.py "$tmp/display" --metal
 if "$tmp/gl-host"; then
     python3 -B test-gl-wire.py "$tmp/gl-host" --metal
