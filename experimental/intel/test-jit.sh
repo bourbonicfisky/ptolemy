@@ -21,7 +21,12 @@ export QEMU_DATA="$contents/Resources/qemu"
 work=$(python3 -B vm_storage.py)
 trap 'rm -rf "$work"' EXIT
 export TMPDIR="$work/" TMP="$work" TEMP="$work"
-clang -arch arm64 -mcpu="$cpu" -O2 -Wall -Wextra -Werror jit/translate.c jit/run.c -o "$work/jit"
+build_runner() {
+    clang -arch arm64 -mcpu="$cpu" -O2 -Wall -Wextra -Werror jit/translate.c jit/cache.c "$1" -o "$2"
+}
+build_runner jit/run.c "$work/jit"
+build_runner jit/test_cache.c "$work/test-cache"
+"$work/test-cache"
 clang -arch arm64 utm-main.c "$f/qemu-x86_64-softmmu.framework/qemu-x86_64-softmmu" \
     -Wl,-rpath,"$f" -o "$work/qemu"
 cd "$work"

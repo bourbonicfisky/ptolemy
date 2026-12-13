@@ -37,8 +37,10 @@ CASES = {
 }
 
 
-def assemble(body):
-    Path('loop.asm').write_text('\n'.join(['bits 64', 'start:', *body, 'sub rcx, 1', 'jnz start']))
+def assemble(body, linked=False):
+    if not linked:
+        body = ['start:', *body]
+    Path('loop.asm').write_text('\n'.join(['bits 64', *body, 'sub rcx, 1', 'jnz start']))
     subprocess.run(['nasm', '-f', 'bin', 'loop.asm', '-o', 'loop.bin'], check=True)
     return Path('loop.bin').read_bytes()
 
@@ -274,7 +276,32 @@ def check_memory():
     print(f'PASS: {comparisons} RAM comparisons, {faults} faults and 5 rejections', flush=True)
 
 
+def check_links():
+    # Each JMP ends a cached block. Padding is unreachable on both engines.
+    programs = [
+        ['add rax, rbx', 'jmp short b', 'b: xor rax, rdx', 'jmp short start',
+         'start: add rax, r8'],
+        ['mov [rbx+1], rax', 'jmp short start', 'ud2', 'start: mov edx, [rbx+3]'],
+        ['pshufb xmm0, xmm1', 'jmp short b', 'b: paddd xmm2, xmm0',
+         'jmp short start', 'start: pxor xmm1, xmm2'],
+        ['cmp r8, rcx', 'ja short skip', 'add r8, rdx', 'skip: jmp short start',
+         'start: test r8, rax', 'jz short done', 'mov [rbx], r8', 'done:'],
+        ['mov rdx, [rbx+7]', 'jmp short b', 'db 0xcc', 'b: sub rdx, r8',
+         'jmp short start', 'db 0xcc', 'start: mov [rbx+13], rdx', 'add rdx, rcx'],
+    ]
+    for body in programs:
+        code = assemble(body, linked=True)
+        for count in (1, 17, 257):
+            regs = SEED.copy()
+            regs[1], regs[3] = count, 0x6000
+            state = pack(regs)
+            if native(state, code)[0] != oracle(state)[0]:
+                raise RuntimeError((body, count))
+    print(f'PASS: {len(programs)*3} linked programs compared with QEMU', flush=True)
+
+
 def main():
+    check_links()
     check_memory()
     check()
     check_branches()

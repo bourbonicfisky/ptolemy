@@ -108,9 +108,16 @@ static unsigned memory(const Insn *ins, unsigned pc, uint32_t *out) {
 }
 
 // Index by guest byte offset. Interior bytes have next == 0.
-static int decode(const uint8_t *p, unsigned end, Insn *block, unsigned *vectors) {
+static int decode(const uint8_t *p, unsigned *limit, Insn *block, unsigned *vectors) {
+    unsigned end = *limit;
     for (unsigned i = 0; i < end;) {
         Insn *ins = &block[i];
+        if (p[i] == 0xeb) {
+            if (!i || end - i < 2 || p[i+1] > 127)
+                return 0;
+            *limit = end = i;
+            break;
+        }
         if ((p[i] & 0xf0) == 0x70) {
             if (end - i < 2)
                 return 0;
@@ -192,17 +199,24 @@ static int decode(const uint8_t *p, unsigned end, Insn *block, unsigned *vectors
 
 // Caller bounds RCX. The only back edge is SUB RCX,1 followed by JNZ to 0.
 // All body instructions consume >=2 bytes and emit at most 12 words.
-size_t translate(const uint8_t *p, size_t len, uint32_t *out, size_t capacity) {
-    if (len < 8 || len > MAX_CODE || capacity < 7 * len + 24)
-        return 0;
-    unsigned end = (unsigned)len - 6;
-    if (p[end] != 0x48 || p[end+1] != 0x83 || p[end+2] != 0xe9 ||
-        p[end+3] != 1 || p[end+4] != 0x75 || p[end+5] != 256 - len)
-        return 0;
+Layout translate_block(const uint8_t *p, unsigned len, unsigned pc, uint32_t *out) {
+    Layout bad = {0};
+    if (len < 8 || len > MAX_CODE || pc > MAX_CODE - len)
+        return bad;
+    unsigned end = len - 6;
     Insn block[MAX_CODE] = {0};
     unsigned vectors = 0;
-    if (!decode(p, end, block, &vectors))
-        return 0;
+    if (!decode(p, &end, block, &vectors))
+        return bad;
+    unsigned advance = 0;
+    if (end != len - 6) {
+        advance = end + 2 + p[end+1];
+        if (advance > len - 8)
+            return bad;
+    } else if (p[end] != 0x48 || p[end+1] != 0x83 || p[end+2] != 0xe9 ||
+               p[end+3] != 1 || p[end+4] != 0x75 || p[end+5] != 256 - len) {
+        return bad;
+    }
     unsigned n = 0;
     // Transfer the three adjacent GPR pairs without touching unused state.
     out[n++] = 0xa9400801; // LDP X1,X2,[X0]
@@ -233,7 +247,7 @@ size_t translate(const uint8_t *p, size_t len, uint32_t *out, size_t capacity) {
             continue;
         }
         if (ins->base) {
-            n += memory(ins, i, out + n);
+            n += memory(ins, pc + i, out + n);
             continue;
         }
         if (ins->vector) {
@@ -260,7 +274,7 @@ size_t translate(const uint8_t *p, size_t len, uint32_t *out, size_t capacity) {
         case 0x31: base = 0x4a000000; break;
         case 0x09: base = 0x2a000000; break;
         case 0x89: base = 0x2a000000; lhs = 31; break;
-        default: return 0;
+        default: return bad;
         }
         if (ins->op == 0x39 || ins->op == 0x85)
             dst = parity ? 11 : 31;
@@ -281,17 +295,30 @@ size_t translate(const uint8_t *p, size_t len, uint32_t *out, size_t capacity) {
             out[branch] |= (block[block[i].target].offset - branch) << 5;
         }
     }
-    out[n++] = 0xf1000442; // SUBS X2,X2,#1
-    unsigned delta = (loop - n) & 0x7ffff;
-    out[n++] = 0x54000001 | (delta << 5); // B.NE
-    // Transfer the three adjacent GPR pairs without touching unused state.
-    out[n++] = 0xa9000801; // STP X1,X2,[X0]
-    out[n++] = 0xa9011003; // STP X3,X4,[X0,#16]
-    out[n++] = 0xa9042809; // STP X9,X10,[X0,#64]
+    if (!advance) {
+        out[n++] = 0xf1000442; // SUBS X2,X2,#1
+        unsigned delta = (loop - n) & 0x7ffff;
+        out[n++] = 0x54000001 | (delta << 5); // B.NE
+        out[n++] = 0xa9000801; // STP X1,X2,[X0]
+        out[n++] = 0xa9011003; // STP X3,X4,[X0,#16]
+        out[n++] = 0xa9042809; // STP X9,X10,[X0,#64]
+    }
     for (unsigned v = 0; v < 3; v++)
         if (vectors & (1u << v))
             out[n++] = 0x3d802000 | (v << 10) | v; // STR Qv
+    if (advance) {
+        // Leave GPRs in place. The successor skips its three entry LDPs.
+        out[n++] = 0xd4200000; // BRK until linked
+        return (Layout){end + 2, advance, n};
+    }
     out[n++] = 0x52800000; // success
     out[n++] = 0xd65f03c0; // RET
-    return n;
+    return (Layout){len, 0, n};
+}
+
+size_t translate(const uint8_t *p, size_t len, uint32_t *out, size_t capacity) {
+    if (len > MAX_CODE || capacity < 7 * len + 24)
+        return 0;
+    Layout layout = translate_block(p, (unsigned)len, 0, out);
+    return layout.advance ? 0 : layout.words;
 }

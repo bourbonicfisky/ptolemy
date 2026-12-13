@@ -1,0 +1,130 @@
+// Reuse one executable arena across input changes. Verify results as well
+// as counters so a stale direct branch cannot silently pass a hit test.
+#include "jit.h"
+#include <assert.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+// ADD RAX,RBX / JMP +0 / XOR RAX,RDX / JMP +0 / counted ADD RAX,R8
+static const uint8_t chain[] = {
+    0x48,0x01,0xd8, 0xeb,0, 0x48,0x31,0xd0, 0xeb,0,
+    0x4c,0x01,0xc0, 0x48,0x83,0xe9,1, 0x75,0xf7
+};
+static const State seed = {.gpr = {10, 2, 5, 3, [8] = 2}};
+
+static void expect(Cache *c, const uint8_t *code, size_t len, uint64_t value) {
+    State s = seed;
+    assert(cache_run(c, code, len, &s) == 0);
+    assert(s.gpr[0] == value && !s.gpr[1]);
+}
+
+static void changes(Cache *c) {
+    uint8_t buf[sizeof chain];
+    memcpy(buf, chain, sizeof buf);
+    expect(c, buf, sizeof buf, 12);
+    Stats t = cache_stats(c);
+    assert(t.translations == 3 && t.links == 2 && !t.hits);
+    State s = seed;
+    s.gpr[1] = 10;
+    assert(!cache_run(c, buf, sizeof buf, &s) && s.gpr[0] == 28);
+    t = cache_stats(c);
+    assert(t.hits == 3 && t.translations == 3 && t.links == 2);
+
+    buf[6] = 0x29; // SUB replaces XOR in the middle
+    buf[2] = 0xd0; // ADD RAX,RDX
+    expect(c, buf, sizeof buf, 14);
+    t = cache_stats(c);
+    assert(t.translations == 5 && t.invalidations == 2 && t.links == 4);
+    buf[11] = 0x29; // final ADD becomes SUB
+    expect(c, buf, sizeof buf, 6);
+    assert(cache_stats(c).links == 5);
+    cache_invalidate(c, 4, 2); // overlaps the first two blocks
+    cache_invalidate(c, 10, 0);
+    expect(c, buf, sizeof buf, 6);
+    t = cache_stats(c);
+    assert(t.translations == 8 && t.invalidations == 5 && t.links == 7);
+
+    // Invalid replacements and truncated destinations must fail before entry.
+    buf[11] = 0xff;
+    s = seed;
+    assert(cache_run(c, buf, sizeof buf, &s) == -1);
+    assert(!memcmp(&seed, &s, sizeof s));
+    expect(c, chain, sizeof chain, 12);
+    assert(cache_run(c, chain, sizeof chain - 1, &s) == -1);
+    assert(cache_run(c, chain, 12, &s) == -1);
+    assert(cache_run(c, chain, 5, &s) == -1);
+    expect(c, chain, sizeof chain, 12);
+    memcpy(buf, chain, sizeof buf);
+    buf[4] = 5; // skip second block
+    expect(c, buf, sizeof buf, 17);
+    buf[4] = 127;
+    assert(cache_run(c, buf, sizeof buf, &s) == -1);
+    buf[4] = 0xfb;
+    assert(cache_run(c, buf, sizeof buf, &s) == -1);
+    // The same fault has a different offset when reached through a link.
+    memcpy(buf, chain, sizeof buf);
+    buf[10] = 0x48;
+    buf[11] = 0x8b;
+    buf[12] = 0x03;
+    assert(cache_run(c, buf, sizeof buf, &s) == 11);
+    assert(cache_run(c, buf + 10, sizeof buf - 10, &s) == 1);
+}
+
+static void pressure(Cache *c) {
+    uint8_t buf[MAX_CODE];
+    for (unsigned round = 0; round < 3; ++round) {
+        for (unsigned gap = 0; gap <= MAX_CODE - sizeof chain; ++gap) {
+            memcpy(buf, chain, 5);
+            buf[4] = gap;
+            memset(buf + 5, 0xcc, gap);
+            memcpy(buf + 5 + gap, chain + 5, sizeof chain - 5);
+            expect(c, buf, sizeof chain + gap, 12);
+        }
+    }
+    assert(cache_stats(c).evictions > CACHE_SLOTS);
+    // Maximum chain length with two-byte ADD EAX,EBX and JMP +0.
+    for (unsigned i = 0; i < 120; i += 4)
+        memcpy(buf + i, "\x01\xd8\xeb\x00", 4);
+    memcpy(buf + 120, "\x01\xd8\x48\x83\xe9\x01\x75\xf8", 8);
+    expect(c, buf, sizeof buf, 106);
+    expect(c, buf, sizeof buf, 106);
+    buf[121] = 0xd0;
+    expect(c, buf, sizeof buf, 110);
+}
+
+static int compare(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
+static void measure(Cache *c) {
+    enum { TRIALS = 101, REPEATS = 1000 };
+    uint64_t cold[TRIALS], warm[TRIALS];
+    for (int i = 0; i < TRIALS; ++i) {
+        cache_invalidate(c, 0, MAX_CODE);
+        uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+        expect(c, chain, sizeof chain, 12);
+        cold[i] = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - start;
+        start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+        for (int j = 0; j < REPEATS; ++j)
+            expect(c, chain, sizeof chain, 12);
+        warm[i] = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - start;
+    }
+    qsort(cold, TRIALS, sizeof *cold, compare);
+    qsort(warm, TRIALS, sizeof *warm, compare);
+    printf("Three blocks: cold %" PRIu64 " ns, warm %.1f ns per dispatch\n",
+           cold[TRIALS/2], (double)warm[TRIALS/2] / REPEATS);
+}
+
+int main(void) {
+    Cache *c = cache_create();
+    assert(c);
+    changes(c);
+    pressure(c);
+    puts("PASS: cache hits, code changes, relinking, range invalidation, faults and eviction");
+    measure(c);
+    cache_destroy(c);
+}

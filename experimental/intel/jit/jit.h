@@ -11,3 +11,23 @@ typedef struct {
 } State;
 
 size_t translate(const uint8_t *, size_t, uint32_t *, size_t);
+
+// A block ends at a forward JMP rel8 or the final counted loop.
+typedef struct {
+    unsigned length, advance, words;
+} Layout;
+
+Layout translate_block(const uint8_t *, unsigned, unsigned, uint32_t *);
+
+enum { CACHE_SLOTS = 32 };
+typedef struct Cache Cache;
+typedef struct {
+    uint64_t hits, translations, invalidations, evictions, links;
+} Stats;
+
+Cache *cache_create(void);
+void cache_destroy(Cache *);
+Stats cache_stats(const Cache *);
+void cache_invalidate(Cache *, unsigned offset, unsigned length);
+// -1 on invalid input, 0 on success, positive faulting byte offset + 1.
+int cache_run(Cache *, const uint8_t *, size_t, State *);

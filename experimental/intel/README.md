@@ -60,13 +60,14 @@ instructions. `jit/run.c` executes the resulting function via MAP_JIT.
 QEMU is a separate reference process. The Snow Leopard launcher still
 uses QEMU for all guest execution.
 
-The input is a single loop of at most 128 bytes. The body accepts
+The input is at most 128 bytes and ends with one counted loop. Optional
+blocks before the loop end with a forward short JMP. Each body accepts
 register forms of ADD, SUB, XOR, AND, OR, MOV, CMP and TEST
 on RAX, RCX, RDX, RBX, R8 and R9 and their low 32-bit counterparts.
 RCX is read-only except for the required final SUB RCX,1 followed by
 a short JNZ to the beginning. The runner bounds RCX to 1–100,000,000.
 The decoder accepts all 16 short conditional jumps to later instruction
-boundaries in the loop, including the final decrement. A backward pass
+boundaries in the same block, including its terminator. A backward pass
 determines whether either successor needs flags. ARM NZCV carries the
 signed comparison state. CFINV on Apple silicon normalizes carry to the
 inverse of x86 CF where needed. Parity uses the low byte of the last
@@ -78,6 +79,35 @@ and SUB at 8, 16, 32 and 64 bits per lane, PXOR, PAND and POR. SSSE3
 PSHUFB uses NEON TBL with each index masked by 0x8f. This preserves
 high-bit zeroing while ignoring bits 4 through 6. The test covers all
 256 possible control bytes. SSE4.1 and later are outside this target.
+
+### Translation cache and direct links
+
+Each native runner owns a single-threaded 32-slot cache in one MAP_JIT
+mapping. A slot records its guest byte offset, source bytes and length.
+Each dispatch validates the entire chain before entering generated code.
+Changing a block or evicting it unlinks all incoming branches before its
+slot can be reused. Call `cache_invalidate` for explicit byte-range
+invalidation. Empty ranges have no effect. Data writes to the separate
+RAM array cannot overwrite code.
+
+A prefix must contain at least one supported instruction before its JMP.
+The next block starts at the jump destination, skipping any padding.
+Every prefix advances at least four bytes. At most 31 blocks fit in
+the input, so least-recently-used replacement keeps a validated path
+resident. A direct ARM64 B transfers control after the successor's GPR
+loads. GPRs stay in registers, XMM values pass through the state array,
+and incoming flags across blocks are unsupported. The final loop remains
+bounded by RCX. This is a linear chain with local branches, without
+indirect jumps or arbitrary cycles.
+
+`jit/test_cache.c` tests changes to guest bytes, invalid replacements,
+partial invalidation, relinking, slot reuse and fault offsets. It times a
+three-block program over 101 trials. Cold timing starts after invalidation
+and includes lookup, translation, publication, linking and execution.
+Warm timing uses the median of 101 batches of 1,000 dispatches divided by
+1,000. Each dispatch resets the fixture, checks the source bytes, runs the
+chain and verifies the result. Both reuse the same mapping. The difference
+measures translation reuse for this short program.
 
 ### Guest memory window
 
@@ -106,13 +136,13 @@ and a bare-metal guest includes the same bytes verbatim in long mode.
 The harness compares all six final registers against a Python reference
 for 64 reproducible programs, including eight also run in QEMU. It checks
 20 invalid inputs and 25 out-of-window accesses. QEMU comparisons cover
-48 flag and branch cases, 31 vector cases, 29 memory cases and each of
+48 flag and branch cases, 31 vector cases, 29 memory cases, 15 linked cases and each of
 seven benchmarks at 1, 31 and 20 million iterations. The guest returns
 six GPRs, three XMM registers and all 256 memory bytes for comparison.
 
-Only the long runs are timed. Each process warms up once and reports
+For the QEMU comparisons only the long runs are timed. Each process warms up once and reports
 five samples. Translation, VM startup and final result transfer are
-excluded. The native runner times a function call. QEMU time is measured
+excluded. The native runner times a warm dispatch including cache lookup. QEMU time is measured
 on the host between debug port markers, including register reloads,
 RAM initialization between samples, port I/O and host scheduling noise.
 The specialized translator keeps guest registers in ARM registers and
