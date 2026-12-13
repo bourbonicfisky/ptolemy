@@ -11,13 +11,18 @@ typedef struct {
     uint64_t carry;
 } State;
 
-// Supported Clang leaf epilogue: DEC RCX / JNZ rel8 / RET.
+// Supported Clang leaf epilogue: DEC RCX/RSI / JNZ rel8 / RET.
 // The caller handles the outer call and return at the handoff boundary.
 static inline int leaf_exit(const uint8_t *p, size_t len) {
     return len >= 6 && p[len-6] == 0x48 && p[len-5] == 0xff &&
-           p[len-4] == 0xc9 && p[len-3] == 0x75 && p[len-1] == 0xc3;
+           (p[len-4] == 0xc9 || p[len-4] == 0xce) && p[len-3] == 0x75 && p[len-1] == 0xc3;
 }
 
+static inline unsigned counter_reg(const uint8_t *p, size_t len) {
+    return leaf_exit(p, len) && p[len-4] == 0xce ? 6 : 1;
+}
+
+enum { ENTRY_LOADS = 4 };
 size_t translate(const uint8_t *, size_t, uint32_t *, size_t);
 
 // advance is the taken edge. Conditional blocks also exit at length.

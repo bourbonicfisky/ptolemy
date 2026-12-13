@@ -9,7 +9,7 @@
 
 typedef struct {
     uint64_t used;
-    unsigned pc, prefix;
+    unsigned pc, prefix, counter;
     Layout layout;
     uint8_t bytes[MAX_CODE];
     int successor[2];
@@ -95,12 +95,15 @@ void cache_invalidate(Cache *c, unsigned offset, unsigned length) {
 }
 
 static int lookup(Cache *c, const uint8_t *code, unsigned len, unsigned pc, unsigned prefix) {
+    // A changed loop footer may make a previously writable register
+    // the counter, even if all prefix bytes still match.
+    unsigned counter = counter_reg(code, len);
     int victim = 0;
     for (int i = 0; i < CACHE_SLOTS; ++i) {
         Slot *s = &c->slots[i];
         if (s->used && s->pc == pc) {
             unsigned size = s->layout.length;
-            if (s->prefix == prefix && size <= len && (s->layout.advance || size == len) &&
+            if (s->counter == counter && s->prefix == prefix && size <= len && (s->layout.advance || size == len) &&
                 !memcmp(code, s->bytes, size)) {
                 s->used = ++c->clock;
                 c->stats.hits++;
@@ -124,7 +127,7 @@ static int lookup(Cache *c, const uint8_t *code, unsigned len, unsigned pc, unsi
         c->stats.evictions++;
     }
     publish(entry(c, victim), words, layout.words);
-    *s = (Slot){.used = ++c->clock, .pc = pc, .layout = layout, .prefix = prefix, .successor = {-1, -1}};
+    *s = (Slot){.used = ++c->clock, .pc = pc, .counter = counter, .layout = layout, .prefix = prefix, .successor = {-1, -1}};
     memcpy(s->bytes, code, layout.length);
     c->stats.translations++;
     return victim;
@@ -135,8 +138,8 @@ static void link_edge(Cache *c, int from, unsigned edge, int to) {
     if (s->successor[edge] == to)
         return;
     uint32_t *branch = entry(c, from) + s->layout.words - 1 - edge;
-    // Skip the three GPR loads. XMM state crosses via State.
-    ptrdiff_t delta = entry(c, to) + 3 - branch;
+    // Skip the four GPR loads. XMM state crosses via State.
+    ptrdiff_t delta = entry(c, to) + ENTRY_LOADS - branch;
     uint32_t jump = 0x14000000 | ((uint32_t)delta & 0x03ffffff);
     publish(branch, &jump, 1);
     s->successor[edge] = to;
@@ -144,7 +147,10 @@ static void link_edge(Cache *c, int from, unsigned edge, int to) {
 }
 
 int cache_run(Cache *c, const uint8_t *code, size_t len, State *state) {
-    if (len < 8 || len > MAX_CODE || !state->gpr[1] || state->gpr[1] > 100000000)
+    if (len < 8 || len > MAX_CODE)
+        return -1;
+    uint64_t count_reg = state->gpr[counter_reg(code, len)];
+    if (!count_reg || count_reg > 100000000)
         return -1;
     if (c->length == len && !memcmp(code, c->image, len)) {
         c->stats.hits += c->blocks;

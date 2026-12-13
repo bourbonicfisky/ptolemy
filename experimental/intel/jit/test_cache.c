@@ -137,6 +137,50 @@ static void leaf_returns(Cache *c) {
     assert(!memcmp(&s, &seed, sizeof s));
 }
 
+static void ordinary_arguments(Cache *c) {
+    // MOV RAX,RDX / IMUL RAX,[RDI+RSI*8-8] / DEC RSI / JNZ / RET.
+    uint8_t product[] = {0x48,0x89,0xd0, 0x48,0x0f,0xaf,0x44,0xf7,0xf8,
+                         0x48,0xff,0xce,0x75,0xf5,0xc3};
+    const int64_t factors[] = {0, 1, -1, 2, -3, INT64_MIN, INT64_MAX};
+    for (unsigned i = 0; i < sizeof factors / sizeof *factors; i++) {
+        for (unsigned j = 0; j < sizeof factors / sizeof *factors; j++) {
+            State s = {.gpr = {[2] = factors[i], [6] = 1, [7] = 0x60f8}};
+            memcpy(s.ram + RAM_SIZE - 8, &factors[j], 8);
+            __int128 exact = (__int128)factors[i] * factors[j];
+            assert(!cache_run(c, product, sizeof product, &s));
+            assert(s.gpr[0] == (uint64_t)exact && s.gpr[6] == 0);
+            assert(s.carry == (exact > INT64_MAX || exact < INT64_MIN));
+        }
+    }
+    State s = {.gpr = {[6] = 1, [7] = 0x60f9}};
+    assert(cache_run(c, product, sizeof product, &s) == 4);
+    s.gpr[6] = 0;
+    assert(cache_run(c, product, sizeof product, &s) == -1);
+    s.gpr[6] = 100000001;
+    assert(cache_run(c, product, sizeof product, &s) == -1);
+
+    // A prefix may overwrite RSI only while RCX is the counter.
+    // Changing just the footer must cause that prefix to be revalidated.
+    uint8_t switched[] = {0x48,0x89,0xd6, 0x48,0x01,0xd8, 0x48,0xff,0xc9,0x75,0xf8,0xc3};
+    expect(c, switched, sizeof switched, 16);
+    switched[8] = 0xce;
+    s = seed;
+    s.gpr[6] = 1;
+    assert(cache_run(c, switched, sizeof switched, &s) == -1);
+    switched[2] = 0xd1; // MOV RCX,RDX, now legal
+    assert(!cache_run(c, switched, sizeof switched, &s));
+    assert(s.gpr[0] == 13 && s.gpr[1] == 5 && !s.gpr[6]);
+    switched[8] = 0xc9;
+    assert(cache_run(c, switched, sizeof switched, &s) == -1);
+
+    // Deliberately unsupported register IMUL and a write to the counter.
+    uint8_t reg[] = {0x48,0x0f,0xaf,0xc3, 0x48,0xff,0xc9,0x75,0xf7,0xc3};
+    assert(cache_run(c, reg, sizeof reg, &s) == -1);
+    product[6] = 0x74; // IMUL RSI,[RDI+RSI*8-8]
+    s.gpr[6] = 1;
+    assert(cache_run(c, product, sizeof product, &s) == -1);
+}
+
 static void pressure(Cache *c) {
     uint8_t buf[MAX_CODE];
     for (unsigned round = 0; round < 3; ++round) {
@@ -189,6 +233,8 @@ int main(void) {
     changes(c);
     diamond(c);
     leaf_returns(c);
+    ordinary_arguments(c);
+    puts("PASS: 49 signed products, bounds and counter changes");
     pressure(c);
     puts("PASS: cache hits, code changes, relinking, range invalidation, faults and eviction");
     measure(c);

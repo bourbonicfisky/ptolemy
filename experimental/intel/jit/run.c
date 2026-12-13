@@ -1,4 +1,4 @@
-// Native macOS microbenchmark. Input is six GPRs, three XMMs and code.
+// Native macOS microbenchmark. Input is handoff adds RSI and RDI to the benchmark registers.
 #include <inttypes.h>
 #include <stdio.h>
 #include <time.h>
@@ -6,13 +6,15 @@
 
 #include "jit.h"
 
-static int read_registers(State *s) {
+static int read_registers(State *s, int handoff) {
     return fread(s->gpr, 8, 4, stdin) == 4 && fread(s->gpr + 8, 8, 2, stdin) == 2 &&
+           (!handoff || fread(s->gpr + 6, 8, 2, stdin) == 2) &&
            fread(s->xmm, 1, sizeof s->xmm, stdin) == sizeof s->xmm;
 }
 
-static int write_state(const State *s) {
+static int write_state(const State *s, int handoff) {
     return fwrite(s->gpr, 8, 4, stdout) == 4 && fwrite(s->gpr + 8, 8, 2, stdout) == 2 &&
+           (!handoff || fwrite(s->gpr + 6, 8, 2, stdout) == 2) &&
            fwrite(s->xmm, 1, sizeof s->xmm, stdout) == sizeof s->xmm &&
            fwrite(s->ram, 1, RAM_SIZE, stdout) == RAM_SIZE;
 }
@@ -26,7 +28,7 @@ static int worker(Cache *cache) {
         State state = {0};
         uint8_t code[MAX_CODE];
         if (!len || len > MAX_CODE || fread(&flags, 8, 1, stdin) != 1 ||
-            !read_registers(&state) || fread(state.ram, 1, RAM_SIZE, stdin) != RAM_SIZE ||
+            !read_registers(&state, 1) || fread(state.ram, 1, RAM_SIZE, stdin) != RAM_SIZE ||
             fread(code, 1, len, stdin) != (size_t)len)
             return 2;
         Stats before = cache_stats(cache);
@@ -37,7 +39,7 @@ static int worker(Cache *cache) {
             putchar(cache_stats(cache).translations == before.translations ? 'H' : 'C');
             // The counter ends at zero. DEC preserves CF, SUB clears it.
             flags = (flags & ~UINT64_C(0x8d5)) | 0x44 | state.carry;
-            if (fwrite(&flags, 8, 1, stdout) != 1 || !write_state(&state))
+            if (fwrite(&flags, 8, 1, stdout) != 1 || !write_state(&state, 1))
                 return 1;
         }
         if (fflush(stdout) || ferror(stdout))
@@ -49,7 +51,7 @@ static int worker(Cache *cache) {
 static int benchmark(Cache *cache) {
     State initial = {0}, state;
     uint8_t code[MAX_CODE + 1];
-    if (!read_registers(&initial))
+    if (!read_registers(&initial, 0))
         return 2;
     for (unsigned i = 0; i < RAM_SIZE; i++)
         initial.ram[i] = (uint8_t)i;
@@ -70,7 +72,7 @@ static int benchmark(Cache *cache) {
         if (i)
             printf("%" PRIu64 "\n", elapsed);
     }
-    return !write_state(&state);
+    return !write_state(&state, 0);
 }
 
 int main(int argc, char **argv) {

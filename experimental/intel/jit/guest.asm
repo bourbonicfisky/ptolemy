@@ -51,7 +51,7 @@ long_mode:
     mov ax, 16
     mov ss, ax
 %ifdef HANDOFF
-%include "handoff.asm"
+    jmp handoff_entry
 %else
     mov rsp, 0x6000 ; save registers immediately below test RAM
     mov edi, 6
@@ -106,4 +106,7 @@ routine:
     incbin "loop.bin"
 routine_end:
     jmp resume
+handoff_entry:
+%include "handoff.asm"
+times 1024-($-$$) db 0
 %endif

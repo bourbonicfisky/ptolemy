@@ -17,7 +17,7 @@ typedef struct {
 } Insn;
 
 static int supported(unsigned r) {
-    return r == 0 || r == 1 || r == 2 || r == 3 || r == 8 || r == 9;
+    return r == 0 || r == 1 || r == 2 || r == 3 || r == 6 || r == 7 || r == 8 || r == 9;
 }
 
 // SSE2 packed integer instructions and SSSE3 PSHUFB. Only XMM0..2.
@@ -107,11 +107,40 @@ static unsigned memory(const Insn *ins, unsigned pc, uint32_t *out) {
     return n;
 }
 
+// Recognize multi-byte 0F 1F /0 alignment NOPs, including Clang's 66
+// and CS prefixes. Decode only the length. No memory access takes place.
+static unsigned nop_length(const uint8_t *p, unsigned size) {
+    unsigned n = 0;
+    while (n < size && n < 12 && (p[n] == 0x66 || p[n] == 0x2e))
+        n++;
+    if (size - n < 3 || p[n] != 0x0f || p[n+1] != 0x1f || (p[n+2] & 0x38))
+        return 0;
+    unsigned mod = p[n+2] >> 6, base = p[n+2] & 7;
+    n += 3;
+    if (mod != 3 && base == 4) {
+        if (n == size)
+            return 0;
+        base = p[n++] & 7;
+    }
+    if (mod == 1)
+        n++;
+    if (mod == 2 || (mod == 0 && base == 5))
+        n += 4;
+    return n <= size && n <= 15 ? n : 0;
+}
+
 // Index by guest byte offset. Interior bytes have next == 0.
-static int decode(const uint8_t *p, unsigned *limit, Insn *block, unsigned *vectors, int prefix, int leaf) {
+static int decode(const uint8_t *p, unsigned *limit, Insn *block, unsigned *vectors, int prefix, int leaf, unsigned counter) {
     unsigned end = *limit;
     for (unsigned i = 0; i < end;) {
         Insn *ins = &block[i];
+        unsigned padding = nop_length(p+i, end-i);
+        if (padding) {
+            ins->op = 0x200;
+            i += padding;
+            ins->next = i;
+            continue;
+        }
         if (prefix && (p[i] == 0xeb || (p[i] & 0xf0) == 0x70)) {
             if (end - i < 2 || p[i+1] > 127)
                 return 0;
@@ -153,13 +182,27 @@ static int decode(const uint8_t *p, unsigned *limit, Insn *block, unsigned *vect
                 return 0;
             ins->wide = rex & 8 ? 0x80000000u : 0;
             ins->op = p[i++];
+            if (ins->op == 0x0f) {
+                if (!ins->wide || end - i < 2)
+                    return 0;
+                ins->op = 0x100 | p[i++];
+            }
             unsigned modrm = p[i++];
             unsigned src = ((modrm >> 3) & 7) | ((rex & 4) << 1);
             if ((modrm & 0xc0) != 0xc0) {
-                if (!supported(src) || (ins->op != 0x89 && src == 1))
+                if (!supported(src) || (ins->op != 0x89 && src == counter))
                     return 0;
-                if (ins->op == 0x03 || ins->op == 0x33) {
-                    // ADD/XOR reg,[mem]. Load into X12 after address generation,
+                if (ins->op == 0x1af) {
+                    // Only DEC may follow IMUL. Its undefined flags cannot
+                    // escape into a branch before DEC overwrites them.
+                    if (!leaf)
+                        return 0;
+                    ins->memory_source = 1;
+                    ins->dst = src + 1;
+                    ins->src = 12;
+                } else if (ins->op == 0x03 || ins->op == 0x33 || ins->op == 0x2b ||
+                           ins->op == 0x23 || ins->op == 0x0b) {
+                    // ALU reg,[mem]. Load into X12 after address generation,
                     // then use the ordinary ALU path, including flag handling.
                     ins->op -= 2;
                     ins->memory_source = 1;
@@ -171,14 +214,21 @@ static int decode(const uint8_t *p, unsigned *limit, Insn *block, unsigned *vect
                     return 0;
                 }
                 i = address(ins, rex, modrm, p, i, end);
-                if (!i)
+                if (!i || (ins->op == 0x1af && i != end))
                     return 0;
                 ins->next = i;
                 continue;
             }
+            if (ins->op == 0x1af)
+                return 0; // no register-only IMUL yet
             unsigned dst = (modrm & 7) | ((rex & 1) << 3);
+            if (ins->op == 0x142 || ins->op == 0x147) {
+                unsigned temp = src;
+                src = dst;
+                dst = temp;
+            }
             int compare = ins->op == 0x39 || ins->op == 0x85;
-            if (!supported(dst) || !supported(src) || (dst == 1 && !compare))
+            if (!supported(dst) || !supported(src) || (dst == counter && !compare))
                 return 0;
             ins->dst = dst + 1;
             ins->src = src + 1;
@@ -206,7 +256,9 @@ static int decode(const uint8_t *p, unsigned *limit, Insn *block, unsigned *vect
             if (pair == 2 || pair == 6)
                 use |= CARRY;
             ins->live = use | ins->needed | block[ins->target].live;
-        } else if (ins->op == 0x8b || ins->vector || ins->op == 0x89) {
+        } else if (ins->op == 0x142 || ins->op == 0x147) {
+            ins->live = ins->needed | NZCV | CARRY;
+        } else if (ins->op == 0x200 || ins->op == 0x8b || ins->vector || ins->op == 0x89) {
             ins->live = ins->needed;
         }
     }
@@ -229,7 +281,7 @@ static unsigned condition(uint32_t *out, unsigned n, unsigned op) {
     return n;
 }
 
-// Caller bounds RCX. The only back edge is SUB RCX,1 followed by JNZ to 0.
+// Caller bounds the counter. The only back edge is the decrement followed by JNZ to 0.
 // All body instructions consume >=2 bytes and emit at most 14 words.
 // A nonzero prefix limit stops at the next known guest block boundary.
 // The decoder can end earlier at a forward branch.
@@ -242,7 +294,7 @@ Layout translate_block(const uint8_t *p, unsigned len, unsigned pc, unsigned pre
     Insn block[MAX_CODE] = {0};
     unsigned vectors = 0;
     int leaf = !prefix && leaf_exit(p, len);
-    if (!decode(p, &end, block, &vectors, prefix != 0, leaf))
+    if (!decode(p, &end, block, &vectors, prefix != 0, leaf, counter_reg(p, len)))
         return bad;
     Layout layout = {.length = len};
     if (prefix) {
@@ -268,9 +320,10 @@ Layout translate_block(const uint8_t *p, unsigned len, unsigned pc, unsigned pre
     if (!pc && layout.needs_flags)
         return bad;
     unsigned n = 0;
-    // Transfer the three adjacent GPR pairs without touching unused state.
+    // Transfer the four GPR pairs without touching unused state.
     out[n++] = 0xa9400801; // LDP X1,X2,[X0]
     out[n++] = 0xa9411003; // LDP X3,X4,[X0,#16]
+    out[n++] = 0xa9432007; // LDP X7,X8,[X0,#48]
     out[n++] = 0xa9442809; // LDP X9,X10,[X0,#64]
     for (unsigned v = 0; v < 3; v++)
         if (vectors & (1u << v))
@@ -282,6 +335,8 @@ Layout translate_block(const uint8_t *p, unsigned len, unsigned pc, unsigned pre
     for (unsigned i = 0; i < end; i = block[i].next) {
         Insn *ins = &block[i];
         ins->offset = n;
+        if (ins->op == 0x200)
+            continue;
         if (ins->target) {
             n = condition(out, n, ins->op);
             continue;
@@ -303,6 +358,22 @@ Layout translate_block(const uint8_t *p, unsigned len, unsigned pc, unsigned pre
             continue;
         }
         unsigned lhs = ins->dst, dst = lhs, base;
+        if (ins->op == 0x142 || ins->op == 0x147) {
+            // CMOVB/CMOVA select the source on CC/HI, preserving NZCV.
+            unsigned cc = ins->op == 0x142 ? 3 : 8;
+            out[n++] = 0x9a800000 | (dst << 16) | (cc << 12) | (ins->src << 5) | dst;
+            continue;
+        }
+        if (ins->op == 0x1af) {
+            // Signed overflow iff the high product differs from the low
+            // product's sign extension. Normalize CF to inverted ARM C.
+            out[n++] = 0x9b4c7c0e | (dst << 5); // SMULH X14,Xdst,X12
+            out[n++] = 0x9b0c7c00 | (dst << 5) | dst; // MUL Xdst,Xdst,X12
+            out[n++] = 0xeb80fddf | (dst << 16); // CMP X14,Xdst,ASR #63
+            out[n++] = 0x1a9f07ed; // CSET W13,NE
+            out[n++] = 0x6b0d03ff; // CMP WZR,W13
+            continue;
+        }
         int flags = ins->needed & NZCV;
         int parity = ins->needed & PARITY;
         int subtract = ins->op == 0x29 || ins->op == 0x39;
@@ -339,7 +410,8 @@ Layout translate_block(const uint8_t *p, unsigned len, unsigned pc, unsigned pre
     if (!prefix) {
         if (leaf)
             out[n++] = 0x1a9f27ed; // CSET W13,CC (x86 carry)
-        out[n++] = 0xf1000442; // SUBS X2,X2,#1
+        unsigned reg = counter_reg(p, len) + 1;
+        out[n++] = 0xf1000400 | (reg << 5) | reg; // SUBS Xcounter,Xcounter,#1
         if (block[0].live & PARITY)
             out[n++] = 0x2a0203eb; // MOV W11,W2 for the next iteration
         unsigned delta = (loop - n) & 0x7ffff;
@@ -347,6 +419,7 @@ Layout translate_block(const uint8_t *p, unsigned len, unsigned pc, unsigned pre
         out[n++] = 0xf9000000 | ((offsetof(State, carry) / 8) << 10) | (leaf ? 13 : 31);
         out[n++] = 0xa9000801; // STP X1,X2,[X0]
         out[n++] = 0xa9011003; // STP X3,X4,[X0,#16]
+        out[n++] = 0xa9032007; // STP X7,X8,[X0,#48]
         out[n++] = 0xa9042809; // STP X9,X10,[X0,#64]
     }
     for (unsigned v = 0; v < 3; v++)

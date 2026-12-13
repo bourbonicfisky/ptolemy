@@ -1,8 +1,8 @@
 ; Included by guest.asm after long mode entry. This fixture cooperates with
 ; the host over COM1. The real installer and installed guest are never used.
 default abs
-%define frame 0x5f98
-%define frame_size 360
+%define frame 0x5f88
+%define frame_size 376
     mov esp, 0x5000
     mov dx, 0x3fb
     mov al, 3
@@ -17,7 +17,9 @@ default abs
     loop .seed
     mov qword [frame], 2
     mov qword [frame+32], 0x6000
-%ifdef FOLD
+%ifdef REDUCE
+    mov qword [frame+64], 0x6000
+%elifdef FOLD
     mov qword [frame+40], 0x6000
 %elifdef LARGE_STEP
     mov rax, 0xf000000000000011
@@ -29,7 +31,9 @@ default abs
     mov qword [0x6100], 123 ; valid guest RAM outside JIT window
     mov r10d, 4
 request:
-%ifdef FOLD
+%ifdef REDUCE
+    mov qword [frame+56], 32
+%elifdef FOLD
     mov qword [frame+16], 32
 %else
     mov qword [frame+16], 37
@@ -66,15 +70,17 @@ restore:
     pop rbx
     pop r8
     pop r9
+    pop rsi
+    pop rdi
     movdqu xmm0, [rsp]
     movdqu xmm1, [rsp+16]
     movdqu xmm2, [rsp+32]
     ; Select the continuation without disturbing guest arithmetic flags.
-    mov rsi, rcx
+    mov r11, rcx
     mov ecx, ebp
     lea ecx, [rcx-'N']
     jrcxz native_return
-    mov rcx, rsi
+    mov rcx, r11
 %ifdef LEAF
     call routine
     jmp resume
@@ -82,24 +88,26 @@ restore:
     jmp routine
 %endif
 native_return:
-    mov rcx, rsi
+    mov rcx, r11
     jmp resume
 resume:
     pushfq
-    pop rdi
+    pop r11
     ; Execute a QEMU-only continuation that consumes returned state.
     rol rax, 7
     xor rdx, [0x6000]
     movdqu [rsp], xmm0
     movdqu [rsp+16], xmm1
     movdqu [rsp+32], xmm2
+    push rdi
+    push rsi
     push r9
     push r8
     push rbx
     push rdx
     push rcx
     push rax
-    push rdi
+    push r11
     mov esp, 0x5000
     mov edx, 0x3f8
     mov eax, ebp

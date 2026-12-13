@@ -52,7 +52,7 @@ Actual per-generation timings require separate machines.
 The compiler target affects the C translator and harness. The emitted
 instructions are selected by the translator itself and currently use a
 shared M1-compatible path with NEON, FlagM and paired GPR loads/stores.
-Six LDP/STP instructions transfer the six guest registers in and out of
+Eight LDP/STP instructions transfer the eight guest registers in and out of
 the generated block. Keep guest CPUID fixed across host generations.
 
 `jit/translate.c` decodes actual x86 machine code and emits AArch64
@@ -63,9 +63,20 @@ uses QEMU for all guest execution.
 The input is at most 128 bytes and ends with one counted loop. Optional
 blocks before the loop may end with forward short JMP or Jcc. Each body accepts
 register forms of ADD, SUB, XOR, AND, OR, MOV, CMP and TEST
-on RAX, RCX, RDX, RBX, R8 and R9 and their low 32-bit counterparts.
-RCX is read-only except for the final SUB RCX,1 or DEC RCX followed
-by a short JNZ to the loop header. The DEC form requires a final RET. The runner bounds RCX to 1–100,000,000.
+on RAX, RCX, RDX, RBX, RSI, RDI, R8 and R9 and their low 32-bit counterparts.
+The loop counter is read-only until SUB RCX,1, DEC RCX or DEC RSI
+followed by a short JNZ to the loop header. Both DEC forms require a
+terminal RET. The runner bounds the counter to 1–100,000,000 and keys
+the cache by counter register as well as code. It rejects a cached
+prefix that could now overwrite a newly selected counter.
+
+The translator also accepts 64-bit register CMOVB and CMOVA and
+multi-byte 0F 1F /0 alignment NOPs. A 64-bit IMUL with a memory source
+is supported immediately before DEC in a leaf. ARM SMULH and MUL produce
+the signed 128-bit product. Comparing the upper half with the sign
+extension of the lower half gives the carry flag that DEC preserves.
+This restriction prevents a branch from consuming undefined IMUL flags.
+
 The decoder accepts all 16 short conditional jumps to later instruction
 boundaries in the same block, including its terminator. A backward pass
 determines whether either successor needs flags. ARM NZCV carries the
@@ -116,7 +127,8 @@ measures translation reuse for this short program.
 
 The harness maps guest bytes 0x6000 through 0x60ff to a 256-byte array
 initialized to 0 through 255 before every run. The translator accepts
-32-bit and 64-bit MOV loads and stores and ADD/XOR with a memory source.
+32-bit and 64-bit MOV loads and stores and ADD, SUB, XOR, AND or OR
+with a memory source.
 The address uses a supported base GPR, an
 optional scaled index (1, 2, 4 or 8) and a signed 8-bit or 32-bit
 displacement. It allows unaligned transfers. RIP-relative and absolute
@@ -145,7 +157,7 @@ PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin PT_JIT_CPU=apple-m1 sh test
 The script exits on the first failure. Check the final comparison counts,
 the per-guest continuation checks and the cache assertions separately.
 The Python reference and QEMU cases overlap. Do not sum them as independent
-tests. Each invocation also compares 60 cooperative continuations against
+tests. Each invocation also compares 132 cooperative continuations against
 QEMU-only controls. These use the same physical Mac for both build targets.
 
 ### How to read the measurements
@@ -186,8 +198,8 @@ the following medians of the three per-run medians, in milliseconds.
 ### Cooperative routine handoff
 
 `test-jit.sh` also boots a separate two-sector test guest. The guest
-sends its own code and a 360-byte frame over COM1. The frame contains
-RFLAGS, six GPRs, three XMM registers and the 256-byte memory window.
+sends its own code and a 376-byte frame over COM1. The frame contains
+RFLAGS, eight GPRs, three XMM registers and the 256-byte memory window.
 A persistent JIT worker runs a private copy. On success the guest restores
 the returned state, skips the original routine and executes a continuation
 in QEMU. On rejection or a bounds fault the guest executes the original
@@ -197,7 +209,7 @@ and continuation frames with a second boot running entirely under QEMU.
 The four letters in each result identify the route per invocation.
 C means translation, H means cached execution, Q forces a QEMU control,
 U indicates unsupported code and F indicates a bounds fault. The guest
-resets RCX for each call and carries the other results forward. The worker
+resets the loop counter for each call and carries the other results forward. The worker
 reconstructs the arithmetic flags of the final decrement from one to
 zero. DEC preserves the previous carry, while SUB clears it.
 
@@ -211,6 +223,23 @@ guest continuation and the arithmetic flags for two step sizes. The fold
 cases use a pointer in R8 to sum or XOR 32 words from guest RAM. Each
 function is compiled for Core 2 with size optimization. Code generation
 changes may require reviewing the fixture against newer Clang output.
+
+### Ordinary C arguments
+
+`jit/reduce.c` uses the standard first three x86-64 macOS argument
+registers RDI (array), RSI (count) and RDX (seed). Nine variants cover
+seeded and zero-seeded sums, subtraction, XOR, AND, OR, unsigned min and
+max, and multiplication. Each traverses 32 unsigned 64-bit values in
+reverse. Python independently computes the rotated return value and
+arithmetic flags. The suite checks the returned registers, XMM state,
+RFLAGS and memory against QEMU. A separate native test checks 49 signed
+products against 128-bit arithmetic and changes counters under cache reuse.
+
+Each variant runs at `-Oz` and scalar `-O2` with loop unrolling and both
+vectorizers disabled. The fixture checks Clang's output before executing
+the original bytes, including alignment padding. These are controlled
+compiler tests. General optimized code may exceed 128 bytes or use
+unsupported instructions and control flow.
 
 This requires explicit cooperation from the test guest. The COM1 round
 trip is for checking correctness. It does not intercept Snow Leopard,
