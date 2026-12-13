@@ -594,6 +594,47 @@ directory changes, serial transfers and Python. Results measure native
 request costs only. Subtracting them from live time cannot isolate
 the cost of a single context switch.
 
+### Warm handoffs with serial or shared frames
+
+Run the steady-state fixture separately with six boots per combination
+to rotate every policy and transport through each launch position.
+
+```sh
+PT_JIT_STEADY_SAMPLES=9 PT_JIT_STEADY_ROUNDS=6 sh test-jit.sh --steady
+```
+
+Each boot uses a new worker and one immutable directory. Discard the
+first 64 calls, then take 3–64 windows of 64 calls each (default 5).
+The fixture supports 1–10 rounds (default 1). Inputs persist between
+windows. Each policy sees the same call sequence, checked against a
+separate QEMU-only guest reporting every return. The three workloads
+have isolated misses, groups of four misses, or only misses. The last
+one measures unsuccessful attempts to enter native execution.
+
+Elapsed time runs from receipt of one complete window to receipt of
+the next. It includes QEMU execution, Python, synchronization, worker
+requests and frame transfers. The worker measurement covers writing
+the request through reading its reply, including pipe latency. Both
+exclude startup and shutdown. Each summary includes the median and
+interquartile range, followed by the individual samples. Compare
+equal native counts when interpreting timings. Immediate backoff can
+skip supported calls.
+
+Serial mode uses the existing delta protocol. Mapped mode creates a
+disposable 64 MiB QEMU RAM file inside the non-boot test directory.
+The host maps only the first 32 KiB. The guest publishes the 400-byte
+input at `0x5f70` and waits for the host command. The host replaces
+that frame only for a completed native prefix. Before acknowledging
+the command the guest saves the continuation at `0x7000`, separate
+from the next input. COM1 still carries synchronization, entry PC,
+width, code publication and the completion count. Reported wire bytes
+count COM1 traffic only. The guest and worker cooperate explicitly.
+This mode never maps an installed VM.
+
+The suite rejects mismatched transports, limits and code, checks
+temporary-file cleanup on errors and compares both transports across
+a 336-call sequence with live code changes and fallback recovery.
+
 ### In-process execution and timing
 
 `linked_slice` lets a single-threaded native caller run a resident entry

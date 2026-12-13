@@ -1,5 +1,8 @@
 """Cooperative bare-metal routine handoff. No installed disk or network."""
+from contextlib import contextmanager
 import hashlib
+import mmap
+import tempfile
 import os
 from pathlib import Path
 import random
@@ -38,12 +41,33 @@ def guest_args():
             '-device', 'isa-debug-exit,iobase=0xf4,iosize=1', '-serial', 'stdio']
 
 
+@contextmanager
+def guest_session(shared):
+    args = guest_args()
+    if not shared:
+        with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as guest:
+            yield guest, None
+        return
+    # The test runner changes to a disposable, non-boot directory first.
+    # Limit the host mapping to the low 32 KiB containing both frames.
+    with tempfile.NamedTemporaryFile(dir='.', prefix='steady-') as backing:
+        backing.truncate(64 << 20)
+        args[args.index('-machine')+1] += ',memory-backend=ram'
+        args.extend(['-object', 'memory-backend-file,id=ram,size=64M,share=on,mem-path='
+                     + Path(backing.name).name])
+        with mmap.mmap(backing.fileno(), 32768) as ram, subprocess.Popen(
+                args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as guest:
+            yield guest, ram
+
+
 def boot(calls, worker=None, directory=None, size=FRAME, segments=None, reuse=False,
-         period=None, metrics=None, delta=False, batches=None, window=0):
+         period=None, metrics=None, delta=False, batches=None, window=0, shared=False):
+    if shared and (size != STACK_FRAME or batches is None or not reuse):
+        raise ValueError("mapped frames require a resident stack batch")
     if window and (window < 1 or metrics is None or len(calls) % window or len(calls) < 2*window):
         raise ValueError('timing requires a complete warmup and whole sample windows')
     ram_offset = size - 256
-    with subprocess.Popen(guest_args(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as guest:
+    with guest_session(shared) as (guest, ram):
         try:
             if directory is not None:
                 if read_exact(guest.stdout, len(directory)) != directory:
@@ -66,7 +90,7 @@ def boot(calls, worker=None, directory=None, size=FRAME, segments=None, reuse=Fa
                 return read_exact(guest.stdout, size), size
 
             for turn, (pc, code) in enumerate(calls):
-                if read_exact(guest.stdout, 1) != b'H':
+                if read_exact(guest.stdout, 1) != (b'M' if shared else b'H'):
                     raise RuntimeError('missing handshake')
                 address = b''
                 if pc is not None:
@@ -80,7 +104,10 @@ def boot(calls, worker=None, directory=None, size=FRAME, segments=None, reuse=Fa
                     if not 1 <= limit <= 64 or limit != batches[turn]:
                         raise RuntimeError(f'invalid batch size at turn {turn}')
                     address += bytes([limit])
-                state, entry_bytes = read_frame(previous, turn % 64 == 0)
+                if shared:
+                    state, entry_bytes = ram[0x5f70:0x5f70+size], 0
+                else:
+                    state, entry_bytes = read_frame(previous, turn % 64 == 0)
                 sent = len(code) if directory is None else 0
                 if reuse:
                     sent = read_exact(guest.stdout, 1)[0]
@@ -126,11 +153,15 @@ def boot(calls, worker=None, directory=None, size=FRAME, segments=None, reuse=Fa
                         returned = read_exact(worker.stdout, size)
                         if window:
                             worker_ns += time.perf_counter_ns() - worker_start
-                        if returned[ram_offset:] == state[ram_offset:]:
+                        if shared:
+                            # The guest waits in read_batch until both bytes arrive.
+                            ram[0x5f70:0x5f70+size] = returned
+                            response = b'N'
+                        elif returned[ram_offset:] == state[ram_offset:]:
                             response = b'R' + returned[:ram_offset]
                         else:
                             response = b'N' + returned
-                        if delta:
+                        if delta and not shared:
                             patch = b'D' + frame_delta.encode(state, returned)
                             if len(patch) < len(response):
                                 response = patch
@@ -144,7 +175,10 @@ def boot(calls, worker=None, directory=None, size=FRAME, segments=None, reuse=Fa
                     raise RuntimeError('incomplete command')
                 if read_exact(guest.stdout, 1) != response[:1]:
                     raise RuntimeError('incorrect continuation')
-                result, result_bytes = read_frame(state, False)
+                if shared:
+                    result, result_bytes = ram[0x7000:0x7000+size], 0
+                else:
+                    result, result_bytes = read_frame(state, False)
                 previous = result
                 # Both directions on COM1, including the handshake, PC,
                 # entry frame, reply, acknowledgement and continuation.

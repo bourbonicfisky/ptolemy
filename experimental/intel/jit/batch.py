@@ -31,13 +31,13 @@ PARTS = [(0, 27), (32, 40), (48, 53)]
 MASK = (1 << 64) - 1
 
 
-def prepare(plan, passes, images=IMAGES, chain=False, retry=0, after=1):
+def prepare(plan, passes, images=IMAGES, chain=False, retry=0, after=1, shared=False):
     offsets = [sum(map(len, images[:i])) for i in range(len(images))]
     Path('images.bin').write_bytes(b''.join(images))
     Path('schedule.bin').write_bytes(b''.join(
         struct.pack('<QHBB', 0x9000, offsets[version], len(images[version]), count) for version, count in plan))
     subprocess.run(['nasm', '-DHANDOFF', '-DDISPATCH', '-DSTACK', '-DCALLBACK', '-DTABLE',
-                    '-DREUSE', '-DBATCH', *(['-DCHAIN'] if chain else []),
+                    '-DREUSE', '-DBATCH', *(['-DSHARED'] if shared else []), *(['-DCHAIN'] if chain else []),
                     *([f'-DRETRY={retry}', f'-DAFTER={after}'] if retry else []), '-DDELTA', f'-DSOAK={passes}', '-I', str(HERE) + '/',
                     '-f', 'bin', HERE / 'guest.asm', '-o', 'swap.img'], check=True)
     with Path('swap.img').open('ab') as image:
@@ -65,12 +65,12 @@ def step(frame, version, caller=0):
         frame[40:48] = word
 
 
-def run(plan, passes, native, images=IMAGES, parts=PARTS, chain=False, window=0):
+def run(plan, passes, native, images=IMAGES, parts=PARTS, chain=False, window=0, shared=False):
     schedule = plan * passes
     calls = [(0x9000, images[v]) for v, _ in schedule]
     metrics = {}
     options = dict(size=STACK_FRAME, segments=parts, reuse=True, delta=True, metrics=metrics,
-                   batches=[n for _, n in schedule], window=window)
+                   batches=[n for _, n in schedule], window=window, shared=shared)
     start = time.monotonic()
     if native:
         with subprocess.Popen(['./jit', '--linked-chain' if chain else '--linked-batch'], stdin=subprocess.PIPE,

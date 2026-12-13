@@ -150,7 +150,12 @@ request:
 %else
     mov qword [frame+16], 37
 %endif
+%ifdef SHARED
+    mfence
+    mov al, 'M'
+%else
     mov al, 'H'
+%endif
     out dx, al
 %ifdef DISPATCH
     mov rsi, r12
@@ -172,7 +177,9 @@ request:
     out dx, al
 %endif
 %endif
-%ifdef SOAK
+%ifdef SHARED
+    ; Frame transfer uses mapped RAM. COM1 still carries synchronization.
+%elifdef SOAK
     call send_frame
 %else
     mov esi, frame
@@ -200,7 +207,11 @@ request:
     movzx response_reg, al
     cmp al, 'Q'
     je restore
-%ifdef SOAK
+%ifdef SHARED
+    cmp al, 'N'
+    jne fail
+    mfence
+%elifdef SOAK
     call apply_reply
 %else
     mov edi, frame
@@ -291,9 +302,19 @@ resume:
     push r11
     mov esp, 0x5000
     mov edx, 0x3f8
+%ifdef SHARED
+    ; Preserve the result independently of the next request.
+    mov esi, frame
+    mov edi, 0x7000
+    mov ecx, frame_size/8
+    rep movsq
+    mfence
+%endif
     mov eax, response_reg
     out dx, al
-%ifdef SOAK
+%ifdef SHARED
+    ; Frame transfer uses mapped RAM. COM1 still carries synchronization.
+%elifdef SOAK
     call send_frame
 %else
     mov esi, frame
