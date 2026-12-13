@@ -116,3 +116,7 @@ probe:
     out 0xf4, al
     jmp fail
 %endif
+
+%ifdef BATCH
+%include "batch.asm"
+%endif

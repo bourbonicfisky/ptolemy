@@ -148,10 +148,14 @@ init_table:
     mov r15d, SOAK
     xor r14d, r14d
 %endif
+%ifdef BATCH
+    jmp init_batch
+%else
     mov qword [0x6000], 0x9010
     mov qword [0x6008], 0x9020
     mov qword [0x6010], 0x90f0
     mov qword [0x6100], 0x9010 ; valid guest slot just outside the JIT window
+%endif
     ret
 %endif
 %else

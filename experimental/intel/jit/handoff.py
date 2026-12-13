@@ -39,7 +39,7 @@ def guest_args():
 
 
 def boot(calls, worker=None, directory=None, size=FRAME, segments=None, reuse=False,
-         period=None, metrics=None, delta=False):
+         period=None, metrics=None, delta=False, batches=None):
     ram_offset = size - 256
     with subprocess.Popen(guest_args(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as guest:
         try:
@@ -69,6 +69,13 @@ def boot(calls, worker=None, directory=None, size=FRAME, segments=None, reuse=Fa
                     address = read_exact(guest.stdout, 8)
                     if address != struct.pack('<Q', pc):
                         raise RuntimeError(f'unexpected guest PC on call {turn}')
+                done = 0
+                returned = None
+                if batches is not None:
+                    limit = read_exact(guest.stdout, 1)[0]
+                    if not 1 <= limit <= 64 or limit != batches[turn]:
+                        raise RuntimeError(f'invalid batch size at turn {turn}')
+                    address += bytes([limit])
                 state, entry_bytes = read_frame(previous, turn % 64 == 0)
                 sent = len(code) if directory is None else 0
                 if reuse:
@@ -85,7 +92,7 @@ def boot(calls, worker=None, directory=None, size=FRAME, segments=None, reuse=Fa
                 response = b'Q'
                 route = 'Q'
                 # Deliberately run the second invocation in QEMU.
-                if worker is not None and (turn % period if period else turn) != 1:
+                if worker is not None and (batches is not None or (turn % period if period else turn) != 1):
                     request = address + state
                     if segments:
                         # The guest supplied and verified the entire image above.
@@ -103,7 +110,13 @@ def boot(calls, worker=None, directory=None, size=FRAME, segments=None, reuse=Fa
                     if worker.stdin.write(request) != len(request):
                         raise RuntimeError('incomplete JIT request')
                     route = read_exact(worker.stdout, 1).decode()
-                    if route in ('C', 'H'):
+                    if route not in 'CHUF':
+                        raise RuntimeError('bad JIT status')
+                    if batches is not None:
+                        done = read_exact(worker.stdout, 1)[0]
+                        if done > limit or (done == limit) != (route in 'CH'):
+                            raise RuntimeError(f'invalid batch completion at turn {turn}')
+                    if route in 'CH' or done:
                         returned = read_exact(worker.stdout, size)
                         if returned[ram_offset:] == state[ram_offset:]:
                             response = b'R' + returned[:ram_offset]
@@ -114,9 +127,10 @@ def boot(calls, worker=None, directory=None, size=FRAME, segments=None, reuse=Fa
                             if len(patch) < len(response):
                                 response = patch
                                 compact += 1
-                    elif route not in ('U', 'F'):
-                        raise RuntimeError('bad JIT status')
-                if guest.stdin.write(response) != len(response):
+                command = bytes([done]) + response if batches is not None else response
+                if batches is not None and metrics is not None:
+                    metrics.setdefault('prefixes', []).append((done, returned))
+                if guest.stdin.write(command) != len(command):
                     raise RuntimeError('incomplete command')
                 if read_exact(guest.stdout, 1) != response[:1]:
                     raise RuntimeError('incorrect continuation')
@@ -125,7 +139,7 @@ def boot(calls, worker=None, directory=None, size=FRAME, segments=None, reuse=Fa
                 # Both directions on COM1, including the handshake, PC,
                 # entry frame, reply, acknowledgement and continuation.
                 common = 2 + len(address) + len(state) + len(result)
-                wire += 2 + len(address) + entry_bytes + result_bytes + len(response) + sent + int(reuse)
+                wire += 2 + len(address) + entry_bytes + result_bytes + len(command) + sent + int(reuse)
                 baseline += common + len(code) + 1 + (size if route in 'CH' else 0)
                 frames.append((state, result))
                 routes += route

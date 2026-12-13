@@ -110,6 +110,7 @@ request:
     add esi, images
     movzx ecx, byte [r12+10]
     rep movsb
+%ifndef BATCH
 %ifdef STACK
 %ifndef REDUCE
     mov rax, [frame+8]
@@ -133,6 +134,7 @@ request:
 %endif
 %endif
     mov [frame+56], rax
+%endif
 %elifdef OPTIMIZED
     movzx eax, byte [counts+r10-1]
     mov [frame+56], rax
@@ -149,6 +151,10 @@ request:
     mov rsi, r12
     mov ecx, 8
     call send
+%ifdef BATCH
+    mov al, [r12+11]
+    out dx, al
+%endif
 %endif
 %ifdef SOAK
     call send_frame
@@ -170,7 +176,11 @@ request:
 %endif
     call send
 %endif
+%ifdef BATCH
+    call read_batch
+%else
     call receive
+%endif
     movzx response_reg, al
     cmp al, 'Q'
     je restore
@@ -209,6 +219,9 @@ restore:
     movdqu xmm2, [rsp+32]
     movdqu xmm3, [rsp+48]
     ; Select the continuation without disturbing guest arithmetic flags.
+%ifdef BATCH
+    jmp resume_batch
+%else
     mov r11, rcx
     mov ecx, response_reg
     lea ecx, [rcx-'Q']
@@ -232,6 +245,7 @@ stack_return:
 %else
     jmp routine
 %endif
+%endif
 resume:
     pushfq
     pop r11
@@ -239,8 +253,10 @@ resume:
 %ifdef DYNAMIC
     mov r14, rax
 %endif
+%ifndef BATCH
     rol rax, 7
     xor rdx, [0x6000]
+%endif
     movdqu [rsp], xmm0
     movdqu [rsp+16], xmm1
     movdqu [rsp+32], xmm2

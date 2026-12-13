@@ -46,12 +46,13 @@ static int read_directory(Image *images, int count) {
     return count;
 }
 
-enum Mode { HANDOFF, FUNCTION, DISPATCH, RESIDENT, STACK, LINKED, LINKED_RESIDENT };
+enum Mode { HANDOFF, FUNCTION, DISPATCH, RESIDENT, STACK, LINKED, LINKED_RESIDENT, LINKED_BATCH };
 
 // Resident records contain only a PC and input frame. A partial PC is an
 // error even at EOF. Unknown PCs have no runnable image and fall back.
 static int worker(Cache *cache, enum Mode mode) {
-    int linked = mode == LINKED || mode == LINKED_RESIDENT;
+    int batch = mode == LINKED_BATCH;
+    int linked = mode == LINKED || mode == LINKED_RESIDENT || batch;
     int stack = mode == STACK || linked;
     Image images[FUNCTION_SLOTS];
     int count = mode == RESIDENT ? read_directory(images, getchar()) : 0;
@@ -62,13 +63,18 @@ static int worker(Cache *cache, enum Mode mode) {
         State state = {0};
         uint8_t bytes[MAX_FUNCTION];
         const uint8_t *code = bytes;
-        int len = 0;
+        int len = 0, limit = 1;
         if (mode == RESIDENT || linked) {
             size_t received = fread(&pc, 1, 8, stdin);
             if (!received)
                 break;
             if (received != 8)
                 return 2;
+            if (batch) {
+                limit = getchar();
+                if (limit < 1 || limit > 64)
+                    return 2;
+            }
             if (linked) {
                 count = getchar();
                 // Only the opt-in resident protocol permits a zero count.
@@ -105,10 +111,19 @@ static int worker(Cache *cache, enum Mode mode) {
             fault = cache_run(cache, code, len, &state);
         else
             fault = function_run_at(cache, pc, code, len, &state, &flags);
-        if (fault) {
-            putchar(fault < 0 ? 'U' : 'F');
-        } else {
-            putchar(cache_stats(cache).translations == before.translations ? 'H' : 'C');
+        // Each linked call commits on balanced return. A failed call
+        // leaves the preceding completed state and flags intact.
+        int done = !fault;
+        while (!fault && done < limit) {
+            fault = linked_resume(cache, pc, &state, &flags);
+            done += !fault;
+        }
+        int status = fault ? (fault < 0 ? 'U' : 'F') :
+                     (cache_stats(cache).translations == before.translations ? 'H' : 'C');
+        putchar(status);
+        if (batch)
+            putchar(done);
+        if (done) {
             // The counter ends at zero. DEC preserves CF, SUB clears it.
             if (mode == HANDOFF)
                 flags = (flags & ~UINT64_C(0x8d5)) | 0x44 | state.carry;
@@ -155,6 +170,8 @@ int main(int argc, char **argv) {
             mode = FUNCTION;
         else if (!strcmp(argv[1], "--dispatch"))
             mode = DISPATCH;
+        else if (!strcmp(argv[1], "--linked-batch"))
+            mode = LINKED_BATCH;
         else if (!strcmp(argv[1], "--linked-resident"))
             mode = LINKED_RESIDENT;
         else if (!strcmp(argv[1], "--linked"))
