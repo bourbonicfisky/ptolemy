@@ -185,6 +185,35 @@ PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin PT_JIT_TIMED_CALLS=4000000 
 1,000,000. Use a multiple of 64 for equal totals in both loop layouts.
 The shared loop rounds down to complete groups with a minimum of one.
 
+### CPU workload comparison
+
+Run the isolated CPU suite on Apple silicon with UTM and NASM. The test
+runner uses the same disposable non-boot storage as the differential suite.
+
+```sh
+PT_CPU_ROUNDS=10 sh test-jit.sh --cpu
+```
+
+Each round rotates the workload order. Alternate rounds reverse engine
+and layout order. Each engine discards a warmup and reports five samples.
+The default is one round, with 1–10 allowed. See [CPU results](CPU-RESULTS.md)
+for a measured example and the limits of this comparison.
+
+The five kernels in `jit/cpu.asm` run as x86-64 on both engines. The
+direct layout repeats the routine from each engine's harness. The grouped
+layout moves repetition into identical guest code, calling the routine
+32 times per outer invocation (twice for CRC to stay inside the branch
+budget). Both layouts do the same amount of useful work. Each replay
+checks all 400 bytes of exposed state against QEMU. Python models and a
+known ChaCha quarter-round vector check the arithmetic. The two longest
+scalar reference values are precomputed with `model` in `jit/cpu.py`.
+
+The whole-function translator now accepts register ADD and AND plus
+immediate register ROL, ROR, SHL and SHR for 32- and 64-bit operands with
+nonzero masked counts. Shifts and rotates require an immediately following
+supported operation that replaces the arithmetic flags. Other forms
+still fall back.
+
 ### How to read the measurements
 
 NASM assembles each loop once. The runner translates the resulting bytes
