@@ -171,8 +171,10 @@ PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin PT_JIT_PASSES=512 PT_JIT_RE
 The default is 16 passes, or 256 calls per guest. `PT_JIT_REQUESTS`
 selects 1–1,000,000 requests through one resident worker, default 2,048.
 The model streams one request at a time to keep memory use bounded.
-The two workloads are independent. The guest tests include serial I/O
-and are slower than the worker-only tests.
+Set `PT_JIT_BATCH_GROUPS=64` to compare 16,384 callbacks at each batch
+width. Valid values are 1–512 groups of 256 callbacks, default 4 groups.
+The workloads are independent. The guest tests include serial I/O and
+are slower than the worker-only tests.
 
 ### How to read the measurements
 
@@ -457,6 +459,53 @@ The wire counts include both serial directions, headers and code.
 The worker pipe still carries full state. The printed elapsed times
 include QEMU startup, serial I/O and Python coordination. They measure
 this test harness only.
+
+### Bounded batches and partial completion
+
+The cooperative guest can explicitly request 1–64 invocations of the same
+entry. Each invocation consumes the preceding return state unchanged.
+Use this mode only when no guest instructions, code changes, I/O or
+interrupt checks are needed between invocations. The fixture provides
+the boundary. The emulator does not discover eligible loops in a running OS.
+
+The `--linked-batch` request is the resident linked format with a one-byte
+invocation limit immediately after the little-endian entry PC. The next
+byte is still the image count. Zero images reuse the active directory.
+A response starts with the normal status byte and a completed count.
+A nonzero completed count always carries the 400-byte frame, even on
+an unsupported target (`U`) or memory fault (`F`). A zero count carries
+no frame. The caller must consume both fields before interpreting the reply.
+
+The cache validates the entry once. Each invocation has a fresh branch
+budget and stack sentinel. The worker keeps arithmetic flags in native
+form and saves a checkpoint before each call. A failed call restores its
+checkpoint, including stack writes. The guest applies the last completed
+frame and runs the remaining invocations in QEMU starting at the same
+entry. This restarts the failed invocation from its beginning. A completed
+invocation is never replayed. The mechanism depends on all writes being
+confined to the private state and memory window.
+
+`jit/test_batch.py` tests all 64 lengths and each possible stopping
+position for a failed load and a missing target. `jit/test_cache.c`
+compares 16,384 batches with individual calls whose branches depend
+on the previous carry flag. The warm timing uses 21 samples of 16,384
+invocations at each width, rotating the order and excluding I/O.
+
+`jit/batch.py` runs pinned Clang callers at `-Oz` and `-O2` in three
+linked images. It checks nested return addresses, saved registers,
+arithmetic flags and RAM against Python and QEMU. A separate callback
+fixture changes code and injects late faults and unsupported jumps.
+It verifies the exact completed state before QEMU runs the remainder.
+A seeded schedule varies batch sizes and code versions for 120 batches
+per group, up to 1,920 batches. This changes the starting callback index
+between requests and tests recovery after different amounts of work.
+
+The throughput fixture keeps the x86 code, inputs and total number of
+calls fixed. It compares widths 1, 4, 16 and 64 against QEMU at the same
+width and against the matching input and result of the single-call trace.
+The reported COM1 totals count both directions. Elapsed time includes
+guest startup and serial synchronization. Compare each worker with its
+same-width control before drawing conclusions about host CPU speed.
 
 ### Stack locals
 

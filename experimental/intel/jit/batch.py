@@ -1,11 +1,12 @@
 """Compare repeated linked calls with identical x86 execution under QEMU."""
 from pathlib import Path
 import os
+import random
 import struct
 import subprocess
 import time
 
-from handoff import HERE, STACK_FRAME, boot
+from handoff import HERE, STACK_FRAME, boot, compile_caller
 from soak import compare
 from test_function_flags import reference
 
@@ -28,10 +29,11 @@ PARTS = [(0, 27), (32, 40), (48, 53)]
 MASK = (1 << 64) - 1
 
 
-def prepare(plan, passes):
-    Path('images.bin').write_bytes(b''.join(IMAGES))
+def prepare(plan, passes, images=IMAGES):
+    offsets = [sum(map(len, images[:i])) for i in range(len(images))]
+    Path('images.bin').write_bytes(b''.join(images))
     Path('schedule.bin').write_bytes(b''.join(
-        struct.pack('<QHBB', 0x9000, version*53, 53, count) for version, count in plan))
+        struct.pack('<QHBB', 0x9000, offsets[version], len(images[version]), count) for version, count in plan))
     subprocess.run(['nasm', '-DHANDOFF', '-DDISPATCH', '-DSTACK', '-DCALLBACK', '-DTABLE',
                     '-DREUSE', '-DBATCH', '-DDELTA', f'-DSOAK={passes}', '-I', str(HERE) + '/',
                     '-f', 'bin', HERE / 'guest.asm', '-o', 'swap.img'], check=True)
@@ -60,11 +62,11 @@ def step(frame, version):
         frame[40:48] = word
 
 
-def run(plan, passes, native):
+def run(plan, passes, native, images=IMAGES, parts=PARTS):
     schedule = plan * passes
-    calls = [(0x9000, IMAGES[v]) for v, _ in schedule]
+    calls = [(0x9000, images[v]) for v, _ in schedule]
     metrics = {}
-    options = dict(size=STACK_FRAME, segments=PARTS, reuse=True, delta=True, metrics=metrics,
+    options = dict(size=STACK_FRAME, segments=parts, reuse=True, delta=True, metrics=metrics,
                    batches=[n for _, n in schedule])
     start = time.monotonic()
     if native:
@@ -122,7 +124,68 @@ def check(plan, passes, reference_frames=None):
     return control, metrics
 
 
+def check_compiled(mode):
+    # A pinned Clang object supplies three independent images. The outer
+    # caller leaves wrap(x) in RDI, which becomes the next input. Saved
+    # RAX differs from RDI after the first invocation.
+    code, wrap = compile_caller(mode)
+    mix = 32 if mode == 'O2' else 20
+    images = [code]
+    parts = [(0, 20), (mix, mix+8), (wrap, len(code))]
+    widths = [1, 2, 3, 7, 15, 31, 63, 64]
+    plan = [(0, width) for width in widths]
+    passes = 8
+    prepare(plan, passes, images)
+    control, _, _ = run(plan, passes, False, images, parts)
+    native, routes, metrics = run(plan, passes, True, images, parts)
+    if routes != 'C' + 'H' * (len(control)-1):
+        raise RuntimeError('compiled batch did not stay resident')
+
+    def swap(x):
+        return int.from_bytes(((x+17) & MASK).to_bytes(8, 'little'), 'big')
+
+    frame = bytearray(control[0][0])
+    for turn, count in enumerate(widths * passes):
+        compare(turn, 'compiled input', frame, control[turn][0])
+        compare(turn, 'compiled worker input', frame, native[turn][0])
+        for _ in range(count):
+            saved = struct.unpack_from('<Q', frame, 8)[0]
+            arg = struct.unpack_from('<Q', frame, 64)[0]
+            first = (swap(arg) + 3) & MASK
+            flags, answer = reference('add', swap(first), 7, 64, 2)
+            struct.pack_into('<QQQ', frame, 0, flags, answer, saved)
+            struct.pack_into('<Q', frame, 64, first)
+            struct.pack_into('<4Q', frame, STACK_FRAME-40, 0x9000+wrap+6, saved, 0x900e, saved)
+        done, returned = metrics['prefixes'][turn]
+        if done != count:
+            raise RuntimeError(f'incomplete compiled batch at {turn}')
+        compare(turn, 'compiled worker', frame, returned)
+        compare(turn, 'compiled QEMU', frame, control[turn][1])
+        compare(turn, 'compiled continuation', frame, native[turn][1])
+    print(f'PASS: {mode} {passes*sum(widths)} nested caller invocations in {len(control)} batches')
+
+
+def check_mixed(trials):
+    # Different widths rotate the starting callback index across passes.
+    # Keep the first three rows stable to exercise resident code reuse.
+    rng = random.Random(106)
+    calls = partial = zero = 0
+    for _ in range(trials):
+        plan = [(0, 1), (0, 2), (0, 64), (1, 4)]
+        plan.extend((rng.randrange(3), rng.randint(1, 64)) for _ in range(20))
+        _, stats = check(plan, 5)
+        for (_, limit), (done, _) in zip(plan * 5, stats['prefixes'], strict=True):
+            calls += limit
+            partial += 0 < done < limit
+            zero += done == 0
+    if not partial or not zero:
+        raise RuntimeError('missing mixed batch recovery paths')
+    print(f'PASS: {trials*120} mixed batches, {calls} invocations, {partial} partial, {zero} zero')
+
+
 def main():
+    for mode in ('Oz', 'O2'):
+        check_compiled(mode)
     # Include a failure at the first invocation and another at the last.
     recovery = [(0, 4), (1, 4), (1, 5), (2, 3), (2, 6), (0, 2),
                 (1, 8), (1, 8), (2, 8), (2, 8), (0, 64), (0, 8)]
@@ -136,6 +199,7 @@ def main():
     groups = int(os.environ.get('PT_JIT_BATCH_GROUPS', '4'))
     if not 1 <= groups <= 512:
         raise ValueError('PT_JIT_BATCH_GROUPS must be 1..512')
+    check_mixed(min(groups, 16))
     total = 256 * groups
     singles = None
     for width in (1, 4, 16, 64):
