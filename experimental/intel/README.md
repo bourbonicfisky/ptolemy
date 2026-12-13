@@ -166,3 +166,24 @@ the following medians of the three per-run medians, in milliseconds.
 | Dependent arithmetic | 53.81 | 54.29 |
 | Independent arithmetic chains | 19.10 | 31.94 |
 | Mixed 32/64-bit operations | 45.98 | 67.36 |
+
+### Cooperative routine handoff
+
+`test-jit.sh` also boots a separate two-sector test guest. The guest
+sends its own code and a 360-byte frame over COM1. The frame contains
+RFLAGS, six GPRs, three XMM registers and the 256-byte memory window.
+A persistent JIT worker runs a private copy. On success the guest restores
+the returned state, skips the original routine and executes a continuation
+in QEMU. On rejection or a bounds fault the guest executes the original
+routine with its untouched input. The harness compares all four entry
+and continuation frames with a second boot running entirely under QEMU.
+
+The four letters in each result identify the route per invocation.
+C means translation, H means cached execution, Q forces a QEMU control,
+U indicates unsupported code and F indicates a bounds fault. The guest
+resets RCX for each call and carries the other results forward. The worker
+reconstructs the arithmetic flags of the final SUB from one to zero.
+
+This requires explicit cooperation from the test guest. The COM1 round
+trip is for checking correctness. It does not intercept Snow Leopard,
+replace TCG inside UTM or measure an integrated engine's speed.

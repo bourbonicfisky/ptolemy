@@ -6,6 +6,20 @@ org 0x7c00
     xor ax, ax
     mov ds, ax
     mov es, ax
+%ifdef HANDOFF
+    ; Sector two holds the routine. DL is the BIOS boot drive.
+    mov ss, ax
+    mov sp, 0x5000
+    mov bx, 0x7e00
+    mov ax, 0x0201
+    mov cx, 2
+    xor dh, dh
+    int 0x13
+    jc $
+    xor ax, ax
+    cli
+    cld
+%endif
     mov di, 0x1000
     mov cx, 0x1800
     rep stosw
@@ -36,6 +50,9 @@ bits 64
 long_mode:
     mov ax, 16
     mov ss, ax
+%ifdef HANDOFF
+%include "handoff.asm"
+%else
     mov rsp, 0x6000 ; save registers immediately below test RAM
     mov edi, 6
 again:
@@ -81,5 +98,12 @@ report:
     out 0xf4, al
     hlt
 initial: incbin "initial.bin"
+%endif
 times 510-($-$$) db 0
 dw 0xaa55
+%ifdef HANDOFF
+routine:
+    incbin "loop.bin"
+routine_end:
+    jmp resume
+%endif

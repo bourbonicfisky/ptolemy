@@ -1,0 +1,113 @@
+; Included by guest.asm after long mode entry. This fixture cooperates with
+; the host over COM1. The real installer and installed guest are never used.
+default abs
+%define frame 0x5f98
+%define frame_size 360
+    mov esp, 0x5000
+    mov dx, 0x3fb
+    mov al, 3
+    out dx, al
+    mov edx, 0x3f8
+    ; Guest constructs the input including RAM distinct from the benchmark.
+    mov ecx, frame_size
+.seed:
+    mov eax, ecx
+    xor al, 0x5a
+    mov [frame+rcx-1], al
+    loop .seed
+    mov qword [frame], 2
+    mov qword [frame+32], 0x6000
+    mov qword [frame+40], 17
+    mov qword [frame+48], 31
+    mov qword [0x6100], 123 ; valid guest RAM outside JIT window
+    mov r10d, 4
+request:
+    mov qword [frame+16], 37
+    mov al, 'H'
+    out dx, al
+    mov esi, frame
+    mov ecx, frame_size
+    call send
+    mov esi, routine
+    mov ecx, routine_end-routine
+    call send
+    call receive
+    cmp al, 'Q'
+    je .local
+    cmp al, 'N'
+    jne fail
+    mov edi, frame
+    mov ecx, frame_size
+.read:
+    call receive
+    stosb
+    loop .read
+    mov ebp, 'N'
+    jmp restore
+.local:
+    mov ebp, 'Q'
+restore:
+    mov esp, frame
+    popfq
+    pop rax
+    pop rcx
+    pop rdx
+    pop rbx
+    pop r8
+    pop r9
+    movdqu xmm0, [rsp]
+    movdqu xmm1, [rsp+16]
+    movdqu xmm2, [rsp+32]
+    ; Select the continuation without disturbing guest arithmetic flags.
+    mov rsi, rcx
+    mov ecx, ebp
+    lea ecx, [rcx-'N']
+    jrcxz native_return
+    mov rcx, rsi
+    jmp routine
+native_return:
+    mov rcx, rsi
+    jmp resume
+resume:
+    pushfq
+    pop rdi
+    ; Execute a QEMU-only continuation that consumes returned state.
+    rol rax, 7
+    xor rdx, [0x6000]
+    movdqu [rsp], xmm0
+    movdqu [rsp+16], xmm1
+    movdqu [rsp+32], xmm2
+    push r9
+    push r8
+    push rbx
+    push rdx
+    push rcx
+    push rax
+    push rdi
+    mov esp, 0x5000
+    mov edx, 0x3f8
+    mov eax, ebp
+    out dx, al
+    mov esi, frame
+    mov ecx, frame_size
+    call send
+    dec r10d
+    jnz request
+    mov al, 0x10
+    out 0xf4, al
+fail:
+    hlt
+send:
+    lodsb
+    out dx, al
+    loop send
+    ret
+receive:
+    mov dx, 0x3fd
+.poll:
+    in al, dx
+    test al, 1
+    jz .poll
+    mov dx, 0x3f8
+    in al, dx
+    ret

@@ -32,4 +32,5 @@ clang -arch arm64 utm-main.c "$f/qemu-x86_64-softmmu.framework/qemu-x86_64-softm
 cd "$work"
 file ./jit ./qemu
 ./qemu --version
+python3 -B "$src/jit/handoff.py"
 python3 -B "$src/jit/bench.py"
