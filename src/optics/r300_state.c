@@ -564,3 +564,17 @@ OpticsStateResult optics_r300_pvs_vector(const OpticsR300State *s, unsigned vect
         out[c] = s->pvs[vector * 4 + c];
     return OPTICS_STATE_OK;
 }
+int optics_r300_snapshot_save(const OpticsR300State *s, FILE *f) {
+    if (!s || !f)
+        return -1;
+    return fwrite(s, sizeof *s, 1, f) == 1 ? 0 : -1;
+}
+int optics_r300_snapshot_load(OpticsR300State *s, FILE *f) {
+    if (!s || !f)
+        return -1;
+    if (fread(s, sizeof *s, 1, f) != 1)
+        return -1;
+    s->us_generation = ++generations;
+    s->pvs_generation = ++generations;
+    return 0;
+}

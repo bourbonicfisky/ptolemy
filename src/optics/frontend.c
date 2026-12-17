@@ -4444,3 +4444,203 @@ int optics_frontend_vram_offset(const PtRadeon *d, uint64_t gpu, uint64_t *off) 
     *off = gpu - base;
     return 1;
 }
+
+typedef struct {
+    uint32_t magic, version;
+    uint64_t vram_bytes;
+    uint8_t pci[256];
+    PtAgp agp;
+    uint32_t reg[REG_BYTES / 4], pll[64];
+    uint16_t vbe[16];
+    unsigned vbe_index;
+    uint8_t dac[256][4];
+    unsigned dac_write, dac_read, dac_component;
+    uint32_t dst_offset, dst_pitch, src_offset, src_pitch;
+    unsigned boot_swap, fb_ap, macros;
+    int surface_written, direction_written;
+    int ring_ready, ring_stalled;
+    uint32_t ring_words, ring_rptr, ring_wptr;
+    uint32_t pio[PIO_WORDS], pio_wptr;
+    uint64_t guest_ns, vblank_ns;
+    uint32_t int_status, crtc_status;
+    int irq_level;
+    struct { uint32_t base, pitch, end; } macro[8];
+    PtGui2d g2d;
+} RadeonSnapState;
+
+static int page_nonzero(const uint8_t *p) {
+    for (size_t i = 0; i < 4096; i += 8) {
+        uint64_t w;
+        memcpy(&w, p + i, 8);
+        if (w)
+            return 1;
+    }
+    return 0;
+}
+
+int pt_radeon_snapshot_save(PtRadeon *d, FILE *f) {
+    if (!d || !f)
+        return -1;
+    enter(d);
+    if (own_check(d, 0, d->vram_bytes, 0)) {
+        leave(d);
+        return -1;
+    }
+    RadeonSnapState *st = calloc(1, sizeof *st);
+    if (!st) {
+        leave(d);
+        return -1;
+    }
+    st->magic = 0x52414431u; /* RAD1 */
+    st->version = 1;
+    st->vram_bytes = d->vram_bytes;
+    memcpy(st->pci, d->pci, sizeof st->pci);
+    st->agp = d->agp;
+    memcpy(st->reg, d->reg, sizeof st->reg);
+    memcpy(st->pll, d->pll, sizeof st->pll);
+    memcpy(st->vbe, d->vbe, sizeof st->vbe);
+    st->vbe_index = d->vbe_index;
+    memcpy(st->dac, d->dac, sizeof st->dac);
+    st->dac_write = d->dac_write;
+    st->dac_read = d->dac_read;
+    st->dac_component = d->dac_component;
+    st->dst_offset = d->dst_offset;
+    st->dst_pitch = d->dst_pitch;
+    st->src_offset = d->src_offset;
+    st->src_pitch = d->src_pitch;
+    st->boot_swap = d->boot_swap;
+    st->fb_ap = d->fb_ap;
+    st->macros = d->macros;
+    st->surface_written = d->surface_written;
+    st->direction_written = d->direction_written;
+    st->ring_ready = d->ring_ready;
+    st->ring_stalled = d->ring_stalled;
+    st->ring_words = d->ring_ready ? d->ring.words : d->ring_words;
+    st->ring_rptr = d->ring_ready ? d->ring.rptr : 0;
+    st->ring_wptr = d->ring_ready ? d->ring.wptr : 0;
+    memcpy(st->pio, d->pio, sizeof st->pio);
+    st->pio_wptr = d->pio_wptr;
+    st->guest_ns = d->guest_ns;
+    st->vblank_ns = d->vblank_ns;
+    st->int_status = d->int_status;
+    st->crtc_status = d->crtc_status;
+    st->irq_level = d->irq_level;
+    for (unsigned i = 0; i < 8; i++) {
+        st->macro[i].base = d->macro[i].base;
+        st->macro[i].pitch = d->macro[i].pitch;
+        st->macro[i].end = d->macro[i].end;
+    }
+    st->g2d = d->g2d;
+    st->g2d.host = NULL;
+    st->g2d.capacity = st->g2d.needed = st->g2d.used = 0;
+    int err = fwrite(st, sizeof *st, 1, f) != 1;
+    free(st);
+    if (!err)
+        err = optics_r300_snapshot_save(d->r300, f);
+    uint32_t pages = (uint32_t)(d->vram_bytes / 4096);
+    for (uint32_t p = 0; !err && p < pages; p++) {
+        const uint8_t *src = d->vram + (size_t)p * 4096;
+        if (!page_nonzero(src))
+            continue;
+        if (fwrite(&p, sizeof p, 1, f) != 1 || fwrite(src, 4096, 1, f) != 1)
+            err = -1;
+    }
+    uint32_t sentinel = UINT32_MAX;
+    if (!err && fwrite(&sentinel, sizeof sentinel, 1, f) != 1)
+        err = -1;
+    leave(d);
+    return err ? -1 : 0;
+}
+
+int pt_radeon_snapshot_load(PtRadeon *d, FILE *f) {
+    if (!d || !f)
+        return -1;
+    enter(d);
+    RadeonSnapState *st = calloc(1, sizeof *st);
+    if (!st) {
+        leave(d);
+        return -1;
+    }
+    if (fread(st, sizeof *st, 1, f) != 1 || st->magic != 0x52414431u || st->version != 1 ||
+        st->vram_bytes != d->vram_bytes) {
+        free(st);
+        leave(d);
+        return -1;
+    }
+    if (reset(d)) {
+        free(st);
+        leave(d);
+        return -1;
+    }
+    if (optics_r300_snapshot_load(d->r300, f)) {
+        free(st);
+        leave(d);
+        return -1;
+    }
+    memset(d->vram, 0, d->vram_bytes);
+    uint32_t pages = (uint32_t)(d->vram_bytes / 4096);
+    for (;;) {
+        uint32_t p = 0;
+        if (fread(&p, sizeof p, 1, f) != 1) {
+            free(st);
+            leave(d);
+            return -1;
+        }
+        if (p == UINT32_MAX)
+            break;
+        if (p >= pages || fread(d->vram + (size_t)p * 4096, 4096, 1, f) != 1) {
+            free(st);
+            leave(d);
+            return -1;
+        }
+    }
+    memcpy(d->pci, st->pci, sizeof d->pci);
+    d->agp = st->agp;
+    memcpy(d->reg, st->reg, sizeof d->reg);
+    memcpy(d->pll, st->pll, sizeof d->pll);
+    memcpy(d->vbe, st->vbe, sizeof d->vbe);
+    d->vbe_index = st->vbe_index;
+    memcpy(d->dac, st->dac, sizeof d->dac);
+    d->dac_write = st->dac_write;
+    d->dac_read = st->dac_read;
+    d->dac_component = st->dac_component;
+    d->dst_offset = st->dst_offset;
+    d->dst_pitch = st->dst_pitch;
+    d->src_offset = st->src_offset;
+    d->src_pitch = st->src_pitch;
+    d->boot_swap = st->boot_swap;
+    d->fb_ap = st->fb_ap;
+    d->macros = st->macros <= 8 ? st->macros : 8;
+    d->surface_written = st->surface_written;
+    d->direction_written = st->direction_written;
+    d->ring_stalled = st->ring_stalled;
+    memcpy(d->pio, st->pio, sizeof d->pio);
+    d->pio_wptr = st->pio_wptr < PIO_WORDS ? st->pio_wptr : 0;
+    d->guest_ns = st->guest_ns;
+    d->vblank_ns = st->vblank_ns;
+    d->int_status = st->int_status;
+    d->crtc_status = st->crtc_status;
+    d->irq_level = st->irq_level;
+    for (unsigned i = 0; i < 8; i++) {
+        d->macro[i].base = st->macro[i].base;
+        d->macro[i].pitch = st->macro[i].pitch;
+        d->macro[i].end = st->macro[i].end;
+    }
+    uint32_t *g2d_host = d->g2d.host;
+    size_t g2d_cap = d->g2d.capacity;
+    d->g2d = st->g2d;
+    d->g2d.host = g2d_host;
+    d->g2d.capacity = g2d_cap;
+    d->g2d.needed = d->g2d.used = 0;
+    if (st->ring_ready && st->ring_words >= 2 && (st->ring_words & (st->ring_words - 1)) == 0 &&
+        st->ring_words <= (1u << 20)) {
+        if (!pt_r2_ring_init(&d->ring, st->ring_words, st->ring_rptr % st->ring_words, optics_ring_read, cp_execute, d)) {
+            d->ring_ready = 1;
+            d->ring_words = st->ring_words;
+            (void)pt_r2_ring_wptr(&d->ring, st->ring_wptr % st->ring_words);
+        }
+    }
+    free(st);
+    leave(d);
+    return 0;
+}

@@ -3,6 +3,7 @@
 #define OPTICS_R300_STATE_H
 #include "foundation/pm4.h"
 #include "foundation/shader_ir.h"
+#include <stdio.h>
 typedef struct OpticsR300State OpticsR300State;
 typedef enum {
     OPTICS_STATE_OK,
@@ -43,4 +44,6 @@ uint64_t optics_r300_generation(const OpticsR300State *, PtR2ShaderStage);
 /* MC field units are 64 KiB, top inclusive. Separate window from storage size. */
 OpticsStateResult optics_r300_pvs_vector(const OpticsR300State *, unsigned vector, uint32_t out[4]);
 int optics_r300_memory_window(uint32_t location, uint64_t *base, uint64_t *length);
+int optics_r300_snapshot_save(const OpticsR300State *, FILE *);
+int optics_r300_snapshot_load(OpticsR300State *, FILE *);
 #endif

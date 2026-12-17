@@ -11,6 +11,7 @@
 #include "xnu-window.h"
 #endif
 #include "xnu-usb.h"
+#include "xnu-snapshot.h"
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -175,11 +176,12 @@ static void report_gap(uint64_t gap)
 }
 #endif
 
-static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI *board, X86DBT *dbt, uint64_t *steps)
+static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI *board, X86DBT *dbt, uint64_t *steps,
+               const char *disk_path, bool resumed, uint64_t resumed_user_steps)
 {
     bool seen[sizeof(symbols)/sizeof(*symbols)] = {0};
-    bool kext = false, retry = false;
-    uint64_t fault_pc = 0, user_steps = 0;
+    bool kext = resumed, retry = false;
+    uint64_t fault_pc = 0, user_steps = resumed ? resumed_user_steps : 0;
     // Filter trace points cheaply. Always compare the full address on a hit.
     // One-shot checkpoints can share a low address with another symbol.
     // Count them so retiring one cannot hide any remaining checkpoint.
@@ -190,9 +192,16 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
             fprintf(stderr, "Missing checkpoint symbol %s\n", symbols[j].name);
             return 1;
         }
+        if (resumed && j != PANIC && j != OUTPUT && !(board && (j == EXEC || j == SPAWN))) {
+            seen[j] = true;
+            continue;
+        }
         if (symbols[j].address) watch[(uint16_t)symbols[j].address]++;
     }
-    printf("XNU protected entry %#" PRIx64 "\n", s->frame.rip);
+    if (resumed && dbt) x86_dbt_set_watch_regions(dbt, false);
+    const char *save_snap = board ? getenv("PT_XNU_SAVE_SNAPSHOT") : NULL;
+    bool snap_saved = false;
+    printf(resumed ? "XNU warm snapshot resume %#" PRIx64 "\n" : "XNU protected entry %#" PRIx64 "\n", s->frame.rip);
     uint64_t limit = board ? UINT64_C(25000000000) : UINT64_C(4000000000);
 #ifdef PT_XNU_OPTICS
     // Allow extra driver initialization before applying the same display gate.
@@ -224,6 +233,16 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
 #ifdef PT_XNU_PROFILE
     if (probe.measure_seconds) limit+=probe.measure_seconds*UINT64_C(3000000000);
 #endif
+    if (resumed && desktop && board && (board->probe_disk || probe.halo)) {
+        if (xnu_desktop_processes(mem,symbols[ALLPROC].address,
+                                  symbols[PROC_NAME].address,symbols[PROC_PID].address))
+            puts("PASS Finder, Dock, WindowServer, loginwindow, SystemUIServer and color framebuffer after warm snapshot resume");
+        probe.next=s->ticks+2000000000ull;
+        if (getenv("PT_XNU_CHECK_POINTER")) {
+            probe.click=1;
+            probe.deadline=probe.next+20000000000ull;
+        }
+    }
 #endif
 #if defined(PT_XNU_WINDOW) && defined(PT_XNU_PRIMARY)
     uint64_t next_present=0;
@@ -419,6 +438,13 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
                     printf("PASS Finder, Dock, WindowServer, loginwindow, SystemUIServer and color framebuffer after %" PRIu64 " steps\n",i+1);
                     printf("USB configured keyboard=%u mouse=%u tablet=%u\n",
                            b->hid[0].configuration,b->hid[1].configuration,b->hid[2].configuration);
+                    if (save_snap && !snap_saved) {
+                        snap_saved=true;
+                        if (!snow_snapshot_save(save_snap,mem,s,b,s->smc,disk_path,i+1,user_steps)) {
+                            fprintf(stderr,"Failed to save warm snapshot to %s\n",save_snap);
+                            return 1;
+                        }
+                    }
 #ifdef PT_NATIVE_PROBE
                     if (board->probe_disk || probe.halo) {
                         probe.next=s->ticks+(probe.halo ? 20000000000ull : 4000000000ull);
@@ -553,7 +579,7 @@ int main(int argc, char **argv)
     uint8_t *image = read_image(argv[first], &n);
     uint8_t *drivers = archive ? read_image(argv[first+1], &bytes) : NULL;
     size_t size = disk ? XNU_DESKTOP_RAM : XNU_RAM;
-    X86Memory mem = { .size = size, .ram = malloc(size) };
+    X86Memory mem = { .size = size, .ram = calloc(1, size) };
     X86System cpu;
     bool valid = (!archive || drivers) && xnu_load(image, n, drivers, bytes, &mem, &cpu, symbols);
     cpu.fast_x87 = !getenv("PT_XNU_EXACT_X87");
@@ -640,9 +666,18 @@ int main(int argc, char **argv)
         }
 #endif
     }
+    const char *load_snap = disk ? getenv("PT_XNU_LOAD_SNAPSHOT") : NULL;
+    bool resumed = false;
+    uint64_t resumed_steps = 0, resumed_user_steps = 0;
+    if (valid && load_snap) {
+        valid = snow_snapshot_load(load_snap, &mem, &cpu, &machine, local ? &smc : NULL, argv[2],
+                                   &resumed_steps, &resumed_user_steps);
+        resumed = valid;
+    }
     uint64_t steps=0;
     if (valid) puts(dbt ? "CPU Ptolemy ARM64 block translator" : "CPU Ptolemy reference interpreter");
-    int status = valid ? run(&mem, &cpu, check, desktop, disk ? board : NULL, dbt, &steps) : 1;
+    int status = valid ? run(&mem, &cpu, check, desktop, disk ? board : NULL, dbt, &steps,
+                             disk ? argv[2] : NULL, resumed, resumed_user_steps) : 1;
 #ifdef PT_COMPARE_ROOT
     if (valid && root && !status) {
         uint64_t hash=0;

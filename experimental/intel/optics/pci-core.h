@@ -2,6 +2,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include <stdio.h>
 enum { PT_WIDTH = 640, PT_HEIGHT = 480, PT_DMA_BYTES = 65536 };
 typedef struct PtRadeon PtRadeon;
 int pt_optics_has_metal(void);
@@ -23,3 +24,5 @@ int pt_radeon_vram(PtRadeon *, uint32_t, uint8_t *, unsigned, int);
 int pt_radeon_reset(PtRadeon *);
 void pt_radeon_close(PtRadeon *);
 void pt_optics_report(PtRadeon *, uint64_t *reported_draws, int force);
+int pt_radeon_snapshot_save(PtRadeon *, FILE *);
+int pt_radeon_snapshot_load(PtRadeon *, FILE *);

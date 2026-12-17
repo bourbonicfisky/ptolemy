@@ -8,6 +8,7 @@
 #include "diagnostics.h"
 #include <stdint.h>
 #include <stddef.h>
+#include <stdio.h>
 
 /* Host storage for one immutable scanout snapshot. The macOS adapter backs it with a shared MTLBuffer whose
  * contents pointer is `bytes`; `handle` is what PtRadeonFrame.metal_buffer carries. NULL hooks use malloc. */
@@ -68,4 +69,7 @@ int optics_frontend_idle(PtRadeon *);
 int optics_frontend_ram_before(PtRadeon *, uint64_t at, size_t bytes, int write);
 /* Scanout byte lane XOR a CPU would see through aperture 0 (0, 1 or 3): converts native rows to the CPU view. */
 unsigned optics_frontend_cpu_view_xor(const PtRadeon *);
+/* Snapshot save/load of drained Optics Radeon register, ring, R300 shader and sparse VRAM state. */
+int pt_radeon_snapshot_save(PtRadeon *, FILE *);
+int pt_radeon_snapshot_load(PtRadeon *, FILE *);
 #endif
