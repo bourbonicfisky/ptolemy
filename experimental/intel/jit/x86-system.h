@@ -59,6 +59,9 @@ typedef struct {
     X86Bus *bus;
     uint8_t xmm[16][16];
     uint8_t st[8][10], ftw;
+    uint8_t st_fp64_mask;
+    bool fast_x87;
+    double st_fp64[8];
     X86SMC *smc;
 #ifdef PT_XNU_PROFILE
     unsigned *profile_opcode;
@@ -106,6 +109,12 @@ bool x86_block_fp(X86System *, X86Memory *, uint64_t, unsigned, X86Step *failure
 bool x86_block_x87(X86System *, X86Memory *, uint64_t, unsigned, X86Step *failure);
 bool x86_stack_transfer(X86System *, uint8_t *ram, unsigned width, unsigned action);
 bool x86_stack_arith(X86System *, const uint8_t *ram, unsigned encoding);
+void x86_x87_sync_readonly(X86System *);
+void x86_x87_sync_all(X86System *);
+static inline void x86_x87_sync(X86System *s)
+{
+    if (__builtin_expect(s->st_fp64_mask != 0, 0)) x86_x87_sync_all(s);
+}
 // Decoded system instructions. End the slice on a successful transition.
 bool x86_block_segment(X86System *, X86Memory *, uint64_t source, unsigned which, bool memory);
 bool x86_block_iret(X86System *, X86Memory *);

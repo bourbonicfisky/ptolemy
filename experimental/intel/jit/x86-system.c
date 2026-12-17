@@ -2002,8 +2002,29 @@ static PT_NO_SIMD bool integer_result(X86System *s, unsigned top, unsigned n, un
 // Fast FLD, FILD, FST and FSTP on already validated RAM. The translator
 // supplies the transfer width and direction. Reject before committing any
 // stack or RAM changes if a precise x87 exception path is required.
+PT_NO_SIMD void x86_x87_sync_readonly(X86System *s)
+{
+    uint8_t mask=s->st_fp64_mask;
+    if (!mask) return;
+    for (unsigned i=0;i<8;i++) {
+        if (mask&(1u<<i)) {
+            uint64_t bits;
+            memcpy(&bits,&s->st_fp64[i],8);
+            extended_from_double(s->st[i],bits);
+        }
+    }
+}
+
+PT_NO_SIMD void x86_x87_sync_all(X86System *s)
+{
+    if (!s->st_fp64_mask) return;
+    x86_x87_sync_readonly(s);
+    s->st_fp64_mask=0;
+}
+
 PT_NO_SIMD bool x86_stack_transfer(X86System *s, uint8_t *ram, unsigned width, unsigned action)
 {
+    x86_x87_sync(s);
     if (!s->fpu_initialized || (s->cr0&12)) return false;
     unsigned top=(s->fsw>>11)&7;
     if (action==X87_LOAD || action==X87_INTEGER) {
@@ -2059,6 +2080,7 @@ PT_NO_SIMD bool x86_stack_transfer(X86System *s, uint8_t *ram, unsigned width, u
 // Pure integer PT_NO_SIMD: leaves CPU state untouched on any exception/fallback.
 PT_NO_SIMD bool x86_stack_arith(X86System *s, const uint8_t *ram, unsigned encoding)
 {
+    x86_x87_sync(s);
     if (!s->fpu_initialized || (s->cr0&12) || (s->fcw&0xf00)!=0x300) return false;
     unsigned op=encoding>>8, m=encoding&255;
     unsigned top=(s->fsw>>11)&7, field=(m>>3)&7;
@@ -2137,6 +2159,10 @@ static X86Step x87_special(Decode *d,unsigned m,Operand rm,bool small,uint64_t v
         }
         memcpy(&a,&value,8);
         extended_from_double(s->st[top],a);
+        if (s->fast_x87 && isfinite(value)) {
+            s->st_fp64[top]=value;
+            s->st_fp64_mask|=(uint8_t)(1u<<top);
+        }
         return OK;
     }
     if (m==0xe0 || m==0xe1) {
@@ -2455,9 +2481,14 @@ bool x86_block_x87(X86System *s,X86Memory *mem,uint64_t va,unsigned encoding, X8
     if (encoding==0x9b) return x86_wait_vector(s)==0;
     if (s->cr0&12) return false;
     unsigned op=encoding>>8,m=encoding&255;
-    Operand rm={.memory=m<192};
+    unsigned field=(m>>3)&7;
+    bool mem_op=m<192;
+    bool cw_only=(op==0xd9 && mem_op && (field==5 || field==7));
+    uint8_t saved_mask=s->st_fp64_mask;
+    if (!cw_only) x86_x87_sync(s);
+    Operand rm={.memory=mem_op};
     uint8_t saved_st[8][10];
-    memcpy(saved_st,s->st,sizeof saved_st);
+    if (!cw_only) memcpy(saved_st,s->st,sizeof saved_st);
     uint16_t saved_fcw=s->fcw, saved_fsw=s->fsw;
     uint8_t saved_ftw=s->ftw;
     bool saved_init=s->fpu_initialized;
@@ -2472,14 +2503,42 @@ bool x86_block_x87(X86System *s,X86Memory *mem,uint64_t va,unsigned encoding, X8
     __asm__ volatile("msr fpsr,%0" :: "r"(saved_fpsr));
 #endif
     if (failure->status) {
-        memcpy(s->st,saved_st,sizeof saved_st);
+        if (!cw_only) memcpy(s->st,saved_st,sizeof saved_st);
         s->fcw=saved_fcw;
         s->fsw=saved_fsw;
         s->ftw=saved_ftw;
+        s->st_fp64_mask=cw_only ? saved_mask : 0;
         s->fpu_initialized=saved_init;
         s->frame.gpr[AX]=saved_ax;
         s->frame.rflags=saved_flags;
         return false;
+    }
+    if (!cw_only && s->fast_x87) {
+        // Keep unchanged FP64 shadow slots hot across read-only / single-slot x87 ops.
+        bool is_cmp=((op==0xd8 || op==0xdc || (op==0xdd && !mem_op)) && (field==2 || field==3)) ||
+                    (op==0xde && m==0xd9) || (op==0xd9 && (m==0xe4 || m==0xe5));
+        bool is_fild16=(op==0xdf && mem_op && !field);
+        bool is_fiarith=((op==0xda || op==0xde) && mem_op && (field==0 || field==1 || field>=4));
+        bool is_trans=(op==0xd9 && !mem_op && (m==0xf0 || m==0xf1 || m==0xf3 || m==0xf9 || m==0xfa || m>=0xfc));
+        if (is_cmp) {
+            s->st_fp64_mask=saved_mask & s->ftw;
+        } else if (is_fild16 || is_fiarith) {
+            unsigned top=(s->fsw>>11)&7;
+            uint64_t bits=0;
+            uint8_t keep=saved_mask & s->ftw & (uint8_t)~(1u<<top);
+            if ((is_fild16 || (saved_mask&(1u<<top))) && extended_to_double(&bits,s->st[top])) {
+                double dv;
+                memcpy(&dv,&bits,8);
+                if (isfinite(dv)) {
+                    s->st_fp64[top]=dv;
+                    keep|=(uint8_t)(1u<<top);
+                }
+            }
+            s->st_fp64_mask=keep;
+        } else if (is_trans) {
+            unsigned top=(s->fsw>>11)&7;
+            s->st_fp64_mask=(saved_mask & s->ftw & (uint8_t)~(1u<<top)) | (s->st_fp64_mask & (1u<<top));
+        }
     }
     return true;
 }
@@ -2591,6 +2650,8 @@ bool x86_block_iret(X86System *s, X86Memory *mem)
 bool x86_block_fx(X86System *s, X86Memory *mem, uint64_t va, unsigned field, X86Step *failure)
 {
     if (field!=7 && (s->cr0&12 || !(s->cr4&512))) return false;
+    if (field==0) x86_x87_sync_readonly(s);
+    else if (field==1) s->st_fp64_mask=0;
     Decode d={.mem=mem,.cpu=s,.scalar=true};
     *failure=fx_memory(&d,va,field);
     return !failure->status;
@@ -3412,6 +3473,7 @@ X86Step x86_system_step(X86Memory *mem, X86System *cpu)
 {
     if (!cpu || !mem || !mem->ram || !mem->size || (mem->size & 4095))
         return (X86Step){ STEP_UNSUPPORTED, 0, 0 };
+    x86_x87_sync(cpu);
     // The common scalar path can retry with just the architectural frame.
     // Timer boundaries, device access and system instructions use the full
     // transaction below. Do not retire any part of a failed instruction.

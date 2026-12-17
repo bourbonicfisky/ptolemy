@@ -556,6 +556,7 @@ int main(int argc, char **argv)
     X86Memory mem = { .size = size, .ram = malloc(size) };
     X86System cpu;
     bool valid = (!archive || drivers) && xnu_load(image, n, drivers, bytes, &mem, &cpu, symbols);
+    cpu.fast_x87 = !getenv("PT_XNU_EXACT_X87");
     free(image);
     free(drivers);
     if (!valid) fprintf(stderr, "Invalid or unsupported kernel or extension archive\n");

@@ -2270,6 +2270,249 @@ static void rollover(void)
 }
 #endif
 
+static void compare_fast_x87(X86System s, unsigned count, bool exact_run)
+{
+    s.fast_x87=true;
+    X86System expected=s;
+    memcpy(mirror,pages,sizeof pages);
+    for (unsigned j=0;j<count;j++)
+        assert(x86_system_step(&ref,&expected).status==STEP_OK);
+    unsigned ran=0;
+    if (exact_run) {
+        for (unsigned heat=0;heat<3 && !ran;heat++) ran=x86_dbt_run(jit,&mem,&s,count,watch);
+        if (ran!=count) {
+            fprintf(stderr,"fast_x87 partial ran=%u/%u rip=%llx expected=%llx\n",ran,count,s.frame.rip,expected.frame.rip);
+            abort();
+        }
+    } else {
+        while (ran<count) {
+            unsigned step=x86_dbt_dispatch(jit,&mem,&s,count-ran,watch);
+            if (!step) {
+                assert(x86_system_step(&mem,&s).status==STEP_OK);
+                step=1;
+            }
+            ran+=step;
+        }
+    }
+    x86_x87_sync(&s);
+    assert(s.st_fp64_mask==0);
+#ifdef PT_XNU_PROFILE
+    memset(s.precise_ae,0,sizeof s.precise_ae);
+    memset(expected.precise_ae,0,sizeof expected.precise_ae);
+#endif
+    memset(s.st_fp64,0,sizeof s.st_fp64);
+    memset(expected.st_fp64,0,sizeof expected.st_fp64);
+    for (unsigned i=0;i<8;i++) if (!(expected.ftw&(1u<<i))) {
+        memset(s.st[i],0,10);
+        memset(expected.st[i],0,10);
+    }
+    if (memcmp(&s,&expected,sizeof s) || memcmp(mirror,pages,sizeof pages)) {
+        fprintf(stderr,"fast_x87 mismatch rip=%llx expected=%llx fsw=%04x/%04x ftw=%02x/%02x s_diff=%d ram_diff=%d\n",
+                s.frame.rip,expected.frame.rip,s.fsw,expected.fsw,s.ftw,expected.ftw,
+                memcmp(&s,&expected,sizeof s)!=0,memcmp(mirror,pages,sizeof pages)!=0);
+        abort();
+    }
+    cases++;
+}
+
+static void fast_x87_paths(void)
+{
+    setup();
+    for (unsigned wide=0;wide<2;wide++) {
+        X86System base=cpu();
+        base.code64=wide;
+        base.segment[1]=wide ? 8 : 27;
+        base.fpu_initialized=true;
+        base.fcw=0x037f;
+        base.fsw=0;
+        base.ftw=0;
+        base.frame.gpr[3]=0x6000;
+        // Exact dyadic float/double/int inputs so FP64 == 80-bit bit-for-bit.
+        float f_a=1.5f, f_b=-2.25f, f_c=4.0f, f_d=0.5f;
+        double d_a=3.75, d_b=-0.25, d_c=16.0, d_half=2.5, d_3half=3.5, d_neg=-2.5;
+        int32_t i_a=-42;
+        memcpy(mem.ram+0x6000,&f_a,4);
+        memcpy(mem.ram+0x6004,&f_b,4);
+        memcpy(mem.ram+0x6008,&f_c,4);
+        memcpy(mem.ram+0x600c,&f_d,4);
+        memcpy(mem.ram+0x6010,&d_a,8);
+        memcpy(mem.ram+0x6018,&d_b,8);
+        memcpy(mem.ram+0x6020,&d_c,8);
+        memcpy(mem.ram+0x6028,&i_a,4);
+        memcpy(mem.ram+0x6030,&d_half,8);
+        memcpy(mem.ram+0x6038,&d_3half,8);
+        memcpy(mem.ram+0x6040,&d_neg,8);
+
+        // 1. FLD m32/m64, FILD m32, FLD1, FLDZ, FLD st(i), FADD/FMUL/FSUB/FSUBR/FDIV/FDIVR (mem & reg & pop),
+        //    FXCH, FCHS, FABS, FSQRT, FSTP m32/m64/st(i)
+        {
+            uint8_t code[]={
+                0xd9,0x03,             // fld dword [rbx]         (1.5)
+                0xd8,0x43,0x04,        // fadd dword [rbx+4]      (-0.75)
+                0xd8,0x4b,0x08,        // fmul dword [rbx+8]      (-3.0)
+                0xd8,0x63,0x0c,        // fsub dword [rbx+12]     (-3.5)
+                0xd8,0x6b,0x00,        // fsubr dword [rbx]       (5.0)
+                0xd8,0x73,0x08,        // fdiv dword [rbx+8]      (1.25)
+                0xd8,0x7b,0x08,        // fdivr dword [rbx+8]     (3.2? wait 4/1.25 = 3.2 -> use 0.5: use exact!)
+                0xd9,0xe0,             // fchs
+                0xd9,0xe1,             // fabs
+                0xd9,0x1b,             // fstp dword [rbx]
+            };
+            // Replace fdivr [rbx+8] with fdiv dword [rbx+12] (1.25 / 0.5 = 2.5 exact!)
+            code[18]=0x73; code[19]=0x0c;
+            install(code,sizeof code);
+            compare_fast_x87(base,10,true);
+            // Restore f_a
+            memcpy(mem.ram+0x6000,&f_a,4);
+        }
+        // 2. Double memory + reg-reg arith + FDIVR/FDIVP/FDIVRP + FSQRT + FXCH + FLD1/FLDZ/FLD st(1) + FSTP st(i)
+        {
+            uint8_t code[]={
+                0xdd,0x43,0x20,        // fld qword [rbx+0x20]    (16.0)
+                0xd9,0xfa,             // fsqrt                   (4.0)
+                0xd9,0xe8,             // fld1                    (1.0, 4.0)
+                0xd9,0xee,             // fldz                    (0.0, 1.0, 4.0)
+                0xd9,0xc2,             // fld st(2)               (4.0, 0.0, 1.0, 4.0)
+                0xd9,0xc9,             // fxch st(1)              (0.0, 4.0, 1.0, 4.0)
+                0xde,0xc1,             // faddp st(1),st(0)       (4.0, 1.0, 4.0)
+                0xdc,0xf1,             // fdivr st(1),st(0)       st(1)=4.0/1.0=4.0 -> (4.0, 4.0, 4.0)
+                0xd8,0xf9,             // fdivr st(0),st(1)       st(0)=4.0/4.0=1.0
+                0xde,0xf9,             // fdivp st(1),st(0)       st(1)=4.0/1.0=4.0, pop -> (4.0, 4.0)
+                0xdc,0x43,0x10,        // fadd qword [rbx+0x10]   (7.75, 4.0)
+                0xdc,0x6b,0x18,        // fsubr qword [rbx+0x18]  (-0.25 - 7.75 = -8.0, 4.0)
+                0xde,0xf1,             // fdivrp st(1),st(0)      st(1)=-8.0/4.0=-2.0, pop -> (-2.0)
+                0xdd,0x53,0x50,        // fst qword [rbx+0x50]
+                0xdd,0xd8,             // fstp st(0)              (pop)
+            };
+            install(code,sizeof code);
+            compare_fast_x87(base,15,true);
+        }
+        // 3. FILD m32 + FIST / FISTP / FISTTP m16/m32 (round-to-even + truncate)
+        {
+            uint8_t code[]={
+                0xdb,0x43,0x28,        // fild dword [rbx+0x28]   (-42.0)
+                0xdb,0x53,0x58,        // fist dword [rbx+0x58]   (-42)
+                0xdf,0x5b,0x5c,        // fistp word [rbx+0x5c]   (-42)
+                0xdd,0x43,0x30,        // fld qword [rbx+0x30]    (2.5)
+                0xdb,0x5b,0x60,        // fistp dword [rbx+0x60]  (2, even)
+                0xdd,0x43,0x38,        // fld qword [rbx+0x38]    (3.5)
+                0xdb,0x5b,0x64,        // fistp dword [rbx+0x64]  (4, even)
+                0xdd,0x43,0x40,        // fld qword [rbx+0x40]    (-2.5)
+                0xdb,0x4b,0x68,        // fisttp dword [rbx+0x68] (-2, trunc)
+                0xdd,0x43,0x38,        // fld qword [rbx+0x38]    (3.5)
+                0xdf,0x4b,0x6c,        // fisttp word [rbx+0x6c]  (3, trunc)
+            };
+            install(code,sizeof code);
+            compare_fast_x87(base,11,true);
+        }
+        // 4. FCOMI / FCOMIP / FUCOMI / FUCOMIP (<, ==, >)
+        {
+            uint8_t code[]={
+                0xd9,0xe8,             // fld1
+                0xd9,0xee,             // fldz                    (0.0, 1.0)
+                0xdb,0xf1,             // fcomi st(0),st(1)       (< -> CF=1)
+                0xdf,0xe9,             // fucomip st(0),st(1)     (< -> CF=1, pop)
+                0xd9,0xe8,             // fld1                    (1.0, 1.0)
+                0xdb,0xe9,             // fucomi st(0),st(1)      (== -> ZF=1)
+                0xdf,0xf1,             // fcomip st(0),st(1)      (== -> ZF=1, pop)
+                0xd9,0xee,             // fldz
+                0xd9,0xc9,             // fxch st(1)              (1.0, 0.0)
+                0xdf,0xf1,             // fcomip st(0),st(1)      (> -> 0, pop)
+                0xdd,0xd8,             // fstp st(0)
+            };
+            install(code,sizeof code);
+            compare_fast_x87(base,11,true);
+        }
+        // 5. Fallback safety: TBYTE 80-bit precision preserved, FDIV by 0, FSQRT(-1),
+        //    FISTP overflow, FCOMI NaN, non-default FCW, FXSAVE/FXRSTOR!
+        {
+            // 80-bit value with low significand bit set (1.0 + 2^-63, cannot fit in FP64!)
+            uint8_t tbyte[10]={1,0,0,0,0,0,0,0x80,0xff,0x3f};
+            memcpy(mem.ram+0x6080,tbyte,10);
+            uint8_t code[]={
+                0xdb,0x6b,0x80&0xff,   // fld tbyte [rbx-0x80] -> use disp32 below!
+            };
+            (void)code;
+            uint8_t tcode[]={
+                0xdb,0xab,0x80,0,0,0,  // fld tbyte [rbx+0x80]
+                0xd9,0xee,             // fldz
+                0xde,0xc1,             // faddp st(1),st(0)       (falls back to 80-bit, keeps bit 0!)
+                0xdb,0xbb,0x90,0,0,0,  // fstp tbyte [rbx+0x90]
+            };
+            install(tcode,sizeof tcode);
+            compare_fast_x87(base,4,false);
+            assert(!memcmp(mem.ram+0x6080,mem.ram+0x6090,10));
+        }
+        {
+            // FISTP overflow (2147483647.5 -> INT32_MIN + IE flag) falls back cleanly to exact 80-bit
+            double big=2147483647.5;
+            memcpy(mem.ram+0x60a0,&big,8);
+            uint8_t code[]={
+                0xdd,0x83,0xa0,0,0,0,  // fld qword [rbx+0xa0]    (2147483647.5)
+                0xdb,0x9b,0xa8,0,0,0,  // fistp dword [rbx+0xa8]  (overflow -> INT32_MIN + IE)
+            };
+            install(code,sizeof code);
+            compare_fast_x87(base,2,false);
+            // FDIV by 0 (1/0) must stop cleanly at FDIVP without mutating state
+            uint8_t div0[]={
+                0xd9,0xe8,             // fld1
+                0xd9,0xee,             // fldz
+                0xde,0xf9,             // fdivp st(1),st(0)       (1/0 -> fallback)
+            };
+            install(div0,sizeof div0);
+            X86System s0=base;
+            s0.fast_x87=true;
+            unsigned r0=0;
+            for (unsigned heat=0;heat<3 && !r0;heat++) r0=x86_dbt_run(jit,&mem,&s0,3,watch);
+            x86_x87_sync(&s0);
+            assert(r0==2 && s0.frame.rip==0x4004 && s0.ftw==0xc0 && s0.st_fp64_mask==0);
+            // FSQRT(-1.0) falls back inline to exact 80-bit x87_special and matches interpreter!
+            uint8_t sqneg[]={
+                0xd9,0xe8,             // fld1
+                0xd9,0xe0,             // fchs
+                0xd9,0xfa,             // fsqrt
+            };
+            install(sqneg,sizeof sqneg);
+            compare_fast_x87(base,3,true);
+        }
+        {
+            // All 4 x87 RC modes (RD=0x077f, RU=0x0b7f, RZ=0x0f7f) run inline in FISTP with zero fallback!
+            uint8_t code[]={
+                0xdd,0x43,0x30,        // fld qword [rbx+0x30]    (2.5)
+                0xdb,0x5b,0x60,        // fistp dword [rbx+0x60]
+                0xdd,0x43,0x40,        // fld qword [rbx+0x40]    (-2.5)
+                0xdb,0x5b,0x64,        // fistp dword [rbx+0x64]
+            };
+            install(code,sizeof code);
+            const uint16_t fcws[]={0x077f, 0x0b7f, 0x0f7f};
+            for (unsigned k=0;k<3;k++) {
+                X86System rm=base;
+                rm.fcw=fcws[k];
+                compare_fast_x87(rm,4,true);
+            }
+            // Unmasked exception in FCW (0x037e) falls back cleanly to exact 80-bit
+            X86System um=base;
+            um.fcw=0x037e;
+            compare_fast_x87(um,4,false);
+        }
+        if (wide) {
+            // FXSAVE + FXRSTOR round-trip after fast_x87 pushes
+            uint8_t code[]={
+                0xd9,0x03,             // fld dword [rbx]         (1.5)
+                0xdd,0x43,0x10,        // fld qword [rbx+0x10]    (3.75)
+                0x0f,0xae,0x83,0x00,0x02,0x00,0x00, // fxsave [rbx+0x200]
+                0xdd,0xd8,             // fstp st(0)
+                0xdd,0xd8,             // fstp st(0)
+                0x0f,0xae,0x8b,0x00,0x02,0x00,0x00, // fxrstor [rbx+0x200]
+                0xde,0xc1,             // faddp st(1),st(0)       (5.25)
+                0xdd,0x5b,0x70,        // fstp qword [rbx+0x70]
+            };
+            install(code,sizeof code);
+            compare_fast_x87(base,8,false);
+        }
+    }
+}
+
 int main(void)
 {
     setup();
@@ -2319,6 +2562,7 @@ int main(void)
     fault_delivery();
     guarded_paths();
     stack_transfers();
+    fast_x87_paths();
     round_vectors();
     integer_store_boundaries();
     variable_shifts();
