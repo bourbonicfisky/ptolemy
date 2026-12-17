@@ -25,9 +25,9 @@ _Static_assert(offsetof(X86System,xmm)<4096,"XMM offset exceeds ADD immediate");
 
 enum { MAX_INS=32, MAX_BYTES=128, MAX_WORDS=2048, SETS=65536, WAYS=4,
        NONE=16, HIGH_BYTE=17, SP=4,
-       CACHE_BANKS=32,
+       CACHE_BANKS=64,
        SINGLE_BITS=14, SINGLE_SLOTS=1<<SINGLE_BITS,
-       TLB_BITS=11, TLB_SIZE=1<<TLB_BITS, TLB_MASK=TLB_SIZE-1, DIRTY_CAP=TLB_SIZE,
+       TLB_BITS=12, TLB_SIZE=1<<TLB_BITS, TLB_MASK=TLB_SIZE-1, DIRTY_CAP=TLB_SIZE,
        L1_JC_BITS=13, L1_JC_SIZE=1<<L1_JC_BITS, L1_JC_MASK=L1_JC_SIZE-1,
        L2_JC_SET_BITS=14, L2_JC_SETS=1<<L2_JC_SET_BITS, L2_JC_MASK=L2_JC_SETS-1, L2_JC_DIRTY_CAP=L2_JC_SETS,
        LINK_SET_BITS=13, LINK_SETS=1<<LINK_SET_BITS, LINK_MASK=LINK_SETS-1, LINK_WAYS=4,
@@ -2545,7 +2545,7 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
                 m->align_idx=e->len;
                 word(e,0x54000001); // b.ne slow_miss
             }
-            _Static_assert(TLB_BITS==11,"inline TLB ubfx width");
+            _Static_assert(TLB_BITS==12,"inline TLB ubfx width");
             unsigned cur_base=(k>=PUSH && k!=INDIRECT && k!=LEAVE) ? SP :
                               (!i->addr.gs && i->addr.index==NONE && i->addr.base<16) ? i->addr.base : NONE;
             int64_t cur_disp=(k>=PUSH && k!=INDIRECT && k!=LEAVE) ? (i->store ? -(int64_t)w : 0) :
@@ -2591,7 +2591,7 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
                 word(e,0xcb05004b); // sub x11,x2,x5 (persistent cross-block stack write_tlb!)
             } else {
                 if (!reuse) {
-                    word(e,0xd34c5849); // ubfx x9,x2,#12,#11
+                    word(e,0xd34c5c49); // ubfx x9,x2,#12,#12
                     word(e,i->store ? 0x8b0911c9 : 0x8b0911a9); // add x9,x14/x13,x9,lsl #4
                     word(e,0xa940012a); // ldp x10,x0,[x9] (tag, host_page)
                 }
@@ -3698,7 +3698,7 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
                 unsigned done_cs=e->len;
                 word(e,0x14000000); // b done_cs
                 if (!e->overflow) e->words[slow_wtlb]|=(e->len-slow_wtlb)<<5;
-                word(e,0xd34c5849); // ubfx x9,x2,#12,#11
+                word(e,0xd34c5c49); // ubfx x9,x2,#12,#12
                 word(e,0x8b0911c9); // add x9,x14,x9,lsl #4 (write_tlb)
                 word(e,0xa9404129); // ldp x9,x16,[x9]
                 word(e,0xcb09004b); // sub x11,x2,x9
@@ -4021,14 +4021,15 @@ struct X86DBT {
     FastTLB empty_tlb;
     FastL1JC empty_l1;
     FastL2JC empty_l2;
+    _Atomic uint64_t external_flush_banks;
     _Atomic uint8_t external_flush;
     _Atomic size_t page_role_cap_a;
     _Atomic uint32_t role_gen_a;
     uint32_t *page_role;
     uint64_t *code_lines;
-    uint32_t *code_banks;
-    uint32_t *pt_banks;
-    uint32_t *code_pt_banks;
+    uint64_t *code_banks;
+    uint64_t *pt_banks;
+    uint64_t *code_pt_banks;
     uint32_t *code_lines_gen;
     size_t page_role_cap;
     uint32_t role_gen;
@@ -4135,9 +4136,9 @@ static inline void ensure_role_cap(X86DBT *c, size_t ram_size)
     if (pages<=c->page_role_cap) return;
     uint32_t *next=calloc(pages,sizeof(uint32_t));
     uint64_t *lines=calloc(pages,sizeof(uint64_t));
-    uint32_t *cbanks=calloc(pages,sizeof(uint32_t));
-    uint32_t *pbanks=calloc(pages,sizeof(uint32_t));
-    uint32_t *cpbanks=calloc(pages,sizeof(uint32_t));
+    uint64_t *cbanks=calloc(pages,sizeof(uint64_t));
+    uint64_t *pbanks=calloc(pages,sizeof(uint64_t));
+    uint64_t *cpbanks=calloc(pages,sizeof(uint64_t));
     uint32_t *lgen=calloc(pages,sizeof(uint32_t));
     if (!next || !lines || !cbanks || !pbanks || !cpbanks || !lgen) {
         free(next); free(lines); free(cbanks); free(pbanks); free(cpbanks); free(lgen); return;
@@ -4145,9 +4146,9 @@ static inline void ensure_role_cap(X86DBT *c, size_t ram_size)
     if (c->page_role) {
         memcpy(next,c->page_role,c->page_role_cap*sizeof(uint32_t));
         memcpy(lines,c->code_lines,c->page_role_cap*sizeof(uint64_t));
-        memcpy(cbanks,c->code_banks,c->page_role_cap*sizeof(uint32_t));
-        memcpy(pbanks,c->pt_banks,c->page_role_cap*sizeof(uint32_t));
-        memcpy(cpbanks,c->code_pt_banks,c->page_role_cap*sizeof(uint32_t));
+        memcpy(cbanks,c->code_banks,c->page_role_cap*sizeof(uint64_t));
+        memcpy(pbanks,c->pt_banks,c->page_role_cap*sizeof(uint64_t));
+        memcpy(cpbanks,c->code_pt_banks,c->page_role_cap*sizeof(uint64_t));
         memcpy(lgen,c->code_lines_gen,c->page_role_cap*sizeof(uint32_t));
         free(c->page_role);
         free(c->code_lines);
@@ -4182,7 +4183,7 @@ static inline void mark_code_lines(X86DBT *c, uint64_t pfn, unsigned off, unsign
     for (unsigned b=off>>6;b<=end>>6;b++) mask|=UINT64_C(1)<<b;
     c->code_lines[pfn]|=mask;
     unsigned bi=(unsigned)(c->cur-c->banks);
-    if (bi<CACHE_BANKS) c->code_banks[pfn]|=1u<<bi;
+    if (bi<CACHE_BANKS) c->code_banks[pfn]|=UINT64_C(1)<<bi;
 }
 
 static inline PT_NO_SIMD void mark_pt_bank(X86DBT *c, uint64_t pfn, bool for_code)
@@ -4190,31 +4191,32 @@ static inline PT_NO_SIMD void mark_pt_bank(X86DBT *c, uint64_t pfn, bool for_cod
     if (pfn>=c->page_role_cap) return;
     if (c->code_lines_gen[pfn]!=c->role_gen) {
         c->code_lines[pfn]=0;
-        c->code_banks[pfn]=0;
-        c->pt_banks[pfn]=0;
-        c->code_pt_banks[pfn]=0;
-        c->code_lines_gen[pfn]=c->role_gen;
+        atomic_store_explicit((_Atomic uint64_t *)&c->code_banks[pfn],0,memory_order_relaxed);
+        atomic_store_explicit((_Atomic uint64_t *)&c->pt_banks[pfn],0,memory_order_relaxed);
+        atomic_store_explicit((_Atomic uint64_t *)&c->code_pt_banks[pfn],0,memory_order_relaxed);
+        atomic_store_explicit((_Atomic uint32_t *)&c->code_lines_gen[pfn],c->role_gen,memory_order_release);
     }
     unsigned bi=(unsigned)(c->cur-c->banks);
     if (bi<CACHE_BANKS) {
-        c->pt_banks[pfn]|=1u<<bi;
-        if (for_code) c->code_pt_banks[pfn]|=1u<<bi;
+        uint64_t bit=UINT64_C(1)<<bi;
+        atomic_store_explicit((_Atomic uint64_t *)&c->pt_banks[pfn],c->pt_banks[pfn]|bit,memory_order_relaxed);
+        if (for_code) atomic_store_explicit((_Atomic uint64_t *)&c->code_pt_banks[pfn],c->code_pt_banks[pfn]|bit,memory_order_relaxed);
     }
 }
 
-static inline uint32_t get_code_banks(const X86DBT *c, uint64_t pfn)
+static inline uint64_t get_code_banks(const X86DBT *c, uint64_t pfn)
 {
     if (pfn>=c->page_role_cap || c->code_lines_gen[pfn]!=c->role_gen) return 0;
     return c->code_banks[pfn];
 }
 
-static inline uint32_t get_pt_banks(const X86DBT *c, uint64_t pfn)
+static inline uint64_t get_pt_banks(const X86DBT *c, uint64_t pfn)
 {
     if (pfn>=c->page_role_cap || c->code_lines_gen[pfn]!=c->role_gen) return 0;
     return c->pt_banks[pfn];
 }
 
-static inline uint32_t get_code_pt_banks(const X86DBT *c, uint64_t pfn)
+static inline uint64_t get_code_pt_banks(const X86DBT *c, uint64_t pfn)
 {
     if (pfn>=c->page_role_cap || c->code_lines_gen[pfn]!=c->role_gen) return 0;
     return c->code_pt_banks[pfn];
@@ -4245,7 +4247,7 @@ static inline PT_NO_SIMD uint8_t mark_role(X86DBT *c, uint64_t pfn, uint8_t bit)
     uint8_t old=(v>>4)==c->role_gen ? (uint8_t)(v&15u) : 0;
     if ((v>>4)!=c->role_gen || !(old&bit)) {
         uint32_t nv=(c->role_gen<<4)|(uint32_t)(old|bit);
-        atomic_store_explicit((_Atomic uint32_t *)&c->page_role[pfn],nv,memory_order_relaxed);
+        atomic_store_explicit((_Atomic uint32_t *)&c->page_role[pfn],nv,memory_order_release);
     }
     return old;
 }
@@ -4279,8 +4281,8 @@ static inline PT_NO_SIMD bool mark_pt_path(X86DBT *c, const X86Path *path)
     bool conflict=false;
     for (unsigned j=0;j<path->count;j++) {
         uint64_t pfn=path->slots[j]>>12;
-        conflict|=(mark_role(c,pfn,ROLE_PT)&ROLE_WRITABLE)!=0;
         mark_pt_bank(c,pfn,false);
+        conflict|=(mark_role(c,pfn,ROLE_PT)&ROLE_WRITABLE)!=0;
     }
     if (conflict) {
         flush_all_write_tlbs(c);
@@ -4291,26 +4293,28 @@ static inline PT_NO_SIMD bool mark_pt_path(X86DBT *c, const X86Path *path)
 
 static inline void mark_code_and_path(X86DBT *c, uint64_t code_pfn, const X86Path *path)
 {
-    uint8_t old_code=mark_role(c,code_pfn,ROLE_CODE);
-    bool conflict=(old_code&ROLE_WRITABLE)!=0;
-    if (conflict) mark_role(c,code_pfn,ROLE_MIXED);
     if (code_pfn<c->page_role_cap) {
         if (c->code_lines_gen[code_pfn]!=c->role_gen) {
             c->code_lines[code_pfn]=0;
-            c->code_banks[code_pfn]=0;
-            c->pt_banks[code_pfn]=0;
-            c->code_pt_banks[code_pfn]=0;
-            c->code_lines_gen[code_pfn]=c->role_gen;
+            atomic_store_explicit((_Atomic uint64_t *)&c->code_banks[code_pfn],0,memory_order_relaxed);
+            atomic_store_explicit((_Atomic uint64_t *)&c->pt_banks[code_pfn],0,memory_order_relaxed);
+            atomic_store_explicit((_Atomic uint64_t *)&c->code_pt_banks[code_pfn],0,memory_order_relaxed);
+            atomic_store_explicit((_Atomic uint32_t *)&c->code_lines_gen[code_pfn],c->role_gen,memory_order_release);
         }
         unsigned bi=(unsigned)(c->cur-c->banks);
-        if (bi<CACHE_BANKS) c->code_banks[code_pfn]|=1u<<bi;
+        if (bi<CACHE_BANKS)
+            atomic_store_explicit((_Atomic uint64_t *)&c->code_banks[code_pfn],
+                                  c->code_banks[code_pfn]|(UINT64_C(1)<<bi),memory_order_release);
     }
+    uint8_t old_code=mark_role(c,code_pfn,ROLE_CODE);
+    bool conflict=(old_code&ROLE_WRITABLE)!=0;
+    if (conflict) mark_role(c,code_pfn,ROLE_MIXED);
     for (unsigned j=0;j<path->count;j++) {
         uint64_t pfn=path->slots[j]>>12;
-        conflict|=(mark_role(c,pfn,ROLE_PT)&ROLE_WRITABLE)!=0;
         mark_pt_bank(c,pfn,true);
         if (pfn<c->page_role_cap)
             c->code_lines[pfn]|=UINT64_C(1)<<((path->slots[j]&4095)>>6);
+        conflict|=(mark_role(c,pfn,ROLE_PT)&ROLE_WRITABLE)!=0;
     }
     if (conflict) {
         flush_all_write_tlbs(c);
@@ -4825,7 +4829,7 @@ static void init_trampoline(X86DBT *c)
     c->tramp[TRAMP_IDX_MISS]=e.len;
     unsigned idx_call_ram=e.len;
     word(&e,0x36180004); // tbz w4,#3,idx_call_ram
-    word(&e,0xd34c5849); // ubfx x9,x2,#12,#11
+    word(&e,0xd34c5c49); // ubfx x9,x2,#12,#12
     word(&e,0x37000064); // tbnz w4,#0,+12 (write_tlb)
     word(&e,0x8b0911a9); // add x9,x13,x9,lsl #4 (read_tlb)
     word(&e,0x14000002); // b +8
@@ -4859,7 +4863,7 @@ static void init_trampoline(X86DBT *c)
     c->tramp[TRAMP_STACK_MISS]=e.len;
     unsigned stk_call_ram=e.len;
     word(&e,0x36180004); // tbz w4,#3,stk_call_ram
-    word(&e,0xd34c5849); // ubfx x9,x2,#12,#11
+    word(&e,0xd34c5c49); // ubfx x9,x2,#12,#12
     word(&e,0x8b0911c9); // add x9,x14,x9,lsl #4 (write_tlb)
     word(&e,0xa9404129); // ldp x9,x16,[x9] (tag, host)
     word(&e,0xcb09004b); // sub x11,x2,x9
@@ -5015,6 +5019,7 @@ void x86_dbt_flush(X86DBT *c)
     if (!c) return;
     flush_slice_caches(c);
     atomic_store_explicit(&c->external_flush,0,memory_order_relaxed);
+    atomic_store_explicit(&c->external_flush_banks,0,memory_order_relaxed);
 }
 
 void x86_dbt_ram_written(X86DBT *c, uint64_t pa, size_t len)
@@ -5027,13 +5032,25 @@ void x86_dbt_ram_written(X86DBT *c, uint64_t pa, size_t len)
     if (last>=cap) last=cap-1;
     uint32_t gen=atomic_load_explicit(&c->role_gen_a,memory_order_relaxed);
     const _Atomic uint32_t *roles=(const _Atomic uint32_t *)c->page_role;
+    const _Atomic uint32_t *lgen=(const _Atomic uint32_t *)c->code_lines_gen;
+    const _Atomic uint64_t *cb=(const _Atomic uint64_t *)c->code_banks;
+    const _Atomic uint64_t *pb=(const _Atomic uint64_t *)c->pt_banks;
+    const _Atomic uint64_t *cpb=(const _Atomic uint64_t *)c->code_pt_banks;
+    uint64_t fmask=0;
     for (uint64_t p=first;p<=last;p++) {
-        uint32_t v=atomic_load_explicit(&roles[p],memory_order_relaxed);
+        uint32_t v=atomic_load_explicit(&roles[p],memory_order_acquire);
         if ((v>>4)==gen && (v&(ROLE_CODE|ROLE_PT))) {
-            atomic_store_explicit(&c->external_flush,1,memory_order_release);
-            return;
+            if (atomic_load_explicit(&lgen[p],memory_order_acquire)!=gen) {
+                atomic_store_explicit(&c->external_flush,1,memory_order_release);
+                return;
+            }
+            uint64_t m=atomic_load_explicit(&cb[p],memory_order_relaxed) |
+                       atomic_load_explicit(&pb[p],memory_order_relaxed) |
+                       atomic_load_explicit(&cpb[p],memory_order_relaxed);
+            fmask|=m;
         }
     }
+    if (fmask) atomic_fetch_or_explicit(&c->external_flush_banks,fmask,memory_order_release);
 }
 
 X86DBTStats x86_dbt_stats(const X86DBT *c) { return c->stats; }
@@ -5298,7 +5315,7 @@ static unsigned byte_run(Emit *e,const Ins *ins,unsigned start,unsigned count)
     }
     if (bytes<3) return 0;
     effective(e,a);
-    word(e,0xd34c5849); // ubfx x9,x2,#12,#11
+    word(e,0xd34c5c49); // ubfx x9,x2,#12,#12
     word(e,0x8b0911a9); // add x9,x13,x9,lsl #4 (read_tlb in x13)
     word(e,0xa940012a); // ldp x10,x0,[x9]
     word(e,0xcb0a004b); // sub x11,x2,x10
@@ -5507,7 +5524,7 @@ static unsigned mem_run(Emit *e, const Ins *ins, unsigned start, unsigned end_li
     if (use_stack_tlb) {
         word(e,0xcb05004b); // sub x11,x2,x5
     } else {
-        word(e,0xd34c5849); // ubfx x9,x2,#12,#11
+        word(e,0xd34c5c49); // ubfx x9,x2,#12,#12
         word(e,dir_store ? 0x8b0911c9 : 0x8b0911a9); // add x9,x14/x13,x9,lsl #4
         word(e,0xa940012a); // ldp x10,x0,[x9]
         word(e,0xcb0a004b); // sub x11,x2,x10
@@ -5882,7 +5899,7 @@ retry_emit:
             else mov(&e,3,2);
             // Check dst (EDI/RDI = x28) in write_tlb (x14) within single 4 KiB page!
             word(&e,wide ? 0xaa1c03e0u : 0x2a1c03e0u); // mov x/w0,x/w28
-            word(&e,0xd34c5809); // ubfx x9,x0,#12,#11
+            word(&e,0xd34c5c09); // ubfx x9,x0,#12,#12
             word(&e,0x8b0911c9); // add x9,x14,x9,lsl #4
             word(&e,0xa9402d2a); // ldp x10,x11,[x9] (tag, host)
             word(&e,0xcb0a000a); // sub x10,x0,x10
@@ -5897,7 +5914,7 @@ retry_emit:
             if (is_copy) {
                 // Check src (ESI/RSI = x27) in read_tlb (x13) within single 4 KiB page!
                 word(&e,wide ? 0xaa1b03e1u : 0x2a1b03e1u); // mov x/w1,x/w27
-                word(&e,0xd34c5829); // ubfx x9,x1,#12,#11
+                word(&e,0xd34c5c29); // ubfx x9,x1,#12,#12
                 word(&e,0x8b0911a9); // add x9,x13,x9,lsl #4
                 word(&e,0xa9402d2a); // ldp x10,x11,[x9]
                 word(&e,0xcb0a002a); // sub x10,x1,x10
@@ -6433,7 +6450,15 @@ static unsigned run_blocks(X86DBT *c, X86Memory *mem, X86System *s, unsigned bud
     if (c->coherent && !recovery) {
         if (atomic_load_explicit(&c->external_flush,memory_order_acquire)) {
             atomic_store_explicit(&c->external_flush,0,memory_order_relaxed);
+            atomic_store_explicit(&c->external_flush_banks,0,memory_order_relaxed);
             flush_slice_caches(c);
+        } else {
+            uint64_t fmask=atomic_exchange_explicit(&c->external_flush_banks,0,memory_order_acq_rel);
+            while (fmask) {
+                unsigned bi=(unsigned)__builtin_ctzll(fmask);
+                fmask&=fmask-1;
+                if (bi<CACHE_BANKS) bank_clear(&c->banks[bi]);
+            }
         }
         if (paging) {
             uint32_t mxcsr_ctl=s->mxcsr&0xffc0u;
@@ -6534,7 +6559,8 @@ static unsigned run_blocks(X86DBT *c, X86Memory *mem, X86System *s, unsigned bud
             if (!recovery && paging) {
                 RecentEntry re=bk->recent[slot];
                 Block *cand=re.gen==bk->recent_gen ? re.b : NULL;
-                if (cand && cand->pc==pc && ((cand->flags&BF_WIDE)!=0)==!compat && cand->count) {
+                if (cand && cand->pc==pc && ((cand->flags&BF_WIDE)!=0)==!compat && cand->count &&
+                    bk->valid_tag && cand->valid_gen==bk->valid_tag) {
                     b=cand;
                     has_path=true;
                     cross_ok=true;
@@ -6876,12 +6902,31 @@ exec_block:
                     if (ok) {
                         s->frame.rip=next_rip;
                         ran++;
+                        bool cur_flushed=false;
                         if (atomic_load_explicit(&c->external_flush,memory_order_acquire)) {
                             atomic_store_explicit(&c->external_flush,0,memory_order_relaxed);
+                            atomic_store_explicit(&c->external_flush_banks,0,memory_order_relaxed);
                             flush_slice_caches(c);
                             page=NULL;
                             step_count=0;
+                            cur_flushed=true;
+                        } else {
+                            uint64_t fmask=atomic_exchange_explicit(&c->external_flush_banks,0,memory_order_acq_rel);
+                            if (fmask) {
+                                unsigned cur_bi=(unsigned)(bk-c->banks);
+                                if (fmask&(UINT64_C(1)<<cur_bi)) {
+                                    page=NULL;
+                                    step_count=0;
+                                    cur_flushed=true;
+                                }
+                                while (fmask) {
+                                    unsigned bi=(unsigned)__builtin_ctzll(fmask);
+                                    fmask&=fmask-1;
+                                    if (bi<CACHE_BANKS) bank_clear(&c->banks[bi]);
+                                }
+                            }
                         }
+                        if (cur_flushed) break;
                         if ((c->coherent || ran>1) && (!ds || is_vram) && (prev_hpet || !s->hpet_accesses) &&
                             (!s->bus || !s->bus->levels || s->pending || s->in_service)) continue;
                         break;
@@ -6957,7 +7002,7 @@ exec_block:
                 if (!(get_code_lines(c,slice.sens_pfn)&wmask)) {
                     mark_role(c,slice.sens_pfn,ROLE_MIXED);
                 } else {
-                    uint32_t bmask=get_code_banks(c,slice.sens_pfn);
+                    uint64_t bmask=get_code_banks(c,slice.sens_pfn);
                     if (bmask) {
                         if (c->bank_tag_gen>=UINT32_MAX-CACHE_BANKS-1) {
                             for (unsigned s0=0;s0<SETS;s0++)
@@ -6965,7 +7010,7 @@ exec_block:
                             c->bank_tag_gen=1;
                         }
                         for (unsigned bi=0;bi<CACHE_BANKS;bi++) {
-                            if (!(bmask&(1u<<bi))) continue;
+                            if (!(bmask&(UINT64_C(1)<<bi))) continue;
                             CacheBank *cb=&c->banks[bi];
                             recent_flush(cb);
                             fetch_flush(cb);
@@ -6974,7 +7019,7 @@ exec_block:
                             cb->jc_has_math=cb->jc_has_simd=false;
                             if (cb->valid) cb->valid_tag=++c->bank_tag_gen;
                         }
-                        if (bmask&(1u<<(unsigned)(bk-c->banks))) {
+                        if (bmask&(UINT64_C(1)<<(unsigned)(bk-c->banks))) {
                             page=NULL;
                             step_count=0;
                         }
@@ -6989,8 +7034,8 @@ exec_block:
                         clear_role_bit(c,slice.sens_pfn,ROLE_CODE);
                 }
             } else {
-                uint32_t dmask=get_pt_banks(c,slice.sens_pfn);
-                uint32_t cmask=get_code_pt_banks(c,slice.sens_pfn) | get_code_banks(c,slice.sens_pfn);
+                uint64_t dmask=get_pt_banks(c,slice.sens_pfn);
+                uint64_t cmask=get_code_pt_banks(c,slice.sens_pfn) | get_code_banks(c,slice.sens_pfn);
                 bool wtlb_only=false;
                 if ((slice.sens_role&ROLE_PT) && !(slice.sens_role&ROLE_CODE)) {
                     unsigned b0=slice.sens_off>>6, b1=(slice.sens_off+slice.sens_len-1)>>6;
@@ -7018,7 +7063,7 @@ exec_block:
                     } else {
                     }
                 }
-                uint32_t bmask=dmask | cmask;
+                uint64_t bmask=dmask | cmask;
                 if (bmask) {
                     unsigned cur_bi=(unsigned)(bk-c->banks);
                     if (cmask && c->bank_tag_gen>=UINT32_MAX-CACHE_BANKS-1) {
@@ -7027,7 +7072,7 @@ exec_block:
                         c->bank_tag_gen=1;
                     }
                     for (unsigned bi=0;bi<CACHE_BANKS;bi++) {
-                        uint32_t bit=1u<<bi;
+                        uint64_t bit=UINT64_C(1)<<bi;
                         if (!(bmask&bit)) continue;
                         CacheBank *cb=&c->banks[bi];
                         if (cmask&bit) {
