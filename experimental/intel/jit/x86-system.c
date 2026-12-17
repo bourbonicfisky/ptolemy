@@ -1864,31 +1864,59 @@ static PT_NO_SIMD bool extended_single(const uint8_t *x, unsigned rc, uint32_t *
     return true;
 }
 
-// Normal finite extended operands, full precision and nearest-even rounding.
-static bool extended_product(uint8_t *x, const uint8_t *y, bool divide)
+// Normal finite extended multiply, full precision and nearest-even rounding.
+static PT_NO_SIMD bool extended_mul(uint8_t *x, const uint8_t *y)
 {
     uint64_t a,b;
     uint16_t ax,bx;
     memcpy(&a,x,8); memcpy(&b,y,8);
     memcpy(&ax,x+8,2); memcpy(&bx,y+8,2);
     int ea = ax&32767, eb = bx&32767;
-    if (ea==32767 || eb==32767 || (divide && !b)) return false;
+    if (ea==32767 || eb==32767) return false;
     uint16_t result = (ax^bx)&32768;
     uint64_t rounded = 0;
     if (a && b) {
         if (!(a>>63) || !(b>>63)) return false;
-        int exp;
-        __uint128_t value, divisor;
-        if (divide) {
-            exp = ea-eb+16383-(a<b);
-            value = (__uint128_t)a << (63+(a<b));
-            divisor = b;
+        __uint128_t value = (__uint128_t)a*b;
+        uint64_t hi = (uint64_t)(value>>64), lo = (uint64_t)value;
+        unsigned high = (unsigned)(hi>>63);
+        int exp = ea+eb-16383+(int)high;
+        if (high) {
+            rounded = hi;
+            if (lo>(UINT64_C(1)<<63) || (lo==(UINT64_C(1)<<63) && (rounded&1))) {
+                if (!++rounded) { rounded = UINT64_C(1)<<63; exp++; }
+            }
         } else {
-            value = (__uint128_t)a*b;
-            unsigned high = value>>127;
-            exp = ea+eb-16383+high;
-            divisor = (__uint128_t)1 << (63+high);
+            rounded = (hi<<1) | (lo>>63);
+            uint64_t rem = lo & ((UINT64_C(1)<<63)-1);
+            if (rem>(UINT64_C(1)<<62) || (rem==(UINT64_C(1)<<62) && (rounded&1))) {
+                if (!++rounded) { rounded = UINT64_C(1)<<63; exp++; }
+            }
         }
+        if (exp<=0 || exp>=32767) return false;
+        result |= (uint16_t)exp;
+    }
+    memcpy(x,&rounded,8); memcpy(x+8,&result,2);
+    return true;
+}
+
+// Normal finite extended operands, full precision and nearest-even rounding.
+static bool extended_product(uint8_t *x, const uint8_t *y, bool divide)
+{
+    if (!divide) return extended_mul(x,y);
+    uint64_t a,b;
+    uint16_t ax,bx;
+    memcpy(&a,x,8); memcpy(&b,y,8);
+    memcpy(&ax,x+8,2); memcpy(&bx,y+8,2);
+    int ea = ax&32767, eb = bx&32767;
+    if (ea==32767 || eb==32767 || !b) return false;
+    uint16_t result = (ax^bx)&32768;
+    uint64_t rounded = 0;
+    if (a && b) {
+        if (!(a>>63) || !(b>>63)) return false;
+        int exp = ea-eb+16383-(a<b);
+        __uint128_t value = (__uint128_t)a << (63+(a<b));
+        __uint128_t divisor = b;
         rounded = value/divisor;
         __uint128_t twice = 2*(value%divisor);
         if (twice>divisor || (twice==divisor && (rounded&1))) {
@@ -1903,7 +1931,7 @@ static bool extended_product(uint8_t *x, const uint8_t *y, bool divide)
 
 // Add normal extended values with guard, round and sticky bits. The
 // precondition at the call site is round-to-nearest, extended precision.
-static bool extended_sum(uint8_t *dst, const uint8_t *rhs, bool subtract)
+static PT_NO_SIMD bool extended_sum(uint8_t *dst, const uint8_t *rhs, bool subtract)
 {
     uint64_t x,y;
     uint16_t sx,sy;
@@ -1926,7 +1954,12 @@ static bool extended_sum(uint8_t *dst, const uint8_t *rhs, bool subtract)
     uint16_t exponent=sx&sy&32768;
     if (z) {
         if (z>>67) { z=(z>>1)|(z&1); a++; }
-        while (!(z>>66)) { z<<=1; a--; }
+        else if (!(z>>66)) {
+            uint64_t zhi=(uint64_t)(z>>64);
+            unsigned lz=zhi ? (zhi&2 ? 1u : 2u) : 3u+(unsigned)__builtin_clzll((uint64_t)z);
+            z<<=lz;
+            a-=(int)lz;
+        }
         sig=z>>3;
         if ((z&7)>4 || ((z&7)==4 && (sig&1))) {
             if (!++sig) { sig=UINT64_C(1)<<63; a++; }
@@ -2019,6 +2052,43 @@ PT_NO_SIMD bool x86_stack_transfer(X86System *s, uint8_t *ram, unsigned width, u
         top=(top+1)&7;
     }
     s->fsw=(s->fsw&~0x3800)|(top<<11);
+    return true;
+}
+
+// Fast FADD, FMUL, FSUB, FSUBR on register or already validated float32/float64 RAM.
+// Pure integer PT_NO_SIMD: leaves CPU state untouched on any exception/fallback.
+PT_NO_SIMD bool x86_stack_arith(X86System *s, const uint8_t *ram, unsigned encoding)
+{
+    if (!s->fpu_initialized || (s->cr0&12) || (s->fcw&0xf00)!=0x300) return false;
+    unsigned op=encoding>>8, m=encoding&255;
+    unsigned top=(s->fsw>>11)&7, field=(m>>3)&7;
+    if (!(s->ftw&(1u<<top))) return false;
+    bool mem=ram!=NULL;
+    unsigned idx=(top+(m&7))&7;
+    bool dest_i=!mem && op!=0xd8;
+    uint8_t *dst=s->st[dest_i ? idx : top], other[10];
+    if (!mem) {
+        if (!(s->ftw&(1u<<idx))) return false;
+        memcpy(other,s->st[dest_i ? top : idx],10);
+    } else if (op==0xdc) {
+        uint64_t bits;
+        memcpy(&bits,ram,8);
+        extended_from_double(other,bits);
+    } else {
+        uint32_t bits;
+        memcpy(&bits,ram,4);
+        extended_from_single(other,bits);
+    }
+    bool reverse=field>=4 && ((field&1)^dest_i);
+    uint8_t *x=reverse ? other : dst, *y=reverse ? dst : other;
+    if (field==1) {
+        if (!extended_mul(x,y)) return false;
+    } else if (!extended_sum(x,y,field!=0)) return false;
+    if (reverse) memcpy(dst,other,10);
+    if (op==0xde) {
+        s->ftw &= ~(1u<<top);
+        s->fsw=(s->fsw&~0x3800)|(((top+1)&7)<<11);
+    }
     return true;
 }
 

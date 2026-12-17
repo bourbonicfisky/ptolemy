@@ -716,16 +716,38 @@ int main(int argc, char **argv)
                     printf("Display %x=%x\n",regs[j],v);
                 }
                 const char *path=getenv("PT_XNU_CAPTURE");
-                if (path && snow_scan(g,mem.ram+X86_VIDEO_BASE)) {
-                    int fd=open(path,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600);
-                    if (fd>=0) {
-                        printf("Captured %ux%u pitch=%u\n",g->scan_width,g->scan_height,g->scan_pitch);
-                        size_t size=g->scan_width*g->scan_height*4;
-                        if (write(fd,mem.ram+X86_VIDEO_BASE,size)!=(ssize_t)size)
-                            perror("write frame");
-                        close(fd);
+                if (path) {
+                    const uint8_t *capture_src=NULL;
+                    uint32_t capture_w=0, capture_h=0, capture_pitch=0;
+#if defined(PT_NATIVE_PROBE) && defined(PT_XNU_PROFILE)
+                    if (halo_returned_fullscreen && halo_saved_frame) {
+                        capture_src=halo_saved_frame;
+                        capture_w=halo_saved_width;
+                        capture_h=halo_saved_height;
+                        capture_pitch=halo_saved_pitch;
+                    } else
+#endif
+                    if (snow_scan(g,mem.ram+X86_VIDEO_BASE)) {
+                        capture_src=mem.ram+X86_VIDEO_BASE;
+                        capture_w=g->scan_width;
+                        capture_h=g->scan_height;
+                        capture_pitch=g->scan_pitch;
+                    }
+                    if (capture_src) {
+                        int fd=open(path,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600);
+                        if (fd>=0) {
+                            printf("Captured %ux%u pitch=%u\n",capture_w,capture_h,capture_pitch);
+                            size_t size=(size_t)capture_w*capture_h*4;
+                            if (write(fd,capture_src,size)!=(ssize_t)size)
+                                perror("write frame");
+                            close(fd);
+                        }
                     }
                 }
+#if defined(PT_NATIVE_PROBE) && defined(PT_XNU_PROFILE)
+                free(halo_saved_frame);
+                halo_saved_frame=NULL;
+#endif
             }
 #endif
             uint64_t draws=0;

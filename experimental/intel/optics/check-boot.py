@@ -184,9 +184,14 @@ def check_native_halo(log, pixels):
     if re.search(r'^(FAIL |Budget exhausted|Stop after |Guest panic|Halo exited)', log, re.M):
         raise ValueError('Guest launch failed')
     tail = log[pos:]
-    for reg, value in [('6120', '340'), ('6134', '320'), ('6138', '258'), ('22c', '68')]:
-        if re.findall(r'^Display ' + reg + r'=(.*)$', tail, re.M) != [value]:
-            raise ValueError('Unexpected fullscreen geometry')
+    returned = 'Halo returned from fullscreen after timedemo completion\n' in log[:pos]
+    fullscreen_regs = [('6120', '340'), ('6134', '320'), ('6138', '258'), ('22c', '68')]
+    desktop_regs = [('6120', '640'), ('6134', '640'), ('6138', '384'), ('22c', 'c8')]
+    got_regs = [(reg, re.findall(r'^Display ' + reg + r'=(.*)$', tail, re.M)) for reg, _ in fullscreen_regs]
+    fs_ok = all(vals == [want] for (_, vals), (_, want) in zip(got_regs, fullscreen_regs))
+    desk_ok = returned and all(vals == [want] for (_, vals), (_, want) in zip(got_regs, desktop_regs))
+    if not (fs_ok or desk_ok):
+        raise ValueError('Unexpected fullscreen geometry')
     if re.findall(r'^Captured (.*)$', tail, re.M) != ['800x600 pitch=832'] or len(pixels) != 800*600*4:
         raise ValueError('Expected a tightly packed 800x600 capture')
     # Ignore alpha and the border. A stale solid blue or black frame is not evidence of rendering.

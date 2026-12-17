@@ -6,6 +6,7 @@
 
 #ifdef PT_NATIVE_PROBE
 static uint32_t halo_pid;
+static bool halo_crash_seen;
 #endif
 
 // Optional, read-only observation for xnu-1456.1.25 x86_64. A spawn
@@ -20,6 +21,7 @@ static inline bool xnu_desktop_processes(X86Memory *mem, uint64_t head,
     static const char *const targets[]={"loginwindow","WindowServer","Finder","Dock","SystemUIServer"};
 #ifdef PT_NATIVE_PROBE
     uint32_t game=0;
+    bool crash=false;
 #endif
     static uint32_t prev[5];
     uint32_t pids[5]={0};
@@ -31,6 +33,7 @@ static inline bool xnu_desktop_processes(X86Memory *mem, uint64_t head,
         if (!x86_peek(mem,proc+0x2bc,name,16,false)) return false;
 #ifdef PT_NATIVE_PROBE
         if (!strcmp(name,"Halo") && !x86_peek(mem,proc+0x10,&game,4,false)) return false;
+        if (!strcmp(name,"ReportCrash")) crash=true;
 #endif
         for (unsigned j=0;j<5;j++) {
             if (!strcmp(name,targets[j]) && !x86_peek(mem,proc+0x10,&pids[j],4,false)) return false;
@@ -45,6 +48,7 @@ static inline bool xnu_desktop_processes(X86Memory *mem, uint64_t head,
     }
 #ifdef PT_NATIVE_PROBE
     halo_pid=game;
+    halo_crash_seen=crash;
 #endif
     return pids[0] && pids[1] && pids[2] && pids[3] && pids[4];
 }

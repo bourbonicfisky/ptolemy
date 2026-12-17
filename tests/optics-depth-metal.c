@@ -96,6 +96,25 @@ int main(void) {
         assert(!pt_radeon_mmio(d, 0x4f24, tiled, 4, 1));
         draw(x, d, C0, Z0, 0.1f, 1, 0, 1);
         assert(pixel(x, d, C0) == 0xffff00ffu);
+        /* Low bits [1:0] of ZB_DEPTHPITCH are not part of the depth buffer's memory layout (RV530 drivers toggle them
+         * between passes on the same ZB); EQUAL passes must still see the same Metal depth storage. */
+        uint8_t rv530_p0[4] = {N, 0, 3, 0}, rv530_p1[4] = {N | 1, 0, 3, 0}, rv530_p3[4] = {N | 3, 0, 3, 0};
+        assert(!pt_radeon_mmio(d, 0x4f24, rv530_p0, 4, 1));
+        assert(!m->clear(x, d, Z0, 2));
+        dr.depth_compare = 3; /* LEQUAL */
+        dr.depth_write = 1;
+        draw(x, d, C0, Z0, 0.25f, 1, 0, 0);
+        assert(pixel(x, d, C0) == 0xffff0000u);
+        assert(!pt_radeon_mmio(d, 0x4f24, rv530_p1, 4, 1));
+        dr.depth_compare = 2; /* EQUAL */
+        dr.depth_write = 0;
+        draw(x, d, C0, Z0, 0.25f, 0, 1, 0);
+        assert(pixel(x, d, C0) == 0xff00ff00u);
+        assert(!pt_radeon_mmio(d, 0x4f24, rv530_p3, 4, 1));
+        draw(x, d, C0, Z0, 0.25f, 0, 0, 1);
+        assert(pixel(x, d, C0) == 0xff0000ffu);
+        dr.depth_compare = LESS;
+        dr.depth_write = 1;
         /* A 2-sample drawable with a macro and micro tiled ZB (Leopard's Chess): a CPU read of the ZB area sees sample 0
          * of the multisampled depth in the R300 2-sample layout (frontend_metal.mm msaa2_offset), in both samples. */
         enum {

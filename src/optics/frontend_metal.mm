@@ -1683,10 +1683,13 @@ struct Exec {
     /* The depth/stencil storage for a draw's ZB_DEPTHOFFSET: found (grown if the draw reaches further) or made, with
      * its pending fast clear applied. */
     Depth *depth_for(const OpticsDraw *d, uint32_t W, uint32_t H, const char **why, int *code) {
-        uint32_t pitch = optics_frontend_register(dev, 0x4f24) & 0x3ffc; /* ZB_DEPTHPITCH */
+        uint32_t zbp = optics_frontend_register(dev, 0x4f24); /* ZB_DEPTHPITCH */
+        uint32_t pitch = zbp & 0x3ffc;
         static const int capacity = env("OPTICS_DEPTH_CAPACITY", 0) != 0;
-        uint32_t layout = optics_frontend_register(dev, 0x4f24);
-        bool linear_io = depth_io() == 2 && optics_depth_bytes(d->depth_clear_format & 15) && !(layout & 0x1f0000);
+        /* Memory layout bits only: macro-tile (16), micro-tile (18:17), endian (20:19).
+         * Low bits [1:0] are toggled per pass by RV530 drivers on the same depth buffer. */
+        uint32_t layout = zbp & 0x1f0000u;
+        bool linear_io = depth_io() == 2 && optics_depth_bytes(d->depth_clear_format & 15) && !layout;
         for (size_t i = 0; depth_io() == 2 && i < depths.size();)
             if (depths[i].zb == d->zb_offset &&
                 (depths[i].layout != layout || depths[i].format != (d->depth_clear_format & 15) ||

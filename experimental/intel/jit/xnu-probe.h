@@ -52,10 +52,64 @@ typedef struct {
     uint64_t deadline;
 #ifdef PT_XNU_PROFILE
     unsigned measure_seconds;
-    uint64_t start_ns, next_ns, frames, draws, steps, blocks;
+    uint64_t start_ns, next_ns, last_sample_ns, frames, draws, steps, blocks;
     uint64_t start_ticks, flips, copies, targets, vblank_reads, vblank_acks, waits;
+    bool crash_seen;
 #endif
 } Probe;
+
+#ifdef PT_XNU_PROFILE
+static uint8_t *halo_saved_frame;
+static uint32_t halo_saved_width, halo_saved_height, halo_saved_pitch;
+static bool halo_returned_fullscreen;
+
+static bool probe_frame_nonblank(const uint8_t *frame)
+{
+    uint32_t seen[32];
+    unsigned count=0;
+    for (unsigned y=32;y<568 && count<32;y+=16) {
+        for (unsigned x=32;x<768 && count<32;x+=16) {
+            const uint8_t *px=frame+4*(800*y+x);
+            uint32_t rgb=(uint32_t)px[0]|((uint32_t)px[1]<<8)|((uint32_t)px[2]<<16);
+            unsigned k=0;
+            while (k<count && seen[k]!=rgb) k++;
+            if (k==count) seen[count++]=rgb;
+        }
+    }
+    return count>=32;
+}
+
+static void probe_save_fullscreen(SnowBoard *b, const uint8_t *frame)
+{
+    if (b->gpu.scan_width!=800 || b->gpu.scan_height!=600) return;
+    if (!probe_frame_nonblank(frame)) return;
+    if (!halo_saved_frame) halo_saved_frame=malloc(800u*600u*4u);
+    if (!halo_saved_frame) return;
+    memcpy(halo_saved_frame,frame,800u*600u*4u);
+    halo_saved_width=b->gpu.scan_width;
+    halo_saved_height=b->gpu.scan_height;
+    halo_saved_pitch=b->gpu.scan_pitch;
+}
+
+static void probe_emit_window(Probe *p, uint64_t now, uint64_t ticks,
+                              const OpticsFrontendStats *gpu,
+                              const X86DBTStats *cpu, uint64_t steps)
+{
+    uint64_t elapsed=now-p->start_ns;
+    printf("halo-window us=%" PRIu64 " frames=%" PRIu64 " draws=%" PRIu64
+           " steps=%" PRIu64 " blocks=%" PRIu64 "\n",
+           elapsed/1000,gpu->frames-p->frames,gpu->draws-p->draws,
+           steps-p->steps,cpu->blocks-p->blocks);
+    // Guest ticks can jump ahead during idle. Keep host time independent.
+    printf("halo-clock us=%" PRIu64 " ticks=%" PRIu64 " flips=%" PRIu64
+           " copies=%" PRIu64 " targets=%" PRIu64 " reads=%" PRIu64
+           " acks=%" PRIu64 " waits=%" PRIu64 "\n",
+           elapsed/1000,ticks-p->start_ticks,gpu->flips-p->flips,gpu->screen_copies-p->copies,
+           gpu->target_changes-p->targets,gpu->vblank_reads-p->vblank_reads,
+           gpu->vblank_acks-p->vblank_acks,gpu->wait_untils-p->waits);
+    p->last_sample_ns=now;
+}
+#endif
 
 // With stock wallpaper, the Apple menu covers this dark patch in the
 // upper left. Wait for a visible transition in each direction.
@@ -126,8 +180,25 @@ static int probe_timedemo(Probe *p, SnowBoard *b, uint64_t ticks, const uint8_t 
 static int probe_window(Probe *p, SnowBoard *b, uint64_t ticks, uint8_t *frame,
                         uint64_t steps, X86DBT *dbt)
 {
+    if (halo_crash_seen) p->crash_seen=true;
     if (b->gpu.scan_width!=800 || b->gpu.scan_height!=600 ||
         b->audio.audible-p->baseline<44100 || halo_pid!=p->pid) {
+        if (p->next_ns && b->audio.audible-p->baseline>=44100 &&
+            !p->crash_seen && ticks-p->start_ticks>=50000000000ull &&
+            halo_saved_frame) {
+            OpticsFrontendStats gpu={0};
+            optics_frontend_stats(b->gpu.card,&gpu);
+            if (gpu.frames>p->frames && gpu.draws>p->draws) {
+                uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                if (now>p->last_sample_ns) {
+                    X86DBTStats cpu=x86_dbt_stats(dbt);
+                    probe_emit_window(p,now,ticks,&gpu,&cpu,steps);
+                }
+                halo_returned_fullscreen=true;
+                puts("Halo returned from fullscreen after timedemo completion");
+                return probe_timedemo(p,b,ticks,frame);
+            }
+        }
         puts("FAIL Halo measurement requires fullscreen and audio");
         return 2;
     }
@@ -150,18 +221,9 @@ static int probe_window(Probe *p, SnowBoard *b, uint64_t ticks, uint8_t *frame,
         p->vblank_acks=gpu.vblank_acks;
         p->waits=gpu.wait_untils;
     }
+    probe_emit_window(p,now,ticks,&gpu,&cpu,steps);
+    if (gpu.frames>p->frames) probe_save_fullscreen(b,frame);
     uint64_t elapsed=now-p->start_ns;
-    printf("halo-window us=%" PRIu64 " frames=%" PRIu64 " draws=%" PRIu64
-           " steps=%" PRIu64 " blocks=%" PRIu64 "\n",
-           elapsed/1000,gpu.frames-p->frames,gpu.draws-p->draws,
-           steps-p->steps,cpu.blocks-p->blocks);
-    // Guest ticks can jump ahead during idle. Keep host time independent.
-    printf("halo-clock us=%" PRIu64 " ticks=%" PRIu64 " flips=%" PRIu64
-           " copies=%" PRIu64 " targets=%" PRIu64 " reads=%" PRIu64
-           " acks=%" PRIu64 " waits=%" PRIu64 "\n",
-           elapsed/1000,ticks-p->start_ticks,gpu.flips-p->flips,gpu.screen_copies-p->copies,
-           gpu.target_changes-p->targets,gpu.vblank_reads-p->vblank_reads,
-           gpu.vblank_acks-p->vblank_acks,gpu.wait_untils-p->waits);
     p->next_ns=p->start_ns+(elapsed/1000000000ull+1)*1000000000ull;
     if (elapsed<p->measure_seconds*1000000000ull) return 0;
     if (gpu.frames==p->frames || gpu.draws==p->draws) {
@@ -223,10 +285,6 @@ static int probe_tick(Probe *p,SnowBoard *b,uint64_t ticks,uint8_t *frame,
                 p->deadline=ticks+20000000000ull;
                 printf("Guest process Halo pid=%u\n",p->pid);
             }
-            if (p->pid && halo_pid!=p->pid) {
-                puts("Halo exited during startup");
-                return 2;
-            }
             if (p->timedemo && p->stage==2) {
                 bool ready=b->audio.audible-p->baseline>=44100 &&
                            b->gpu.scan_width==800 && b->gpu.scan_height==600;
@@ -235,6 +293,10 @@ static int probe_tick(Probe *p,SnowBoard *b,uint64_t ticks,uint8_t *frame,
                     return probe_window(p,b,ticks,frame,steps,dbt);
 #endif
                 if (ready) return probe_timedemo(p,b,ticks,frame);
+            }
+            if (p->pid && halo_pid!=p->pid) {
+                puts("Halo exited during startup");
+                return 2;
             }
             if (p->pid && ticks>=p->deadline) {
                 if (p->timedemo) return probe_timedemo(p,b,ticks,frame);

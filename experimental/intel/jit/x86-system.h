@@ -105,6 +105,7 @@ int x86_block_events(X86System *,X86Memory *);
 bool x86_block_fp(X86System *, X86Memory *, uint64_t, unsigned, X86Step *failure);
 bool x86_block_x87(X86System *, X86Memory *, uint64_t, unsigned, X86Step *failure);
 bool x86_stack_transfer(X86System *, uint8_t *ram, unsigned width, unsigned action);
+bool x86_stack_arith(X86System *, const uint8_t *ram, unsigned encoding);
 // Decoded system instructions. End the slice on a successful transition.
 bool x86_block_segment(X86System *, X86Memory *, uint64_t source, unsigned which, bool memory);
 bool x86_block_iret(X86System *, X86Memory *);

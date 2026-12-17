@@ -36,15 +36,16 @@ enum { MAX_INS=32, MAX_BYTES=128, MAX_WORDS=2048, SETS=65536, WAYS=4,
        ROLE_CODE=1, ROLE_PT=2, ROLE_WRITABLE=4, ROLE_MIXED=8,
        HEAT_MASK=3, HEAT_STORE=0x80,
        TRAMP_ENTER=0, TRAMP_DISPATCH=1, TRAMP_EXIT=2, TRAMP_FLAGS=3, TRAMP_SYNC=4,
-       TRAMP_RAM=5, TRAMP_IDX_MISS=6, TRAMP_STACK_MISS=7, TRAMP_FAIL=8, TRAMP_NOSIMD=9, TRAMP_COUNT=10 };
+       TRAMP_RAM=5, TRAMP_IDX_MISS=6, TRAMP_STACK_MISS=7, TRAMP_FAIL=8, TRAMP_NOSIMD=9,
+       TRAMP_BUDGET=10, TRAMP_COUNT=11 };
 #ifdef PT_DBT_TEST_ROLLOVER
 enum { ARENA_WORDS=MAX_WORDS, SCRATCH_END=0 };
 #else
-enum { ARENA_WORDS=32<<20, SCRATCH_END=4<<20 };
+enum { ARENA_WORDS=32<<20, SCRATCH_END=2<<20 };
 #endif
 typedef enum {
     ADD, OR, ADC, SBB, AND, SUB, XOR, CMP, TEST, INC, DEC, SHL, SHR, SAR,
-    ROL, ROR, IMUL, MUL_PAIR, IMUL_PAIR, NEG, INVERT, BSWAP, BSF, BSR, DIV32, IDIV32, VECTOR, MOV, EXTEND, LEA, CMOV, SET, CMPXCHG, XADD, FENCE, RDTSC, SHRD, SHLD, NOP, DIV_WIDE, BIT, PROBE_READ, CMP_PAIR, PUSH_MEMORY, PORT_IO, FP_HELPER, X87_REG, X87_OP, X87_TRANSFER, XCHG, DESCRIPTOR, SEG_READ, CLTS, SIGN_PAIR, SEG_LOAD, TABLE_LOAD, FX_MEMORY, MSR, CPU_ID, MONITOR_WAIT, INVALIDATE_CACHE, CONTROL_WRITE, CONTROL_READ, SWAP_GS, CLEAR_FLAG, ENABLE_IRQ, PUSH, PUSHFLAGS, POPFLAGS, POP, LEAVE, CALL, RET, JMP, JCC, INDIRECT, SOFTWARE_INT, SYSCALL64, SYSRET64, SYSENTER32, SYSEXIT32, IRET64, FAR_RETURN, COPY, FILL, CMPS, SCAS
+    ROL, ROR, IMUL, MUL_PAIR, IMUL_PAIR, NEG, INVERT, BSWAP, BSF, BSR, DIV32, IDIV32, VECTOR, MOV, EXTEND, LEA, CMOV, SET, CMPXCHG, XADD, FENCE, RDTSC, SHRD, SHLD, NOP, DIV_WIDE, BIT, PROBE_READ, CMP_PAIR, PUSH_MEMORY, PORT_IO, FP_HELPER, X87_REG, X87_OP, X87_TRANSFER, X87_ARITH, XCHG, DESCRIPTOR, SEG_READ, CLTS, SIGN_PAIR, SEG_LOAD, TABLE_LOAD, FX_MEMORY, MSR, CPU_ID, MONITOR_WAIT, INVALIDATE_CACHE, CONTROL_WRITE, CONTROL_READ, SWAP_GS, CLEAR_FLAG, ENABLE_IRQ, PUSH, PUSHFLAGS, POPFLAGS, POP, LEAVE, CALL, RET, JMP, JCC, INDIRECT, SOFTWARE_INT, SYSCALL64, SYSRET64, SYSENTER32, SYSEXIT32, IRET64, FAR_RETURN, COPY, FILL, CMPS, SCAS
 } Kind;
 typedef struct {
     unsigned base, index, scale;
@@ -411,6 +412,12 @@ static bool decode(Reader *r, uint64_t pc, bool wide, Ins *i)
             i->cc=i->load ? (op==0xdb && !field ? X87_INTEGER : X87_LOAD) :
                             (field==2 ? X87_STORE : X87_POP);
             i->width=op==0xdd ? 8 : field>=5 ? 10 : 4;
+        } else if ((op==0xd8 || op==0xdc || (op==0xde && !mem)) &&
+                   (field==0 || field==1 || field==4 || field==5)) {
+            i->kind=X87_ARITH;
+            i->load=mem;
+            i->width=op==0xdc ? 8 : 4;
+            i->imm=(op<<8)|m;
         } else if (((op==0xd8 || op==0xdc || op==0xde || (op==0xda && mem)) &&
                     (field<2 || field>=4)) ||
                    (op==0xd9 && !small && (mem ? field>=4 :
@@ -1394,6 +1401,7 @@ typedef struct {
     __typeof__(&slice_ram_miss) ram_miss;
     __typeof__(&call_stack) stack;
     __typeof__(&x86_stack_transfer) x87;
+    __typeof__(&x86_stack_arith) x87_arith;
     __typeof__(&x86_block_x87) x87_op;
     __typeof__(&x86_block_fp) fp;
     __typeof__(&narrow_product) narrow_product;
@@ -1403,7 +1411,7 @@ typedef struct {
 } Helpers;
 static const Helpers helpers={round_lanes,write_control,stack_register,
     x86_block_cpuid,x86_block_far_return,x86_block_table,x86_block_monitor,
-    x86_block_msr,x86_block_iret,x86_block_segment,slice_fx,syscall_gate,divide_pair,slice_ram,aligned_ram,slice_ram_miss,call_stack,x86_stack_transfer,slice_x87_op,x86_block_fp,narrow_product,compare_pair,x86_block_port,slice_sw_trap};
+    x86_block_msr,x86_block_iret,x86_block_segment,slice_fx,syscall_gate,divide_pair,slice_ram,aligned_ram,slice_ram_miss,call_stack,x86_stack_transfer,x86_stack_arith,slice_x87_op,x86_block_fp,narrow_product,compare_pair,x86_block_port,slice_sw_trap};
 
 // Persistent JIT frame:
 //   x19=CPU, x20=Slice, x21..x28=RAX..RDI (callee-saved across C helpers),
@@ -2059,6 +2067,30 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
         word(e,0x34000000);
         return;
     }
+    if (k==X87_OP && i->imm==0xdfe0) {
+        // Inline FNSTSW AX: preserves NZCV, stack TLB (x5/x6), and x10/x0 TLB.
+        transfer(e,false,9,19,offsetof(X86System,cr0),1);
+        word(e,0x121e0529); // and w9,w9,#12 (EM|TS)
+        transfer(e,false,11,19,offsetof(X86System,fpu_initialized),1);
+        word(e,0x5200016b); // eor w11,w11,#1
+        word(e,0x2a0b0129); // orr w9,w9,w11
+        e->retry[n]=e->len;
+        word(e,0x35000009); // cbnz w9,retry
+        transfer(e,false,9,19,offsetof(X86System,fsw),2);
+        word(e,0xb3403d35); // bfi x21,x9,#0,#16
+        e->nzcv=prev_nzcv;
+        if (prev_tlb_base!=0) { e->tlb_live=prev_tlb; e->tlb_base=prev_tlb_base; e->tlb_disp=prev_tlb_disp; }
+        return;
+    }
+    if (k==X87_ARITH && !i->load) {
+        mov(e,0,19);
+        word(e,0xd2800001); // mov x1,#0
+        literal(e,2,i->imm);
+        invoke_nosimd(e,offsetof(Helpers,x87_arith));
+        e->retry[n]=e->len;
+        word(e,0x34000000); // cbz w0,retry
+        return;
+    }
     if (k==X87_OP || k==FP_HELPER) {
         mov(e,0,19);
         transfer(e,false,1,20,offsetof(Slice,mem),8);
@@ -2236,9 +2268,13 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
             if (i->dst!=prev_tlb_base) { e->tlb_live=prev_tlb; e->tlb_base=prev_tlb_base; }
             return;
         }
-        if ((k==ADC || k==SBB) && (prev_nzcv==1 || prev_nzcv==2) && i->src<8) {
-            unsigned sr=21+i->src;
+        if ((k==ADC || k==SBB) && (prev_nzcv==1 || prev_nzcv==2) && (i->src<8 || i->src==NONE)) {
+            unsigned sr=i->src<8 ? 21u+i->src : 31u;
             uint32_t sf=w==8 ? 0x80000000u : 0;
+            if (i->src==NONE) {
+                uint64_t imm=w==4 ? (uint32_t)i->imm : i->imm;
+                if (imm!=0) { literal(e,2,imm); sr=2; }
+            }
             if (k==ADC) {
                 if (prev_nzcv==1) { word(e,0x1a9f27e9u); word(e,0x7100053fu); }
                 word(e,sf | 0x1a000000u | (sr<<16) | (dr<<5) | dr);
@@ -2532,13 +2568,14 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
                                arm_cond(i->cc,prev_nzcv)>=0;
             bool will_idx_set_mem=k==SET && i->store && !i->load && i->read==1 &&
                                   arm_cond(i->cc,prev_nzcv)>=0;
+            bool will_idx_imul=k==IMUL && i->load && !i->store && i->dst<8 && w>=4 && i->read==w && !i->preserve;
             bool will_idx_vsse=k==VECTOR && i->load && !i->store && !will_idx_vsimple && i->lanes!=ROUND_FP && (
                 (w<16 && i->neon && i->lanes!=FROM_INT && (w==4 || w==8) && i->read==w) ||
                 (w==16 && i->read==16 && i->lanes!=HALF && i->lanes!=EXTRACT && i->lanes!=TO_GPR &&
                  i->lanes!=INSERT && i->lanes!=FROM_GPR && i->lanes!=LOW_QUAD && i->lanes!=INT_DOUBLE && i->lanes!=DUP_DOUBLE));
             bool will_idx=will_idx_mov || will_idx_ext || will_idx_push || will_idx_pop ||
                           will_idx_vsimple || will_idx_alu || will_idx_cmp_mem || will_idx_rmw ||
-                          will_idx_cmov || will_idx_set_mem || will_idx_vsse;
+                          will_idx_cmov || will_idx_set_mem || will_idx_imul || will_idx_vsse;
             bool use_stack_tlb=will_idx && (cur_base==SP || (cur_base==5 && cur_disp>=-2048 && cur_disp<=2048));
             bool reuse=!use_stack_tlb && cur_base<16 && cur_base==prev_tlb_base && prev_tlb>=(i->store ? 2 : 1) &&
                        disp_diff>=-256 && disp_diff<=256;
@@ -2616,7 +2653,9 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
                 word(e,eop | (base_reg<<5) | reg);
                 if (use_stack_tlb) {
                     if (i->dst!=prev_tlb_base) { e->tlb_live=prev_tlb; e->tlb_base=prev_tlb_base; e->tlb_disp=prev_tlb_disp; }
-                } else if (cur_base<16 && i->dst!=cur_base) { e->tlb_live=next_tlb; e->tlb_base=cur_base; e->tlb_disp=cur_disp; }
+                } else if (cur_base<16 && i->dst!=cur_base) {
+                    e->tlb_live=next_tlb; e->tlb_base=cur_base; e->tlb_disp=cur_disp;
+                }
                 if (will_idx_nzcv) e->nzcv=prev_nzcv;
                 return;
             }
@@ -2875,6 +2914,24 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
                 else if (cur_base<16) { e->tlb_live=next_tlb; e->tlb_base=cur_base; e->tlb_disp=cur_disp; }
                 return;
             }
+            if (will_idx_imul) {
+                unsigned dr=21u+i->dst;
+                m->indexed=true;
+                m->resume_idx=e->len;
+                word(e,(w==8 ? 0xf86b6802u : 0xb86b6802u) | (base_reg<<5)); // ldr x/w2,[x0/x6,x11]
+                if (i->immediate_product) {
+                    literal(e,3,w==4 ? (uint32_t)i->imm : i->imm);
+                    word(e,(w==8 ? 0x9b037c40u : 0x1b037c40u) | dr); // mul x/w(dr),x/w2,x/w3
+                } else {
+                    word(e,(w==8 ? 0x9b027c00u : 0x1b027c00u) | (dr<<5) | dr); // mul x/w(dr),x/w(dr),x/w2
+                }
+                if (use_stack_tlb) {
+                    if (i->dst!=prev_tlb_base) { e->tlb_live=prev_tlb; e->tlb_base=prev_tlb_base; e->tlb_disp=prev_tlb_disp; }
+                } else if (cur_base<16 && i->dst!=cur_base) {
+                    e->tlb_live=next_tlb; e->tlb_base=cur_base; e->tlb_disp=cur_disp;
+                }
+                return;
+            }
             if (will_idx_cmov) {
                 unsigned dr=21u+i->dst, cond=(unsigned)arm_cond(i->cc,prev_nzcv);
                 m->indexed=true;
@@ -2884,7 +2941,9 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
                 e->nzcv=prev_nzcv;
                 if (use_stack_tlb) {
                     if (i->dst!=prev_tlb_base) { e->tlb_live=prev_tlb; e->tlb_base=prev_tlb_base; e->tlb_disp=prev_tlb_disp; }
-                } else if (cur_base<16 && i->dst!=cur_base) { e->tlb_live=next_tlb; e->tlb_base=cur_base; e->tlb_disp=cur_disp; }
+                } else if (cur_base<16 && i->dst!=cur_base) {
+                    e->tlb_live=next_tlb; e->tlb_base=cur_base; e->tlb_disp=cur_disp;
+                }
                 return;
             }
             if (will_idx_set_mem) {
@@ -2957,6 +3016,15 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
             literal(e,2,w);
             literal(e,3,i->cc);
             invoke_nosimd(e,offsetof(Helpers,x87));
+            e->retry[n]=e->len;
+            word(e,0x34000000); // cbz w0,retry
+            return;
+        }
+        if (k==X87_ARITH) {
+            mov(e,1,0);
+            mov(e,0,19);
+            literal(e,2,i->imm);
+            invoke_nosimd(e,offsetof(Helpers,x87_arith));
             e->retry[n]=e->len;
             word(e,0x34000000); // cbz w0,retry
             return;
@@ -4846,6 +4914,12 @@ static void init_trampoline(X86DBT *c)
     word(&e,0xf9400a8f); // ldr x15,[x20,#16]
     word(&e,0xd65f03c0); // ret
 
+    // TRAMP_BUDGET: budget-exhausted exit with RIP in x2 (saves 2 words per block).
+    c->tramp[TRAMP_BUDGET]=e.len;
+    transfer(&e,true,2,19,RIP,8);
+    word(&e,0xd2800020); // movz x0,#1 (exit_reason=1)
+    word(&e,0x14000000u | (((int32_t)c->tramp[TRAMP_EXIT]-(int32_t)e.len)&0x3ffffffu)); // b TRAMP_EXIT
+
     pthread_jit_write_protect_np(0);
     memcpy(c->arena,e.words,4*e.len);
     pthread_jit_write_protect_np(1);
@@ -5135,23 +5209,61 @@ static unsigned run_string(X86DBT *c,const Block *b, StringEntry entry, X86Memor
                     if (se->tag==(src_va&~UINT64_C(4095))) src=se->host+(src_va&4095);
                 }
             }
+            bool vram_done=false;
             if (!dst || ((fl&BF_COPY) && !src)) {
-                if (!x86_string_pages(m,s,&dst,(fl&BF_COPY) ? &src : NULL)) break;
-                dst_tlb=false;
+                if (!x86_string_pages(m,s,&dst,(fl&BF_COPY) ? &src : NULL)) {
+#ifdef PT_XNU_PRIMARY
+                    if (paging && s->bus && s->bus->video) {
+                        X86Walk vw=x86_video_walk(m,dst_va,X86_WRITE,(s->segment[1]&3)==3);
+                        if (vw.status==X86_MAPPED) {
+                            if ((fl&BF_COPY) && !src) src=x86_block_ram(m,s,src_va,rep,false);
+                            if (!(fl&BF_COPY) || src) {
+                                uint8_t fill[16];
+                                if (!(fl&BF_COPY)) {
+                                    uint64_t v=g[0];
+                                    for (unsigned o=0;o<16;o+=rep) memcpy(fill+o,&v,rep);
+                                }
+                                unsigned per=16u/rep, done_e=0;
+                                while (done_e<n) {
+                                    unsigned step=n-done_e;
+                                    if (step>per) step=per;
+                                    unsigned cb=step*rep;
+                                    uint8_t chunk[16];
+                                    if (fl&BF_COPY) memcpy(chunk,src+done_e*rep,cb);
+                                    else memcpy(chunk,fill,cb);
+                                    if (!s->bus->video(s->bus,vw.physical+done_e*rep,chunk,cb,true)) break;
+                                    done_e+=step;
+                                }
+                                if (done_e) {
+                                    bool partial=done_e<n;
+                                    n=done_e;
+                                    vram_done=true;
+                                    if (partial) done=false;
+                                }
+                            }
+                        }
+                    }
+#endif
+                    if (!vram_done) break;
+                } else {
+                    dst_tlb=false;
+                }
             }
-            unsigned bytes=n*rep;
-            if (!(fl&BF_COPY)) {
-                if (rep==1 || (g[0]&width_mask(rep))==0) memset(dst,(uint8_t)g[0],bytes);
-                else entry(dst,src,n,g[0],NULL);
-            } else if (dst+bytes<=src || src+bytes<=dst) {
-                memcpy(dst,src,bytes);
-            } else {
-                entry(dst,src,n,g[0],NULL);
-            }
-            if (!dst_tlb) {
-                uint64_t dst_pfn=(uint64_t)(dst-m->ram)>>12;
-                if (!paging || dst_pfn>=c->page_role_cap || (get_role(c,dst_pfn)&(ROLE_CODE|ROLE_PT)))
-                    *need_flush=true;
+            if (!vram_done) {
+                unsigned bytes=n*rep;
+                if (!(fl&BF_COPY)) {
+                    if (rep==1 || (g[0]&width_mask(rep))==0) memset(dst,(uint8_t)g[0],bytes);
+                    else entry(dst,src,n,g[0],NULL);
+                } else if (dst+bytes<=src || src+bytes<=dst) {
+                    memcpy(dst,src,bytes);
+                } else {
+                    entry(dst,src,n,g[0],NULL);
+                }
+                if (!dst_tlb) {
+                    uint64_t dst_pfn=(uint64_t)(dst-m->ram)>>12;
+                    if (!paging || dst_pfn>=c->page_role_cap || (get_role(c,dst_pfn)&(ROLE_CODE|ROLE_PT)))
+                        *need_flush=true;
+                }
             }
         }
         if (fl&BF_COPY) g[6]=(g[6]+n*rep)&mask;
@@ -5300,7 +5412,7 @@ static unsigned pop_run(Emit *e, const Ins *ins, unsigned start, unsigned end_li
 
 static bool mem_run_op(const Ins *i, bool *is_store, unsigned *size)
 {
-    if (i->addr.gs || i->addr.index!=NONE || i->addr.base>=8) return false;
+    if (i->addr.gs || (i->addr.index!=NONE && i->addr.index>=8) || i->addr.base>=8) return false;
     if (i->kind==MOV && (i->load ^ i->store)) {
         if (i->store) {
             if (i->src>=8 && i->src!=NONE) return false;
@@ -5327,8 +5439,8 @@ static bool mem_run_op(const Ins *i, bool *is_store, unsigned *size)
     return false;
 }
 
-// Fuse consecutive same-base, same-direction MOV/EXTEND/VECTOR-SIMPLE loads or stores
-// within a <=512B span into ONE TLB check + 1-insn [x9,#off] accesses.
+// Fuse consecutive same-base(+index*scale), same-direction MOV/EXTEND/VECTOR-SIMPLE
+// loads or stores within a <=512B span into ONE TLB check + [x9,#off] / ldp/stp accesses.
 static unsigned mem_run(Emit *e, const Ins *ins, unsigned start, unsigned end_lim)
 {
     if (e->run_count>=MAX_RUNS || (e->nzcv>0 && ins[start].keep_nzcv)) return 0;
@@ -5336,6 +5448,8 @@ static unsigned mem_run(Emit *e, const Ins *ins, unsigned start, unsigned end_li
     unsigned sz0=0;
     if (!mem_run_op(&ins[start],&dir_store,&sz0)) return 0;
     unsigned base=ins[start].addr.base;
+    unsigned index=ins[start].addr.index;
+    unsigned scale=ins[start].addr.scale;
     bool narrow=ins[start].addr.narrow;
     int64_t disps[16];
     unsigned sizes[16];
@@ -5345,7 +5459,8 @@ static unsigned mem_run(Emit *e, const Ins *ins, unsigned start, unsigned end_li
         const Ins *i=&ins[j];
         bool st=false;
         unsigned sz=0;
-        if (!mem_run_op(i,&st,&sz) || st!=dir_store || i->addr.base!=base || i->addr.narrow!=narrow)
+        if (!mem_run_op(i,&st,&sz) || st!=dir_store || i->addr.base!=base ||
+            i->addr.index!=index || i->addr.scale!=scale || i->addr.narrow!=narrow)
             break;
         int64_t d=narrow ? (int64_t)(int32_t)i->addr.disp : (int64_t)i->addr.disp;
         int64_t nmin=k ? (d<min_d ? d : min_d) : d;
@@ -5356,7 +5471,7 @@ static unsigned mem_run(Emit *e, const Ins *ins, unsigned start, unsigned end_li
         min_d=nmin;
         max_end=nmax;
         k++;
-        if (!dir_store && (i->kind==MOV || i->kind==EXTEND) && i->dst==base) break;
+        if (!dir_store && (i->kind==MOV || i->kind==EXTEND) && (i->dst==base || i->dst==index)) break;
     }
     while (k>=2) {
         min_d=disps[0]; max_end=disps[0]+(int64_t)sizes[0];
@@ -5379,9 +5494,9 @@ static unsigned mem_run(Emit *e, const Ins *ins, unsigned start, unsigned end_li
     unsigned span=(unsigned)(max_end-min_d);
     bool any_aligned=false;
     for (unsigned m=0;m<k;m++) if (ins[start+m].aligned) any_aligned=true;
-    bool use_stack_tlb=(base==SP || (base==5 && min_d>=-2048 && max_end<=2048));
+    bool use_stack_tlb=index==NONE && (base==SP || (base==5 && min_d>=-2048 && max_end<=2048));
     if (use_stack_tlb && k<3) return 0;
-    Address base_a={.base=base,.index=NONE,.scale=0,.disp=(uint64_t)min_d,.gs=false,.narrow=narrow};
+    Address base_a={.base=base,.index=index,.scale=scale,.disp=(uint64_t)min_d,.gs=false,.narrow=narrow};
     effective(e,&base_a);
     unsigned br_idx2=0;
     if (any_aligned) {
@@ -5406,6 +5521,23 @@ static unsigned mem_run(Emit *e, const Ins *ins, unsigned start, unsigned end_li
         unsigned off=(unsigned)(disps[m]-min_d);
         if (i->kind==MOV) {
             if (dir_store) {
+                bool imm0=i->src==NONE && (i->width==8 ? i->imm==0 : i->width==4 ? (uint32_t)i->imm==0 : false);
+                if ((i->width==4 || i->width==8) && (i->src<8 || imm0) && m+1<k &&
+                    ins[start+m+1].kind==MOV && ins[start+m+1].width==i->width &&
+                    disps[m+1]==disps[m]+(int64_t)i->width &&
+                    (off<(i->width==4 ? 256u : 512u))) {
+                    const Ins *i2=&ins[start+m+1];
+                    bool imm0_2=i2->src==NONE && (i2->width==8 ? i2->imm==0 : (uint32_t)i2->imm==0);
+                    if (i2->src<8 || imm0_2) {
+                        unsigned r1=i->src<8 ? 21u+i->src : 31u;
+                        unsigned r2=i2->src<8 ? 21u+i2->src : 31u;
+                        uint32_t op=i->width==8 ? 0xa9000120u : 0x29000120u;
+                        unsigned sh=i->width==8 ? 3u : 2u;
+                        word(e,op | ((off>>sh)<<15) | (r2<<10) | r1);
+                        m++;
+                        continue;
+                    }
+                }
                 if (i->src==NONE) {
                     uint64_t imm=i->width==8 ? i->imm : i->width==4 ? (uint32_t)i->imm :
                                  i->width==2 ? (uint16_t)i->imm : (uint8_t)i->imm;
@@ -5415,6 +5547,15 @@ static unsigned mem_run(Emit *e, const Ins *ins, unsigned start, unsigned end_li
                     transfer(e,true,21u+i->src,9,off,i->width);
                 }
             } else {
+                if ((i->read==4 || i->read==8) && m+1<k && ins[start+m+1].kind==MOV &&
+                    ins[start+m+1].read==i->read && disps[m+1]==disps[m]+(int64_t)i->read &&
+                    ins[start+m+1].dst!=i->dst && (off<(i->read==4 ? 256u : 512u))) {
+                    uint32_t op=i->read==8 ? 0xa9400120u : 0x29400120u;
+                    unsigned sh=i->read==8 ? 3u : 2u;
+                    word(e,op | ((off>>sh)<<15) | ((21u+ins[start+m+1].dst)<<10) | (21u+i->dst));
+                    m++;
+                    continue;
+                }
                 transfer(e,false,21u+i->dst,9,off,i->read);
             }
         } else if (i->kind==EXTEND) {
@@ -5424,6 +5565,15 @@ static unsigned mem_run(Emit *e, const Ins *ins, unsigned start, unsigned end_li
             word(e,eop | (21u+i->dst));
         } else {
             unsigned vr=16u+(dir_store ? i->src : i->dst);
+            if (i->width==16 && m+1<k && ins[start+m+1].kind==VECTOR && ins[start+m+1].width==16 &&
+                disps[m+1]==disps[m]+16) {
+                unsigned vr2=16u+(dir_store ? ins[start+m+1].src : ins[start+m+1].dst);
+                if (dir_store || vr!=vr2) {
+                    word(e,(dir_store ? 0xad000120u : 0xad400120u) | ((off>>4)<<15) | (vr2<<10) | vr);
+                    m++;
+                    continue;
+                }
+            }
             uint32_t vop=i->width==4 ? ((dir_store ? 0xbd000120u : 0xbd400120u) | ((off>>2)<<10)) :
                          i->width==8 ? ((dir_store ? 0xfd000120u : 0xfd400120u) | ((off>>3)<<10)) :
                                        ((dir_store ? 0x3d800120u : 0x3dc00120u) | ((off>>4)<<10));
@@ -5553,7 +5703,7 @@ retry_emit:
             if (i->kind==INVERT) b->flags|=BF_INVERT;
             if (i->kind==X87_OP && i->imm==0x9b) b->flags|=BF_FWAIT;
             if ((i->kind==FX_MEMORY && i->imm!=7) || i->kind==X87_REG ||
-                (i->kind==X87_OP && i->imm!=0x9b) || i->kind==X87_TRANSFER) b->flags|=BF_LAZY;
+                (i->kind==X87_OP && i->imm!=0x9b) || i->kind==X87_TRANSFER || i->kind==X87_ARITH) b->flags|=BF_LAZY;
             if (i->kind==VECTOR) b->flags|=BF_VECTOR_ACCESS;
             if (i->load && i->store) b->flags|=BF_RMW;
             if (i->load && !i->store && (i->kind==MOV || i->kind==EXTEND || i->kind<=TEST || i->kind==MUL_PAIR || i->kind==IMUL_PAIR)) b->flags|=BF_SPECIAL_READ;
@@ -5650,6 +5800,7 @@ retry_emit:
     // whether a later JCC/SET/CMOV in this block wants live ARM64 NZCV.
     bool live=true, live_cf=true, want_nzcv=false;
     bool live_before[MAX_INS]={false}, live_after[MAX_INS]={false};
+    bool live_cf_before[MAX_INS]={false};
     for (unsigned j=count;j--;) {
         Ins *i=&ins[j];
         if (is_label[j]) { live=true; live_cf=true; want_nzcv=false; }
@@ -5677,7 +5828,7 @@ retry_emit:
         if (i->kind==VECTOR && i->lanes==FP_COMPARE) { i->preserve=live; }
         if (i->kind==VECTOR && (i->width<16 || i->lanes==PACK_MATH || i->lanes==PACK_SELECT || i->lanes==PACK_CAST) && i->neon) { live=true; live_cf=true; }
         if (i->kind==DIV32 || i->kind==IDIV32 || i->kind==DIV_WIDE) { live=true; live_cf=true; }
-        if (i->load || i->store || (i->kind==VECTOR && i->lanes==ROUND_FP) || i->kind==CONTROL_WRITE || i->kind==X87_REG || i->kind==X87_OP || i->kind==INDIRECT || i->kind==JMP || i->kind==PUSHFLAGS || i->kind==CALL || i->kind==RET) {
+        if (i->load || i->store || (i->kind==VECTOR && i->lanes==ROUND_FP) || i->kind==CONTROL_WRITE || i->kind==X87_REG || i->kind==X87_OP || i->kind==X87_ARITH || i->kind==INDIRECT || i->kind==JMP || i->kind==PUSHFLAGS || i->kind==CALL || i->kind==RET) {
             live=true; live_cf=true;
         }
         if (i->kind==SET || i->kind==CMOV) {
@@ -5686,9 +5837,10 @@ retry_emit:
         }
         if (i->kind==JCC) {
             live=true;
-            if (!fwd_target[j] || i->cc==2 || i->cc==3 || i->cc==6 || i->cc==7) live_cf=true;
+            if (!fwd_target[j] || live_cf_before[fwd_target[j]] || i->cc==2 || i->cc==3 || i->cc==6 || i->cc==7) live_cf=true;
         }
         live_before[j]=live;
+        live_cf_before[j]=live_cf;
     }
     Emit e={
         .block_count=count,
@@ -5801,9 +5953,7 @@ retry_emit:
             if (!e.overflow) e.words[bud0_br]|=(e.len-bud0_br)<<5;
             word(&e,0x9100058c); // add x12,x12,#1
             literal(&e,2,b->pc);
-            transfer(&e,true,2,19,RIP,8);
-            literal(&e,0,1);
-            emit_tramp(&e,TRAMP_EXIT,false);
+            emit_tramp(&e,TRAMP_BUDGET,false);
             // slow_rep (exit_reason=2, x12 untouched -> run_blocks dispatches run_string!):
             for (unsigned k=0;k<nslow;k++)
                 if (!e.overflow) e.words[slow_br[k]]|=(e.len-slow_br[k])<<5;
@@ -5982,9 +6132,7 @@ retry_emit:
         if (!e.overflow) e.words[budget_br]|=(e.len-budget_br)<<5;
         word(&e,0x9100018c | (count<<10)); // add x12,x12,#count (restore remaining)
         literal(&e,2,b->pc);
-        transfer(&e,true,2,19,RIP,8);
-        literal(&e,0,1); // exit_reason=1 (budget)
-        emit_tramp(&e,TRAMP_EXIT,false);
+        emit_tramp(&e,TRAMP_BUDGET,false);
     }
     // Out-of-line fused-run fallback stubs (handle page crossings, TLB misses, faults via exact emit_one).
     for (unsigned r=0;r<e.run_count;r++) {
@@ -6314,6 +6462,7 @@ static unsigned run_blocks(X86DBT *c, X86Memory *mem, X86System *s, unsigned bud
                 if (++c->bank_tag_gen==0) {
                     for (unsigned s0=0;s0<SETS;s0++)
                         for (unsigned w0=0;w0<WAYS;w0++) c->blocks[s0][w0].valid_gen=0;
+                    memset(c->links,0,sizeof c->links);
                     c->bank_tag_gen=1;
                 }
                 bk->valid_tag=c->bank_tag_gen;
