@@ -4,11 +4,34 @@
 // The guest controls page numbers and data only. Never open the base for writing.
 #include <sqlite3.h>
 
+enum { OVERLAY_SEEN_BITS = 21, OVERLAY_SEEN_MASK = (1u << OVERLAY_SEEN_BITS) - 1u,
+       OVERLAY_SEEN_WORDS = 1u << (OVERLAY_SEEN_BITS - 6) };
+
 typedef struct {
     sqlite3 *db;
     sqlite3_stmt *get, *put;
+    uint64_t *seen;
     bool active;
 } SnowOverlay;
+
+static inline unsigned overlay_seen_bit(uint64_t page)
+{
+    return (unsigned)((page ^ (page >> OVERLAY_SEEN_BITS)) & OVERLAY_SEEN_MASK);
+}
+
+static inline void overlay_mark_seen(SnowOverlay *o, uint64_t page)
+{
+    if (!o->seen) return;
+    unsigned b = overlay_seen_bit(page);
+    o->seen[b >> 6] |= UINT64_C(1) << (b & 63);
+}
+
+static inline bool overlay_may_have(const SnowOverlay *o, uint64_t page)
+{
+    if (!o->seen) return true;
+    unsigned b = overlay_seen_bit(page);
+    return (o->seen[b >> 6] & (UINT64_C(1) << (b & 63))) != 0;
+}
 
 static bool overlay_sql(SnowOverlay *o,const char *sql)
 {
@@ -35,6 +58,7 @@ static bool overlay_close(SnowOverlay *o)
     if (!ok)
         fputs("Saved disk checkpoint failed. Keep the SQLite sidecars with the disk.\n",stderr);
     if (o->db && sqlite3_close(o->db)!=SQLITE_OK) ok=false;
+    free(o->seen);
     *o=(SnowOverlay){0};
     return ok;
 }
@@ -76,6 +100,22 @@ static bool overlay_open(SnowOverlay *o,const char *path,int base)
         overlay_sql(o,"PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL") &&
         sqlite3_prepare_v2(o->db,"SELECT data FROM pages WHERE id=?",-1,&o->get,NULL)==SQLITE_OK &&
         sqlite3_prepare_v2(o->db,"INSERT OR REPLACE INTO pages VALUES(?,?)",-1,&o->put,NULL)==SQLITE_OK;
+    if (ok) {
+        o->seen = calloc(OVERLAY_SEEN_WORDS, sizeof(uint64_t));
+        if (o->seen && !fresh) {
+            sqlite3_stmt *scan = NULL;
+            if (sqlite3_prepare_v2(o->db, "SELECT id FROM pages", -1, &scan, NULL) == SQLITE_OK) {
+                int r;
+                while ((r = sqlite3_step(scan)) == SQLITE_ROW)
+                    overlay_mark_seen(o, (uint64_t)sqlite3_column_int64(scan, 0));
+                if (r != SQLITE_DONE) { free(o->seen); o->seen = NULL; }
+                sqlite3_finalize(scan);
+            } else {
+                free(o->seen);
+                o->seen = NULL;
+            }
+        }
+    }
     o->active=ok;
     if (!ok) overlay_close(o);
     return ok;

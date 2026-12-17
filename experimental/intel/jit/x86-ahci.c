@@ -7,11 +7,16 @@
 #include <unistd.h>
 #include <time.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <fcntl.h>
 
 // This backend never follows a backing path. An unsupported image or
 // cluster descriptor fails the request rather than returning fabricated data.
-enum { PAGE = 4096, MAX_DIRTY = 65536 };
+enum { PAGE = 4096, MAX_DIRTY = 65536, CLUSTER_CACHE = 256 };
+typedef struct {
+    uint64_t cluster, physical;
+    bool mapped;
+} ClusterSlot;
 typedef struct Changed {
     struct Changed *next;
     uint64_t page;
@@ -23,13 +28,13 @@ typedef struct Changed {
 struct SnowDisk {
     SnowOverlay saved;
     int fd;
+    const uint8_t *map;
     uint64_t length, size, l1;
     uint32_t l1_count, shift, dirty;
     Changed *buckets[8192];
     // The read-only image cannot be remapped by a guest write. Cache
-    // only its last validated cluster descriptor, never overlay contents.
-    uint64_t cluster, physical;
-    bool mapped;
+    // only its validated cluster descriptors, never overlay contents.
+    ClusterSlot cache[CLUSTER_CACHE];
 };
 
 static uint32_t be32(const uint8_t *p)
@@ -48,8 +53,12 @@ static uint64_t be64(const uint8_t *p)
 
 static bool read_at(SnowDisk *d, uint64_t pos, void *buf, size_t n)
 {
-    return pos <= d->length && n <= d->length - pos &&
-           pread(d->fd, buf, n, (off_t)pos) == (ssize_t)n;
+    if (pos > d->length || n > d->length - pos) return false;
+    if (d->map) {
+        memcpy(buf, d->map + pos, n);
+        return true;
+    }
+    return pread(d->fd, buf, n, (off_t)pos) == (ssize_t)n;
 }
 
 static bool open_image(SnowDisk *d, const char *path)
@@ -70,7 +79,10 @@ static bool open_image(SnowDisk *d, const char *path)
         d->size > (1ull<<44) || !d->l1 || d->l1 >= d->length ||
         d->l1 & ((1ull<<d->shift)-1) || d->l1_count > (d->length-d->l1)/8)
         return false;
-    return ((d->size-1) >> (2*d->shift-3)) < d->l1_count;
+    if (((d->size-1) >> (2*d->shift-3)) >= d->l1_count) return false;
+    void *m = d->length ? mmap(NULL, d->length, PROT_READ, MAP_PRIVATE, d->fd, 0) : MAP_FAILED;
+    if (m != MAP_FAILED) d->map = m;
+    return true;
 }
 
 static bool base_read(SnowDisk *d, uint64_t offset, uint8_t *buf, size_t bytes)
@@ -78,7 +90,8 @@ static bool base_read(SnowDisk *d, uint64_t offset, uint8_t *buf, size_t bytes)
     uint64_t mask = (1ull<<d->shift)-1;
     uint64_t cluster=offset>>d->shift;
     if (bytes>mask+1-(offset&mask)) return false;
-    if (!d->mapped || cluster!=d->cluster) {
+    ClusterSlot *cs = &d->cache[cluster & (CLUSTER_CACHE - 1)];
+    if (!cs->mapped || cluster!=cs->cluster) {
         uint64_t slot = d->l1 + 8*(offset >> (2*d->shift-3));
         uint64_t physical=0;
         for (unsigned level=0;level<2;level++) {
@@ -91,11 +104,11 @@ static bool base_read(SnowDisk *d, uint64_t offset, uint8_t *buf, size_t bytes)
             if (level) physical=desc;
             else slot=desc+((cluster*8)&mask);
         }
-        d->cluster=cluster;
-        d->physical=physical;
-        d->mapped=true;
+        cs->cluster=cluster;
+        cs->physical=physical;
+        cs->mapped=true;
     }
-    if (d->physical) return read_at(d,d->physical+(offset&mask),buf,bytes);
+    if (cs->physical) return read_at(d,cs->physical+(offset&mask),buf,bytes);
     memset(buf,0,bytes);
     return true;
 }
@@ -109,28 +122,37 @@ static bool saved_part(SnowDisk *d,uint64_t page,unsigned at,uint8_t *buf,size_t
 {
     SnowOverlay *o=&d->saved;
     uint8_t bytes[PAGE];
-    if (sqlite3_bind_int64(o->get,1,page)!=SQLITE_OK) return false;
-    int result=sqlite3_step(o->get);
-    if (result==SQLITE_DONE) {
-        sqlite3_reset(o->get);
+    if (!overlay_may_have(o,page)) {
         if (!write) return base_read(d,page*PAGE+at,buf,n);
         uint64_t left=d->size-page*PAGE;
         if (left<PAGE) memset(bytes+left,0,PAGE-left);
         if (!base_read(d,page*PAGE,bytes,left<PAGE ? left : PAGE)) return false;
         if (!memcmp(bytes+at,buf,n)) return true;
     } else {
-        const uint8_t *data=result==SQLITE_ROW && sqlite3_column_type(o->get,0)==SQLITE_BLOB &&
-            sqlite3_column_bytes(o->get,0)==PAGE ? sqlite3_column_blob(o->get,0) : NULL;
-        if (!data) { sqlite3_reset(o->get); return false; }
-        // Read the current transaction on every fragment. Earlier DMA
-        // fragments of this command may already have changed this page.
-        bool changed=write && memcmp(data+at,buf,n);
-        if (!write) memcpy(buf,data+at,n);
-        else if (changed && n<PAGE) memcpy(bytes,data,PAGE);
-        sqlite3_reset(o->get);
-        if (!changed) return true;
+        if (sqlite3_bind_int64(o->get,1,page)!=SQLITE_OK) return false;
+        int result=sqlite3_step(o->get);
+        if (result==SQLITE_DONE) {
+            sqlite3_reset(o->get);
+            if (!write) return base_read(d,page*PAGE+at,buf,n);
+            uint64_t left=d->size-page*PAGE;
+            if (left<PAGE) memset(bytes+left,0,PAGE-left);
+            if (!base_read(d,page*PAGE,bytes,left<PAGE ? left : PAGE)) return false;
+            if (!memcmp(bytes+at,buf,n)) return true;
+        } else {
+            const uint8_t *data=result==SQLITE_ROW && sqlite3_column_type(o->get,0)==SQLITE_BLOB &&
+                sqlite3_column_bytes(o->get,0)==PAGE ? sqlite3_column_blob(o->get,0) : NULL;
+            if (!data) { sqlite3_reset(o->get); return false; }
+            // Read the current transaction on every fragment. Earlier DMA
+            // fragments of this command may already have changed this page.
+            bool changed=write && memcmp(data+at,buf,n);
+            if (!write) memcpy(buf,data+at,n);
+            else if (changed && n<PAGE) memcpy(bytes,data,PAGE);
+            sqlite3_reset(o->get);
+            if (!changed) return true;
+        }
     }
     memcpy(bytes+at,buf,n);
+    overlay_mark_seen(o,page);
     bool ok=sqlite3_bind_int64(o->put,1,page)==SQLITE_OK &&
        sqlite3_bind_blob(o->put,2,bytes,PAGE,SQLITE_TRANSIENT)==SQLITE_OK &&
        sqlite3_step(o->put)==SQLITE_DONE;
@@ -496,6 +518,7 @@ bool snow_detach(SnowAHCI *a)
 {
     if (!a->disk) return true;
     bool ok=overlay_close(&a->disk->saved);
+    if (a->disk->map) munmap((void *)a->disk->map, a->disk->length);
     if (a->disk->fd >= 0) close(a->disk->fd);
     for (unsigned i=0; i<8192; i++) {
         Changed *c=a->disk->buckets[i];
