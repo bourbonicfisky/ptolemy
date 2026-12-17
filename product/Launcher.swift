@@ -1204,7 +1204,6 @@ func mainMenu(target: AnyObject) -> NSMenu {
 }
 
 // Keep Intel experiments separate from the PowerPC machine library and disks.
-#if !SNOW_LEGACY
 // The external test media live under VM-Tests. No guest binaries or
 // secrets are copied into the application bundle.
 enum NativeSnow {
@@ -1322,112 +1321,6 @@ enum NativeSnow {
         return child
     }
 }
-#endif
-
-#if SNOW_LEGACY
-struct IntelLaunch {
-    enum Network: String, CaseIterable {
-        case none, isolated, nat
-
-        var title: String {
-            switch self {
-            case .none: return "Off"
-            case .isolated: return "Isolated (no Internet)"
-            case .nat: return "Shared Internet & LAN (NAT)"
-            }
-        }
-    }
-
-    static let resolutions = ["1024x768", "1280x800", "1600x900", "1920x1080"]
-
-    // Use the PPC profile's available area. Optics accepts only timings
-    // that the guest driver and shared framebuffer both support.
-    static func recommended(_ screen: HostScreen?, fullScreen: Bool) -> String {
-        guard let screen else { return "1280x800" }
-        let area = profileMode(screen, classic: false, card: "X1600", fullScreen: fullScreen, fixed: false)
-        return resolutions.last { mode in
-            let size = mode.split(separator: "x").compactMap { Double($0) }
-            return size[0] <= area.width && size[1] <= area.height
-        } ?? "1024x768"
-    }
-
-    let arguments: [String]
-    let environment: [String: String]
-
-    init(script: URL, media: URL, storage: URL, smc: URL, host: [String: String],
-         audio: Bool = false, clipboard: Bool = false, network: Network = .none, resolution: String = "1024x768", fullScreen: Bool = false,
-         cpuOnly: Bool = false, saveChanges: Bool = false,
-         ramMB: Int = 4096, cores: Int = 4, sharedDisplay: Bool = false) throws {
-        guard [2048, 4096].contains(ramMB), [1, 2, 4].contains(cores) else {
-            throw InstallError("Unsupported Snow Leopard memory or CPU count.")
-        }
-        let ext = media.pathExtension.lowercased()
-        let installed = ext == "qcow2"
-        guard installed || ["iso", "dmg", "cdr", "toast"].contains(ext) else {
-            throw InstallError("Select a Snow Leopard installer or a standalone .qcow2 disk.")
-        }
-        var env = host.filter { !$0.key.hasPrefix("PT_") }
-        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        env["PT_WINDOW"] = "1"
-        env["PT_RAM_MB"] = String(ramMB)
-        env["PT_CPUS"] = String(cores)
-        env["PT_LAUNCHER"] = "1"
-        env["PT_VM_ROOT"] = storage.path
-        env["PT_OSK_FILE"] = smc.path
-        if installed {
-            env["PT_TARGET"] = media.path
-            env["PT_SNAPSHOT"] = "1"
-            if saveChanges { env["PT_SAVE_CHANGES"] = "1" }
-        }
-        if audio { env["PT_AUDIO"] = "1" }
-        if clipboard && installed { env["PT_CLIPBOARD"] = "1" }
-        if network != .none { env["PT_NETWORK"] = network.rawValue }
-        if fullScreen { env["PT_SNOW_FULLSCREEN"] = "1" }
-        guard Self.resolutions.contains(resolution) else {
-            throw InstallError("Unsupported Snow Leopard resolution.")
-        }
-        if resolution != "1024x768" {
-            guard sharedDisplay || cpuOnly || host["PT_OPTICS_QEMU"]?.isEmpty != false else {
-                throw InstallError("Use the bundled Metal engine or standard video for widescreen modes.")
-            }
-            env["PT_RESOLUTION"] = resolution
-        }
-        if cpuOnly && (!installed || host["PT_OPTICS_QEMU"]?.isEmpty != false) {
-            throw InstallError("CPU mode requires an installed disk and a private emulator.")
-        }
-        if let emulator = host["PT_OPTICS_QEMU"], !emulator.isEmpty {
-            env["PT_OPTICS_QEMU"] = emulator
-            if sharedDisplay && !cpuOnly {
-                env["PT_SHARED_SCANOUT"] = "1"
-                env["PT_DIRECT_POINTER"] = "1"
-                env["PT_NATIVE_CURSOR"] = "1"
-                env["PT_FRAME_NOTIFY"] = "1"
-                // A refused shader otherwise stops every subsequent Finder update.
-                // Only the bundled snapshot desktop can skip unsupported draws.
-                if installed {
-                    env["PT_RV_DEGRADED"] = "1"
-                    env["PT_SNOW_QUIET"] = "1"
-                    #if SNOW_EXPERIMENTAL
-                    // Private comparison build, only for the shared Metal desktop.
-                    for key in ["PT_SNOW_NEON", "PT_SNOW_CHAIN", "PT_SNOW_POSTED", "PT_SNOW_GPU_SCAN", "PT_SNOW_INLINE_SD"] {
-                        env[key] = "1"
-                    }
-                    #endif
-                }
-            }
-            let options = cpuOnly ? ["PT_CPU_ONLY", "PT_SNOW_JIT", "PT_SNOW_IDLE"]
-                                  : ["PT_TRACE_X1600", "PT_RV_BOOT", "PT_RV_METAL", "PT_SNOW_IDLE", "PT_SNOW_JIT"]
-            for option in options {
-                env[option] = "1"
-            }
-        }
-        arguments = [script.path, installed ? "--installed" : media.path]
-        environment = env
-    }
-}
-
-#endif
 
 enum SnowMedia {
     static func workspace(beside folder: URL) -> URL? {

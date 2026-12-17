@@ -51,19 +51,11 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         }
         _ = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.updateCard() }
         reload()
-        #if !SNOW_LEGACY
         if snowDisk != nil { index = urls.count; refresh() }
-        #endif
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
-    private var snowDisk: URL? {
-        #if SNOW_LEGACY
-        UserDefaults.standard.url(forKey: "SnowDesktopDisk")
-        #else
-        NativeSnow.disk
-        #endif
-    }
+    private var snowDisk: URL? { NativeSnow.disk }
     private func reload() {
         do {
             let order = UserDefaults.standard.stringArray(forKey: "MachineOrder") ?? []
@@ -122,20 +114,11 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             m.guest = .leopard
             m.name = "Snow Leopard"
             m.system = "Mac OS X 10.6"
-            #if SNOW_LEGACY
-            m.specs = disk?.lastPathComponent ?? "Choose an installed disk or an installer image"
-            #else
             m.specs = NativeSnow.specs
-            #endif
             m.status = intel != nil ? "Running" : available ? "Ready" : "Choose a disk"
             m.primary = intel != nil ? "Show Snow Leopard’s Window" : available ? "Start Snow Leopard" : "Choose Disk…"
             m.primaryEnabled = intel != nil || !busy
-            #if SNOW_LEGACY
-            m.note = intel != nil ? "Shut down from the Snow Leopard Apple menu." :
-                "Start a saved or temporary session. Drop another .qcow2 here to switch disks."
-            #else
             m.note = NativeSnow.note
-            #endif
         } else if let item = item {
             let minutes = started.map { Int(Date().timeIntervalSince($0) / 60) } ?? 0
             let cpu = cpus.first(where: { $0.id == item.cpu })?.name ?? item.cpu
@@ -187,7 +170,6 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
     private var primaryEnabled = true
     /* Menu commands and toolbar items are enabled as the stage's buttons are. */
     private var intel: Process?
-    private var snowWindowID: String?
     #if SNOW_PRIMARY
     @objc func toggleSnowChanges(_ sender: NSMenuItem) {
         guard intel == nil else { return }
@@ -208,162 +190,6 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
 
     private func startSnow(_ supplied: URL?) {
         guard intel == nil, !busy, form == nil else { return }
-        #if SNOW_LEGACY
-        var host = ProcessInfo.processInfo.environment
-        let script = Bundle.main.resourceURL!.appendingPathComponent("Intel/boot-snow.sh")
-        func choose(_ title: String, directory: Bool = false) -> URL? {
-            let panel = NSOpenPanel()
-            panel.message = title
-            panel.canChooseDirectories = directory
-            panel.canChooseFiles = !directory
-            return panel.runModal() == .OK ? panel.url : nil
-        }
-        guard let media = supplied ?? choose("Choose a Snow Leopard disk (.qcow2) or installer image.") else { return }
-        let installed = media.pathExtension.lowercased() == "qcow2"
-        if installed {
-            do { try SnowMedia.validateDisk(media) } catch { show(error); return }
-            UserDefaults.standard.set(media, forKey: "SnowDesktopDisk")
-        }
-        index = urls.count
-        refresh()
-        let parent = media.deletingLastPathComponent()
-        let automatic = SnowMedia.workspace(beside: parent)
-        guard let storage = host["PT_VM_ROOT"].map({ URL(fileURLWithPath: $0) }) ?? automatic
-                ?? choose("Choose a workspace for Snow Leopard on an external volume.", directory: true) else { return }
-        let bundled = Bundle.main.url(forAuxiliaryExecutable: "qemu-snow")
-        if let bundled { host["PT_OPTICS_QEMU"] = bundled.path }
-        let defaults = UserDefaults.standard
-        let saved = defaults.url(forKey: "SnowSMCFile")
-        let remembered = saved.flatMap { SnowMedia.validSMC($0) ? $0 : nil }
-        let configured = host["PT_OSK_FILE"].map { URL(fileURLWithPath: $0) }
-        var smc = configured ?? remembered
-        let options = NSAlert()
-        options.messageText = "Start Snow Leopard"
-        let saveKey = "SnowSave:" + media.standardizedFileURL.path
-        let session = NSPopUpButton()
-        session.addItems(withTitles: ["Keep changes between boots", "Temporary • start from original"])
-        session.selectItem(at: (defaults.object(forKey: saveKey) as? Bool ?? true) ? 0 : 1)
-        let saveName = media.deletingPathExtension().lastPathComponent + ".ptolemy-save"
-        session.toolTip = "Saved changes are stored in " + storage.appendingPathComponent(saveName).path
-            + ". Temporary sessions leave both the original disk and saved changes untouched."
-        let sessionRow = NSStackView(views: [NSTextField(labelWithString: "Session"), session])
-        options.informativeText = installed
-            ? "\(media.lastPathComponent)\nThe original disk stays read-only. Saved sessions keep apps and files in a separate folder. Metal may skip unsupported effects."
-            : "\(media.lastPathComponent)\nInstaller preview. Changes are discarded at shutdown."
-        let mode = NSPopUpButton()
-        mode.addItems(withTitles: ["Standard", "Accelerated graphics (Metal)"])
-        if bundled != nil { mode.selectItem(at: 1) }
-        if media.pathExtension.lowercased() == "qcow2" {
-            mode.addItem(withTitle: "Optimized CPU with standard video")
-        }
-        let audio = NSButton(checkboxWithTitle: "USB audio playback", target: nil, action: nil)
-        let clipboard = NSButton(checkboxWithTitle: "Share text and receive files", target: nil, action: nil)
-        clipboard.toolTip = "In Snow Leopard, open Enable Sharing at Login on PTCLIP once, or open Ptolemy Clipboard for this boot only."
-        let ethernet = NSPopUpButton()
-        ethernet.addItems(withTitles: IntelLaunch.Network.allCases.map { $0.title })
-        let networkRow = NSStackView(views: [NSTextField(labelWithString: "Network"), ethernet])
-        let settingsKey = "SnowDisplay:" + media.standardizedFileURL.path
-        let savedDisplay = defaults.dictionary(forKey: settingsKey) as? [String: String]
-        let audioKey = "SnowAudio:" + media.standardizedFileURL.path
-        audio.state = installed && (defaults.object(forKey: audioKey) as? Bool ?? (bundled != nil)) ? .on : .off
-        audio.toolTip = "The bundled accelerated and optimized CPU modes provide 44.1 kHz, 16-bit stereo."
-        let clipKey = "SnowClipboard:" + media.standardizedFileURL.path
-        clipboard.state = installed && bundled != nil && (defaults.object(forKey: clipKey) as? Bool ?? true) ? .on : .off
-        let display = NSPopUpButton()
-        display.addItems(withTitles: IntelLaunch.resolutions.map(displayName))
-        display.selectItem(at: IntelLaunch.resolutions.firstIndex(of: savedDisplay?["mode"] ?? "") ?? (installed ? 1 : 0))
-        let profile = ProfilePopUp()
-        profile.addItems(withTitles: ["Recommended (Window)", "Recommended (Full Screen)", "Custom"])
-        profile.selectItem(at: displayProfiles.firstIndex(of: savedDisplay?["profile"] ?? "") ?? 0)
-        profile.custom = display
-        profile.target = profile
-        profile.action = #selector(ProfilePopUp.changed)
-        profile.changed()
-        profile.toolTip = "Recommended fits a tested resolution to this Mac. Custom starts full screen at the selected resolution."
-        let profileRow = NSStackView(views: [NSTextField(labelWithString: "Display"), profile])
-        let displayRow = NSStackView(views: [NSTextField(labelWithString: "Custom"), display])
-        let replace = NSButton(checkboxWithTitle: "Choose another AppleSMC file", target: nil, action: nil)
-        let memory = NSPopUpButton()
-        memory.addItems(withTitles: ["2 GB", "4 GB"])
-        memory.selectItem(at: 1)
-        let cores = NSPopUpButton()
-        cores.addItems(withTitles: ["1 core", "2 cores", "4 cores"])
-        cores.selectItem(at: 2)
-        let hardware = NSStackView(views: [NSTextField(labelWithString: "Memory"), memory,
-                                            NSTextField(labelWithString: "CPU"), cores])
-        let stack = NSStackView(views: [mode, profileRow, displayRow, hardware, networkRow, audio])
-        if installed { stack.insertArrangedSubview(sessionRow, at: 0) }
-        if installed && bundled != nil { stack.addArrangedSubview(clipboard) }
-        if smc != nil { stack.addArrangedSubview(replace) }
-        else { stack.addArrangedSubview(NSTextField(labelWithString: "One-time setup requires a local AppleSMC file.")) }
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.frame.size = stack.fittingSize
-        options.accessoryView = stack
-        options.addButton(withTitle: "Start")
-        options.addButton(withTitle: "Cancel")
-        guard options.runModal() == .alertFirstButtonReturn else { return }
-        if smc == nil || replace.state == .on {
-            smc = choose("Choose your 64-byte AppleSMC file. Ptolemy remembers only its location.")
-        }
-        guard let smc else { return }
-        guard SnowMedia.validSMC(smc) else {
-            show(InstallError("Choose a readable AppleSMC file with 64 printable ASCII characters."))
-            return
-        }
-        if configured == nil || replace.state == .on { defaults.set(smc, forKey: "SnowSMCFile") }
-        if mode.indexOfSelectedItem > 0 {
-            if host["PT_OPTICS_QEMU"]?.isEmpty != false {
-                guard let binary = choose("Select the trusted private Ptolemy qemu-system-x86_64 executable.") else { return }
-                host["PT_OPTICS_QEMU"] = binary.path
-            }
-        } else {
-            host.removeValue(forKey: "PT_OPTICS_QEMU")
-        }
-        do {
-            let fullScreen = profile.indexOfSelectedItem != 0
-            let custom = IntelLaunch.resolutions[display.indexOfSelectedItem]
-            let recommended = bundled == nil && mode.indexOfSelectedItem == 1 ? "1024x768"
-                : IntelLaunch.recommended(hostScreen(), fullScreen: fullScreen)
-            let plan = try IntelLaunch(script: script, media: media, storage: storage, smc: smc, host: host,
-                                       audio: audio.state == .on, clipboard: clipboard.state == .on,
-                                       network: IntelLaunch.Network.allCases[ethernet.indexOfSelectedItem],
-                                       resolution: profile.indexOfSelectedItem == 2 ? custom : recommended,
-                                       fullScreen: fullScreen,
-                                       cpuOnly: mode.indexOfSelectedItem == 2,
-                                       saveChanges: installed && session.indexOfSelectedItem == 0,
-                                       ramMB: [2048, 4096][memory.indexOfSelectedItem],
-                                       cores: [1, 2, 4][cores.indexOfSelectedItem],
-                                       sharedDisplay: bundled != nil)
-            let child = Process()
-            child.executableURL = URL(fileURLWithPath: "/bin/sh")
-            child.arguments = plan.arguments
-            let windowID = UUID().uuidString
-            child.environment = plan.environment.merging(["PT_SNOW_WINDOW": windowID]) { _, new in new }
-            child.terminationHandler = { [weak self] task in
-                DispatchQueue.main.async {
-                    self?.intel = nil
-                    self?.snowWindowID = nil
-                    self?.refresh()
-                    if task.terminationStatus == 73 {
-                        self?.show(InstallError("Couldn’t open \(saveName). Check that the original disk is unchanged and the save isn’t open in another window. A temporary session leaves this save untouched."))
-                    } else if task.terminationStatus != 0 {
-                        self?.show(InstallError("Snow Leopard stopped. Check the disk, workspace, AppleSMC file, UTM, Python 3 and lld-link."))
-                    }
-                }
-            }
-            try child.run()
-            if installed {
-                defaults.set(session.indexOfSelectedItem == 0, forKey: saveKey)
-                defaults.set(audio.state == .on, forKey: audioKey)
-                if bundled != nil { defaults.set(clipboard.state == .on, forKey: clipKey) }
-            }
-            defaults.set(["profile": displayProfiles[profile.indexOfSelectedItem], "mode": custom], forKey: settingsKey)
-            snowWindowID = windowID
-            intel = child
-            refresh()
-        } catch { show(error) }
-        #else
         func choose(_ title: String, folder: Bool = false) -> URL? {
             let panel = NSOpenPanel()
             panel.message = title
@@ -407,7 +233,6 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             index = urls.count
             refresh()
         } catch { show(error) }
-        #endif
     }
     func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
         switch item.action {
@@ -469,18 +294,10 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
     }
     @objc func primaryAction() {
         if index == urls.count {
-            #if !SNOW_LEGACY
             if let child = intel {
                 NSRunningApplication(processIdentifier: child.processIdentifier)?.activate(options: [.activateAllWindows])
                 return
             }
-            #else
-            if let id = snowWindowID {
-                DistributedNotificationCenter.default().postNotificationName(
-                    Notification.Name("org.ptolemy.showSnow"), object: id, userInfo: nil, deliverImmediately: true)
-                return
-            }
-            #endif
             startSnow(snowDisk.flatMap { FileManager.default.isReadableFile(atPath: $0.path) ? $0 : nil })
             return
         }

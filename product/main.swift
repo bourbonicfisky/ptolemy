@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import Foundation
 
-#if !SNOW_LEGACY
 if CommandLine.arguments.dropFirst().first == "--check-native-desktop" {
     do {
         guard let disk = NativeSnow.disk else { throw InstallError("Choose a native Snow Leopard disk first.") }
@@ -14,7 +13,6 @@ if CommandLine.arguments.dropFirst().first == "--check-native-desktop" {
         exit(1)
     }
 }
-#endif
 
 if CommandLine.arguments.contains("--self-test") {
     do { try productSelfTest() } catch {

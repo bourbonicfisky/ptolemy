@@ -10,73 +10,12 @@ func productSelfTest() throws {
     let fm = FileManager.default
     let root = fm.temporaryDirectory.appendingPathComponent("ptolemy-product-test-" + UUID().uuidString)
     let intelDisk = root.appendingPathComponent("Snow Leopard.qcow2")
-    #if SNOW_LEGACY
-    let intel = try IntelLaunch(script: root, media: intelDisk, storage: root, smc: root,
-                                host: ["PT_NEW_DISK_GIB": "20", "PT_SAVE_CHANGES": "1", "PT_AUDIO": "1", "PT_CLIPBOARD": "1", "PT_NETWORK": "nat", "PT_RESOLUTION": "1600x900"])
-    try check(intel.arguments.last == "--installed" && intel.environment["PT_SNAPSHOT"] == "1"
-              && intel.environment["PT_TARGET"] == intelDisk.path && intel.environment["PT_NEW_DISK_GIB"] == nil
-              && intel.environment["PT_SAVE_CHANGES"] == nil && intel.environment["PT_AUDIO"] == nil && intel.environment["PT_CLIPBOARD"] == nil && intel.environment["PT_NETWORK"] == nil && intel.environment["PT_RESOLUTION"] == nil, "Intel installed snapshot isolation")
-    try check(intel.environment["PT_RAM_MB"] == "4096" && intel.environment["PT_CPUS"] == "4",
-              "Snow Leopard defaults")
-    let custom = try IntelLaunch(script: root, media: intelDisk, storage: root, smc: root,
-                                host: ["PT_OPTICS_QEMU": "/private/qemu"], audio: true, clipboard: true, saveChanges: true, ramMB: 2048, cores: 2, sharedDisplay: true)
-    try check(custom.environment["PT_SAVE_CHANGES"] == "1" && custom.environment["PT_SNAPSHOT"] == "1", "Saved changes protect the original image")
-    try check(custom.environment["PT_AUDIO"] == "1" && custom.environment["PT_CLIPBOARD"] == "1" && custom.environment["PT_NETWORK"] == nil,
-              "Sharing text leaves Internet access off")
-    try check(custom.environment["PT_RAM_MB"] == "2048" && custom.environment["PT_CPUS"] == "2"
-              && custom.environment["PT_DIRECT_POINTER"] == "1" && custom.environment["PT_NATIVE_CURSOR"] == "1"
-              && custom.environment["PT_SHARED_SCANOUT"] == "1" && custom.environment["PT_FRAME_NOTIFY"] == "1"
-              && custom.environment["PT_SNOW_QUIET"] == "1" && custom.environment["PT_RV_DEGRADED"] == "1", "Snow Leopard custom resources and display")
-    let cpu = try IntelLaunch(script: root, media: intelDisk, storage: root, smc: root,
-                              host: ["PT_OPTICS_QEMU": "/private/qemu", "PT_TRACE_X1600": "1"], cpuOnly: true)
-    try check(cpu.environment["PT_CPU_ONLY"] == "1" && cpu.environment["PT_SNOW_JIT"] == "1"
-              && cpu.environment["PT_TRACE_X1600"] == nil && cpu.environment["PT_RV_METAL"] == nil
-              && cpu.environment["PT_FRAME_NOTIFY"] == nil && cpu.environment["PT_NATIVE_CURSOR"] == nil && cpu.environment["PT_SNAPSHOT"] == "1", "Intel CPU mode with standard video")
-    let accelerated = try IntelLaunch(script: root, media: intelDisk, storage: root, smc: root,
-                                      host: ["PT_OPTICS_QEMU": "/private/qemu"], audio: true, network: .isolated)
-    try check(accelerated.environment["PT_RV_DEGRADED"] == nil && accelerated.environment["PT_AUDIO"] == "1"
-              && accelerated.environment["PT_FRAME_NOTIFY"] == nil
-              && accelerated.environment["PT_NETWORK"] == "isolated" && accelerated.environment["PT_SNAPSHOT"] == "1",
-              "Intel accelerated snapshot with isolated devices")
-    var hostScreenTest = HostScreen(safeW: 1600, safeH: 900, visibleX: 0, visibleY: 0,
-                                    visibleW: 1600, visibleH: 853, title: 32, scale: 2)
-    for key in ["PT_SNOW_NEON", "PT_SNOW_CHAIN", "PT_SNOW_POSTED", "PT_SNOW_GPU_SCAN", "PT_SNOW_INLINE_SD"] {
-        #if SNOW_EXPERIMENTAL
-        try check(custom.environment[key] == "1", "Private shared Metal desktop enables \(key)")
-        #else
-        try check(custom.environment[key] == nil, "Default desktop leaves \(key) off")
-        #endif
-        try check(cpu.environment[key] == nil && accelerated.environment[key] == nil, "Limit \(key) to shared Metal")
-    }
-    try check(IntelLaunch.recommended(hostScreenTest, fullScreen: false) == "1280x800"
-              && IntelLaunch.recommended(hostScreenTest, fullScreen: true) == "1600x900", "Snow profile fit")
-    hostScreenTest.safeW = 1920
-    hostScreenTest.safeH = 1080
-    try check(IntelLaunch.recommended(hostScreenTest, fullScreen: true) == "1920x1080"
-              && IntelLaunch.recommended(hostScreenTest, fullScreen: false) == "1280x800", "Snow full HD fit")
-    hostScreenTest.visibleW = 1100
-    try check(IntelLaunch.recommended(hostScreenTest, fullScreen: false) == "1024x768", "Snow small screen")
-    for size in ["1280x800", "1600x900", "1920x1080"] {
-        let wide = try IntelLaunch(script: root, media: intelDisk, storage: root, smc: root,
-                                   host: ["PT_OPTICS_QEMU": "/private/qemu"], network: .nat,
-                                   resolution: size, fullScreen: true, sharedDisplay: true)
-        try check(wide.environment["PT_NETWORK"] == "nat" && wide.environment["PT_RESOLUTION"] == size
-                  && wide.environment["PT_NATIVE_CURSOR"] == "1" && wide.environment["PT_SNOW_FULLSCREEN"] == "1", "Shared Ethernet with widescreen Metal")
-    }
-    try check((try? IntelLaunch(script: root, media: intelDisk, storage: root, smc: root,
-                                host: [:], resolution: "1280x768")) == nil, "Reject unknown resolution")
-    let dvd = try IntelLaunch(script: root, media: root.appendingPathComponent("Retail.DMG"),
-                              storage: root, smc: root, host: ["PT_TARGET": intelDisk.path, "PT_OPTICS_QEMU": "/private/qemu"], sharedDisplay: true)
-    try check(dvd.environment["PT_SNOW_QUIET"] == nil && dvd.environment["PT_RV_DEGRADED"] == nil && dvd.environment["PT_TARGET"] == nil && dvd.environment["PT_RV_METAL"] == "1"
-              && dvd.arguments.last?.hasSuffix("Retail.DMG") == true, "Intel installer dispatch")
-    #endif
     try fm.createDirectory(at: root, withIntermediateDirectories: false)
     defer { try? fm.removeItem(at: root) }
     var qcow = Data(repeating: 0, count: 104)
     qcow.replaceSubrange(0..<8, with: [81, 70, 73, 251, 0, 0, 0, 3])
     try qcow.write(to: intelDisk)
     try SnowMedia.validateDisk(intelDisk)
-    #if !SNOW_LEGACY
     #if SNOW_PRIMARY
     let panelScreen = HostScreen(safeW: 1920, safeH: 1080, visibleX: 0, visibleY: 0,
                                  visibleW: 1920, visibleH: 1080, title: 28, scale: 2)
@@ -92,7 +31,6 @@ func productSelfTest() throws {
     v2[7] = 2
     try v2.write(to: intelDisk)
     try reject { try NativeSnow.validate(intelDisk) }
-    #endif
     for byte in [0, 7, 12, 79] {
         var invalid = qcow
         invalid[byte] = 4
@@ -111,14 +49,8 @@ func productSelfTest() throws {
         try check(SnowMedia.isSnowInstaller(root) == (v == "10.6" || v == "10.6.8"), "Route installer by version")
     }
     try fm.removeItem(at: root.appendingPathComponent("System"))
-    #if SNOW_LEGACY
-    if let binary = Bundle.main.url(forAuxiliaryExecutable: "qemu-snow") {
-        try check(fm.isExecutableFile(atPath: binary.path), "Bundled Snow Leopard emulator must be executable")
-    }
-    #else
     try check(Bundle.main.url(forAuxiliaryExecutable: "ptolemy-snow") != nil, "Missing native viewer")
     try check(Bundle.main.url(forResource: "boot-snow", withExtension: "sh", subdirectory: "Intel") == nil, "Legacy boot script in native bundle")
-    #endif
     print("PASS: Snow Leopard media routing, disk validation and setup")
     func reject(_ body: () throws -> Void) throws {
         var rejected = false
