@@ -60,8 +60,17 @@ typedef enum {
     PT_R2_HALF,
     PT_R2_OUTPUT,
     PT_R2_ALT_TEMP,
-    PT_R2_ADDR /* the PVS address register A0 (a destination only; read through `relative`) */
+    PT_R2_ADDR, /* the PVS address register A0 (a destination only; read through `relative`) */
+    PT_R2_R500_INLINE
 } PtR2ShaderBank;
+
+/* Internal word image for unscaled RV530 programs, followed by two
+ * reserved words and six words per instruction. */
+#define PT_R2_R500_US 0x52563533u
+static inline uint32_t pt_r2_r500_inline_bits(unsigned value) {
+    /* Unsigned 4:3 floating point, exponent bias 7. */
+    return ((120u + (value >> 3)) << 23) | ((value & 7) << 20);
+}
 /* relative: 0 absolute; 1-4 the index is index + A0.xyzw[relative - 1] (PVS constants only; outside 0..255 reads 0). */
 typedef struct {
     uint8_t type, bank, index, swizzle[4], absolute, negate, relative;
@@ -106,7 +115,10 @@ typedef enum {
     /* ME_EXP_BASE2_DX (2^floor(A), A > 128 ? 0 : frac(A), 2^A, 1) and ME_LOG_BASE2_DX (exponent of |A|, its mantissa in
      * [1,2), log2|A|, 1; A = 0: -FLT_MAX, 1, -FLT_MAX, 1) of the W operand (R5xx Acceleration 1.5, 7.x math engine). */
     PT_R2_OP_EXP_DX,
-    PT_R2_OP_LOG_DX
+    PT_R2_OP_LOG_DX,
+    PT_R2_OP_DDX,
+    PT_R2_OP_DDY,
+    PT_R2_OP_MUX_EQ
 } PtR2ShaderOp;
 typedef struct {
     PtR2ShaderOperand rgb_source[3], alpha_source[3];
@@ -146,6 +158,19 @@ typedef struct {
     uint32_t words[PT_R2_SHADER_WORDS];
     PtR2ShaderStep step[PT_R2_SHADER_STEPS];
 } PtR2ShaderIR;
+
+/* A single CPU invocation or compute test has no fragment quad. */
+static inline int pt_r2_shader_needs_quad(const PtR2ShaderIR *p) {
+    if (p->stage != PT_R2_SHADER_US)
+        return 0;
+    for (unsigned k = 0; k < p->step_count; ++k) {
+        const PtR2ShaderStep *s = &p->step[k];
+        if (s->kind == PT_R2_STEP_US &&
+            (s->u.us.rgb_op == PT_R2_OP_DDX || s->u.us.rgb_op == PT_R2_OP_DDY))
+            return 1;
+    }
+    return 0;
+}
 
 typedef struct {
     uint32_t abi, input_count, output_count, constant_count;

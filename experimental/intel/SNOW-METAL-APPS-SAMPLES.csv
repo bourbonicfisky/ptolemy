@@ -1,0 +1,5 @@
+build,boot,workload,sample1_ms,sample2_ms,sample3_ms,sample4_ms,sample5_ms
+81,1,finder,47.64,48.19,44.84,43.22,41.59
+81,1,textedit,1398.41,1204.86,916.07,991.42,957.86
+81,2,finder,44.15,52.08,45.93,38.00,42.84
+81,2,textedit,1605.27,1343.01,972.13,999.67,1039.09

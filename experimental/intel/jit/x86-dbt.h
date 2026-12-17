@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#pragma once
+#include "x86-system.h"
+
+// Private to one serialized CPU. No guest register or native entry escapes.
+typedef struct X86DBT X86DBT;
+typedef struct {
+#ifdef PT_XNU_PROFILE
+    uint64_t compile_ns;
+#endif
+    uint64_t events, exceptions, recovered;
+    uint64_t compiled, invalidated, flushes, blocks, exits, instructions, user, compat;
+} X86DBTStats;
+
+#ifdef PT_XNU_PROFILE
+typedef enum {
+    DBT_GUARD, DBT_FETCH, DBT_COLD, DBT_DECODE, DBT_LIMIT,
+    DBT_SIMD, DBT_STRING, DBT_EXIT, DBT_REASONS
+} X86DBTReason;
+X86DBTReason x86_dbt_reason(const X86DBT *);
+#endif
+
+X86DBT *x86_dbt_create(void);
+void x86_dbt_destroy(X86DBT *);
+void x86_dbt_set_coherent(X86DBT *, bool coherent);
+void x86_dbt_set_watch_regions(X86DBT *, bool enabled);
+void x86_dbt_flush(X86DBT *);
+void x86_dbt_ram_written(X86DBT *, uint64_t pa, size_t len);
+X86DBTStats x86_dbt_stats(const X86DBT *);
+// The caller handles the entry PC. Stop before subsequent watched PCs or
+// external deadlines. Between calls watch slots may be retired, but adding
+// a stop requires a fresh cache because a block can span that address.
+// Zero means execute exactly one step through the precise CPU path.
+unsigned x86_dbt_run(X86DBT *, X86Memory *, X86System *, unsigned budget,
+                     const uint8_t watch[65536]);
+
+// Retry a rejected block with an independently compiled single instruction.
+// Both paths respect the same event and privilege checks.
+unsigned x86_dbt_dispatch(X86DBT *,X86Memory *,X86System *,unsigned budget,
+                          const uint8_t watch[65536]);

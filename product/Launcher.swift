@@ -303,12 +303,12 @@ struct Look {
 struct StageModel {
     var guest: Guest?  // nil: no machine is selected
     var status = "", name = "", system = "", specs = "", note = "", primary = ""
-    var primaryEnabled = true, actionsEnabled = false, busy = false
+    var primaryEnabled = true, actionsEnabled = false, busy = false, snow = false
 }
 struct RowModel {
     var guest: Guest?
     var name = "", system = "", state = ""
-    var running = false
+    var running = false, snow = false
 }
 
 /* A capsule button in the guest's manner: Aqua's gloss with a hard line across the middle. primary: the one action that
@@ -590,11 +590,11 @@ final class StageView: NSView {
         dock.look = k
         dock.items.forEach { $0.isEnabled = model.actionsEnabled }
         let has = model.guest != nil
-        plate.image = model.guest.flatMap(Art.tile)
+        plate.image = model.snow ? NSImage(systemSymbolName: "snowflake", accessibilityDescription: "Snow Leopard") : model.guest.flatMap(Art.tile)
         plate.isHidden = !has
         hint.isHidden = has
-        dock.isHidden = !has
-        [sharedHead, sharedText, netHead, netText].forEach { $0.isHidden = !has }
+        dock.isHidden = !has || model.snow
+        [sharedHead, sharedText, netHead, netText].forEach { $0.isHidden = !has || model.snow }
         if model.busy { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
         spinner.appearance = NSAppearance(named: .aqua)  // on the white well
         needsLayout = true
@@ -715,7 +715,7 @@ final class MachineCell: NSTableCellView {
         name.stringValue = m.name
         system.stringValue = m.system
         state.stringValue = m.state
-        tile.image = m.guest.flatMap(Art.tile) ?? NSImage(systemSymbolName: "questionmark.square.dashed", accessibilityDescription: nil)
+        tile.image = m.guest.flatMap(Art.tile) ?? NSImage(systemSymbolName: m.snow ? "snowflake" : "questionmark.square.dashed", accessibilityDescription: nil)
         dot.isHidden = !m.running
     }
 }
@@ -723,7 +723,7 @@ final class MachineCell: NSTableCellView {
 /* The sidebar: the machines in the system's source list (selection, arrow keys, VoiceOver are the table's own). */
 final class SidebarController: NSViewController, NSTableViewDataSource, NSTableViewDelegate {
     private let table = NSTableView(), scroll = NSScrollView()
-    private let foot = NSTextField(wrappingLabelWithString: "Drop a Mac OS 9, Jaguar, Panther, Tiger or Leopard install disc image onto the window to add a machine.")
+    private let foot = NSTextField(wrappingLabelWithString: "Drop an installer or a Snow Leopard disk (.qcow2) here to open it.")
     private var rows = [RowModel](), setting = false
     var selected: ((Int) -> Void)?
     var moved: ((Int, Int) -> Void)?  // a row dragged from one place to the gap before another
@@ -788,6 +788,7 @@ final class SidebarController: NSViewController, NSTableViewDataSource, NSTableV
     }
     /* Rows are rearranged by dragging; a disc image dropped on the window is not a row and goes to the window. */
     func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
+        guard !rows[row].snow else { return nil }
         let item = NSPasteboardItem()
         item.setString(String(row), forType: .ptMachineRow)
         return item
@@ -797,6 +798,7 @@ final class SidebarController: NSViewController, NSTableViewDataSource, NSTableV
         proposedDropOperation op: NSTableView.DropOperation
     ) -> NSDragOperation {
         guard info.draggingSource as? NSTableView === table else { return [] }
+        if row >= rows.count && rows.last?.snow == true { return [] }
         if op == .on { tableView.setDropRow(row, dropOperation: .above) }
         return .move
     }
@@ -900,7 +902,7 @@ final class MainWindow: NSObject, NSToolbarDelegate {
 final class NewMachineForm: NSObject {
     let window: NSWindow
     let name = NSTextField(string: "Tiger"),
-        chosen = NSTextField(wrappingLabelWithString: "Choose a Mac OS 9, Jaguar, Panther, Tiger or Leopard install disc image, or drop it onto the window."),
+        chosen = NSTextField(wrappingLabelWithString: "Choose an installer or an existing Snow Leopard disk (.qcow2)."),
         diskLabel = NSTextField(labelWithString: "40 GB"),
         slider = NSSlider(value: 40, minValue: 8, maxValue: 2047, target: nil, action: nil)
     var choose: (() -> Void)?, create: (() -> Void)?, cancel: (() -> Void)?
@@ -910,7 +912,7 @@ final class NewMachineForm: NSObject {
         super.init()
         let title = NSTextField(labelWithString: "New Machine")
         title.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
-        let pick = NSButton(title: "Choose Install DVD…", target: self, action: #selector(pressChoose))
+        let pick = NSButton(title: "Choose Disk or Installer…", target: self, action: #selector(pressChoose))
         let no = NSButton(title: "Cancel", target: self, action: #selector(pressCancel))
         let yes = NSButton(title: "Create and Install", target: self, action: #selector(pressCreate))
         yes.keyEquivalent = "\r"
@@ -933,7 +935,7 @@ final class NewMachineForm: NSObject {
         source.orientation = .vertical
         source.alignment = .leading
         source.spacing = 6
-        let grid = NSGridView(views: [[head("Install DVD:"), source], [head("Name:"), name], [head("Disk size:"), disk]])
+        let grid = NSGridView(views: [[head("Image:"), source], [head("Name:"), name], [head("Disk size:"), disk]])
         grid.rowSpacing = 14
         grid.columnSpacing = 10
         grid.column(at: 0).xPlacement = .trailing
@@ -1151,7 +1153,8 @@ func mainMenu(target: AnyObject) -> NSMenu {
         menu(
             "Machine",
             [
-                item("Start", #selector(PtolemyApp.primaryAction), "r", to: target), .separator(),
+                item("Start", #selector(PtolemyApp.primaryAction), "r", to: target),
+                item("Open Snow Leopard…", #selector(PtolemyApp.openIntel), "", to: target), .separator(),
                 // The running machine's own commands (owner 6.12): its window may be in full screen on another desktop,
                 // where the menu bar is the guest's. Each item carries the engine's command (guest_window_macos.m).
                 command("Show the Machine", "show"), command("Pause or Resume", "pause"), command("Restart", "reset"),
@@ -1161,6 +1164,20 @@ func mainMenu(target: AnyObject) -> NSMenu {
                 .separator(), command("Full Screen On or Off", "fullscreen"), command("Move to Other Display", "display"),
                 command("Take Screenshot", "screenshot"), command("Mute or Unmute Sound", "mute"),
             ]))
+    #if SNOW_PRIMARY
+    let choices = (["auto"] + NativeSnow.panels).map { mode -> NSMenuItem in
+        let title = mode == "auto" ? "Fit to Display" : mode.replacingOccurrences(of: "x", with: " × ")
+        let entry = item(title, #selector(PtolemyApp.chooseSnowPanel(_:)), to: target)
+        entry.representedObject = mode
+        entry.state = NativeSnow.preference == mode ? .on : .off
+        return entry
+    }
+    let machine = bar.item(withTitle: "Machine")?.submenu
+    machine?.insertItem(menu("Snow Leopard Resolution", choices), at: 2)
+    let save = item("Keep Snow Leopard Changes", #selector(PtolemyApp.toggleSnowChanges(_:)), to: target)
+    save.state = NativeSnow.keepChanges ? .on : .off
+    machine?.insertItem(save, at: 3)
+    #endif
     bar.addItem(
         menu(
             "View",
@@ -1184,4 +1201,273 @@ func mainMenu(target: AnyObject) -> NSMenu {
     bar.addItem(help)
     NSApp.helpMenu = help.submenu
     return bar
+}
+
+// Keep Intel experiments separate from the PowerPC machine library and disks.
+#if !SNOW_LEGACY
+// The external test media live under VM-Tests. No guest binaries or
+// secrets are copied into the application bundle.
+enum NativeSnow {
+    static let diskKey = "NativeSnowDisk"
+    #if SNOW_PRIMARY
+    static let panels = ["1024x768", "1280x800", "1600x900", "1920x1080"]
+    static let panelKey = "NativeSnowPanel"
+    static var preference: String {
+        let choice = UserDefaults.standard.string(forKey: panelKey) ?? "auto"
+        return panels.contains(choice) ? choice : "auto"
+    }
+    static func panel(for screen: HostScreen?, choice: String) -> String {
+        if panels.contains(choice) { return choice }
+        guard let screen else { return "1600x900" }
+        let area = profileMode(screen, classic: false, card: "X1600", fullScreen: false, fixed: false)
+        return panels.last { mode in
+            let size = mode.split(separator: "x").compactMap { Double($0) }
+            return size[0] <= area.width && size[1] <= area.height
+        } ?? panels[0]
+    }
+    static var resolution: String { panel(for: hostScreen(), choice: preference) }
+    static var specs: String {
+        "Radeon X1600 · Metal · 1 CPU · 1 GB · " + resolution.replacingOccurrences(of: "x", with: " × ")
+    }
+    #else
+    static let specs = "Native ARM64 translation · 1 CPU · 1 GB · 1024 × 768"
+    #endif
+    static let saveKey = "NativeSnowKeepChanges"
+    static var keepChanges: Bool { UserDefaults.standard.bool(forKey: saveKey) }
+    static var note: String {
+        #if SNOW_PRIMARY
+        if keepChanges {
+            return "Changes are saved beside the disk. Shut down from the guest Apple menu before closing."
+        }
+        #endif
+        return "Temporary session. Closing the guest window discards changes. Saved overlays are not loaded."
+    }
+    static let fm = FileManager.default
+    static var root: URL {
+        if let path = ProcessInfo.processInfo.environment["PT_NATIVE_SNOW_ROOT"], !path.isEmpty {
+            return URL(fileURLWithPath: path, isDirectory: true)
+        }
+        // VM-Tests/work/optics/Ptolemy-Native-140.app
+        return Bundle.main.bundleURL.deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+    }
+
+    static var disk: URL? {
+        if let url = UserDefaults.standard.url(forKey: diskKey) { return url }
+        let local = root.appendingPathComponent("targets/Snow-Desktop-02.qcow2")
+        return fm.isReadableFile(atPath: local.path) ? local : nil
+    }
+
+    static var media: URL {
+        UserDefaults.standard.url(forKey: "NativeSnowBootFiles") ?? root.appendingPathComponent("prior-runs")
+    }
+
+    static func bootFiles(_ folder: URL) -> [URL] {
+        let kernel = folder.appendingPathComponent("mach_kernel")
+        return [fm.isReadableFile(atPath: kernel.path) ? kernel : folder.appendingPathComponent("esp/mach_kernel"),
+                folder.appendingPathComponent("Extensions.mkext")]
+    }
+
+    static var smc: URL {
+        if let path = ProcessInfo.processInfo.environment["PT_OSK_FILE"], !path.isEmpty {
+            return URL(fileURLWithPath: path)
+        }
+        return UserDefaults.standard.url(forKey: "NativeSnowSMC") ??
+            fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Ptolemy/AppleSMC.txt")
+    }
+
+    static func validate(_ url: URL) throws {
+        guard url.pathExtension.lowercased() == "qcow2" else {
+            throw InstallError("Native Snow Leopard needs an installed .qcow2 disk. Installer DVDs are unsupported.")
+        }
+        try SnowMedia.validateDisk(url)
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        guard try file.read(upToCount: 8)?.last == 3 else {
+            throw InstallError("Choose a standalone QCOW2 version 3 disk for native Snow Leopard.")
+        }
+    }
+
+    static func validKey(_ key: URL) -> Bool {
+        guard let attributes = try? fm.attributesOfItem(atPath: key.path),
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
+              let mode = attributes[.posixPermissions] as? NSNumber,
+              mode.intValue & 0o077 == 0 else { return false }
+        return SnowMedia.validSMC(key)
+    }
+
+    static func process(disk: URL, folder: URL, key: URL, check: Bool = false) throws -> Process {
+        try validate(disk)
+        let files = bootFiles(folder)
+        for file in files { try regular(file) }
+        guard validKey(key) else {
+            throw InstallError("Choose your own 64-byte AppleSMC file with owner-only permissions.")
+        }
+        guard let viewer = Bundle.main.url(forAuxiliaryExecutable: "ptolemy-snow") else {
+            throw InstallError("The native Snow Leopard viewer is missing from this build.")
+        }
+        let child = Process()
+        child.executableURL = viewer
+        child.arguments = [check ? "--check-desktop" : "--disk", disk.path] + files.map { $0.path }
+        child.environment = ["PT_OSK_FILE": key.path, "HOME": fm.homeDirectoryForCurrentUser.path,
+                             "TMPDIR": fm.temporaryDirectory.path, "PATH": "/usr/bin:/bin"]
+        #if SNOW_PRIMARY
+        child.environment?["PT_XNU_PANEL"] = resolution
+        if !check && keepChanges {
+            child.environment?["PT_XNU_OVERLAY"] = disk.resolvingSymlinksInPath()
+                .appendingPathExtension("ptolemy.sqlite").path
+        }
+        #endif
+        return child
+    }
+}
+#endif
+
+#if SNOW_LEGACY
+struct IntelLaunch {
+    enum Network: String, CaseIterable {
+        case none, isolated, nat
+
+        var title: String {
+            switch self {
+            case .none: return "Off"
+            case .isolated: return "Isolated (no Internet)"
+            case .nat: return "Shared Internet & LAN (NAT)"
+            }
+        }
+    }
+
+    static let resolutions = ["1024x768", "1280x800", "1600x900", "1920x1080"]
+
+    // Use the PPC profile's available area. Optics accepts only timings
+    // that the guest driver and shared framebuffer both support.
+    static func recommended(_ screen: HostScreen?, fullScreen: Bool) -> String {
+        guard let screen else { return "1280x800" }
+        let area = profileMode(screen, classic: false, card: "X1600", fullScreen: fullScreen, fixed: false)
+        return resolutions.last { mode in
+            let size = mode.split(separator: "x").compactMap { Double($0) }
+            return size[0] <= area.width && size[1] <= area.height
+        } ?? "1024x768"
+    }
+
+    let arguments: [String]
+    let environment: [String: String]
+
+    init(script: URL, media: URL, storage: URL, smc: URL, host: [String: String],
+         audio: Bool = false, clipboard: Bool = false, network: Network = .none, resolution: String = "1024x768", fullScreen: Bool = false,
+         cpuOnly: Bool = false, saveChanges: Bool = false,
+         ramMB: Int = 4096, cores: Int = 4, sharedDisplay: Bool = false) throws {
+        guard [2048, 4096].contains(ramMB), [1, 2, 4].contains(cores) else {
+            throw InstallError("Unsupported Snow Leopard memory or CPU count.")
+        }
+        let ext = media.pathExtension.lowercased()
+        let installed = ext == "qcow2"
+        guard installed || ["iso", "dmg", "cdr", "toast"].contains(ext) else {
+            throw InstallError("Select a Snow Leopard installer or a standalone .qcow2 disk.")
+        }
+        var env = host.filter { !$0.key.hasPrefix("PT_") }
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["PT_WINDOW"] = "1"
+        env["PT_RAM_MB"] = String(ramMB)
+        env["PT_CPUS"] = String(cores)
+        env["PT_LAUNCHER"] = "1"
+        env["PT_VM_ROOT"] = storage.path
+        env["PT_OSK_FILE"] = smc.path
+        if installed {
+            env["PT_TARGET"] = media.path
+            env["PT_SNAPSHOT"] = "1"
+            if saveChanges { env["PT_SAVE_CHANGES"] = "1" }
+        }
+        if audio { env["PT_AUDIO"] = "1" }
+        if clipboard && installed { env["PT_CLIPBOARD"] = "1" }
+        if network != .none { env["PT_NETWORK"] = network.rawValue }
+        if fullScreen { env["PT_SNOW_FULLSCREEN"] = "1" }
+        guard Self.resolutions.contains(resolution) else {
+            throw InstallError("Unsupported Snow Leopard resolution.")
+        }
+        if resolution != "1024x768" {
+            guard sharedDisplay || cpuOnly || host["PT_OPTICS_QEMU"]?.isEmpty != false else {
+                throw InstallError("Use the bundled Metal engine or standard video for widescreen modes.")
+            }
+            env["PT_RESOLUTION"] = resolution
+        }
+        if cpuOnly && (!installed || host["PT_OPTICS_QEMU"]?.isEmpty != false) {
+            throw InstallError("CPU mode requires an installed disk and a private emulator.")
+        }
+        if let emulator = host["PT_OPTICS_QEMU"], !emulator.isEmpty {
+            env["PT_OPTICS_QEMU"] = emulator
+            if sharedDisplay && !cpuOnly {
+                env["PT_SHARED_SCANOUT"] = "1"
+                env["PT_DIRECT_POINTER"] = "1"
+                env["PT_NATIVE_CURSOR"] = "1"
+                env["PT_FRAME_NOTIFY"] = "1"
+                // A refused shader otherwise stops every subsequent Finder update.
+                // Only the bundled snapshot desktop can skip unsupported draws.
+                if installed {
+                    env["PT_RV_DEGRADED"] = "1"
+                    env["PT_SNOW_QUIET"] = "1"
+                    #if SNOW_EXPERIMENTAL
+                    // Private comparison build, only for the shared Metal desktop.
+                    for key in ["PT_SNOW_NEON", "PT_SNOW_CHAIN", "PT_SNOW_POSTED", "PT_SNOW_GPU_SCAN", "PT_SNOW_INLINE_SD"] {
+                        env[key] = "1"
+                    }
+                    #endif
+                }
+            }
+            let options = cpuOnly ? ["PT_CPU_ONLY", "PT_SNOW_JIT", "PT_SNOW_IDLE"]
+                                  : ["PT_TRACE_X1600", "PT_RV_BOOT", "PT_RV_METAL", "PT_SNOW_IDLE", "PT_SNOW_JIT"]
+            for option in options {
+                env[option] = "1"
+            }
+        }
+        arguments = [script.path, installed ? "--installed" : media.path]
+        environment = env
+    }
+}
+
+#endif
+
+enum SnowMedia {
+    static func workspace(beside folder: URL) -> URL? {
+        let fm = FileManager.default
+        guard fm.isWritableFile(atPath: folder.path),
+              let volume = try? folder.resourceValues(forKeys: [.volumeURLKey]).volume,
+              volume.path != "/", volume.path != "/System/Volumes/Data",
+              !folder.path.contains(","), !folder.path.contains("\n") else { return nil }
+        return folder
+    }
+
+    static func isSnowInstaller(_ volume: URL) -> Bool {
+        let path = volume.appendingPathComponent("System/Library/CoreServices/SystemVersion.plist")
+        guard let data = try? Data(contentsOf: path),
+              let info = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let version = info["ProductVersion"] as? String else { return false }
+        return version == "10.6" || version.hasPrefix("10.6.")
+    }
+
+    static func validateDisk(_ url: URL) throws {
+        try regular(url)
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        let bytes = try file.read(upToCount: 104) ?? Data()
+        guard bytes.count == 104, bytes.prefix(7).elementsEqual([81, 70, 73, 251, 0, 0, 0]),
+              [2, 3].contains(bytes[7]), bytes[8..<16].allSatisfy({ $0 == 0 }),
+              bytes[7] == 2 || bytes[79] & 4 == 0 else {
+            throw InstallError("Choose a standalone Snow Leopard .qcow2 disk.")
+        }
+    }
+
+    static func validSMC(_ url: URL) -> Bool {
+        guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+              let file = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? file.close() }
+        guard var data = try? file.read(upToCount: 67) else { return false }
+        if data.last == 10 {
+            data.removeLast()
+            if data.last == 13 { data.removeLast() }
+        }
+        return data.count == 64 && data.allSatisfy { (32...126).contains($0) && $0 != 34 && $0 != 92 }
+    }
 }

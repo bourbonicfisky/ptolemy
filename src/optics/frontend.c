@@ -1454,7 +1454,9 @@ static void blit(PtRadeon *d, int cp_rectangle) {
             for (uint32_t j = 0; j < w; j++) { /* brush colour is a register value; VRAM pixels are big-endian */
                 /* A Radeon 9000's fills land little-endian, as its 3D results do: Tiger's RV250 driver clears its colour
                  * targets with them and reads them back through a swapped region (u399: gl-features' clear colour). */
-                if (exact_2d() || d->r200)
+                /* The Intel X1600 also stores brush pixels in little-endian
+                 * order, independent of the diagnostic contract setting. */
+                if (exact_2d() || d->r200 || rd32le(d->pci) == 0x71c51002)
                     for (unsigned byte = 0; byte < bpp; byte++)
                         tmp[bpp * j + byte] = (uint8_t)(color >> (8 * byte));
                 else if (bpp == 4) {
@@ -3130,6 +3132,28 @@ static int execute(PtRadeon *d, const PtR2Pm4Packet *p) {
     if (p->type != 3 || p->opcode != 0x33)
         d->indx_pending = 0; /* only the packet right after a 3D_DRAW_INDX_2 without indices is its INDX_BUFFER */
     if (p->type == 0) {
+        /* RV530 vector ports and shader/texture state have no completion,
+         * vertex FIFO, flip, query or blitter side effects. The PM4 decoder
+         * already validated the packet length and register alignment. Keep
+         * both register mirrors and the indexed port's per-word semantics. */
+        uint32_t base = p->reg[0], step = p->one_reg ? 0 : 4;
+        uint32_t last = base + (p->words - 1) * step;
+        if (last >= base && ((base >= 0x2200 && last <= 0x22dc) || (base >= 0x4000 && last < 0x4e00)) &&
+            d->r300 && !d->r200 && rd32le(d->pci) == 0x71c51002 && !diag_on() && !optics_trace()) {
+            static int logging = -1;
+            if (logging < 0)
+                logging = getenv("OPTICS_REG_LOG") != NULL;
+            if (!logging) {
+                for (uint32_t i = 0, a = base; i < p->words; ++i, a += step) {
+                    uint32_t v = rd32le(p->payload + 4 * i);
+                    d->reg[a / 4] = v;
+                    (void)optics_r500_write(d->r300, a, v);
+                }
+                d->stats.packets++;
+                d->stats.type0_words += p->words;
+                return 0;
+            }
+        }
         unsigned writes = 0;
         int defer = 0; /* early completion admits every packet at once: nothing to count (one pass, not two) */
         if (exec_ops.fence && (!early_completion() || d->defer_count))
@@ -4334,6 +4358,30 @@ uint32_t optics_frontend_register(const PtRadeon *d, uint32_t a) {
 }
 int optics_frontend_r200(const PtRadeon *d) {
     return d && d->r200;
+}
+int optics_frontend_export(PtRadeon *d, unsigned width, unsigned height, void *opaque,
+                           int (*write)(void *, void *, unsigned, unsigned)) {
+    uint32_t w, h, bpp, line, offset;
+    if (!d || !write || !exec_ops.frame || !exec_ops.frame_release)
+        return 0;
+    void *handle = NULL, *texture = NULL;
+    int result = 0;
+    enter(d);
+    if (scanout_mode(d, &w, &h, &bpp, &line, &offset) && w == width && h == height &&
+        bpp == 32 && !view_sync(d, offset, (uint64_t)line * h)) {
+        int kind = exec_ops.frame(d->exec, d, offset, w, h, line, &handle, &texture);
+        if (kind == OPTICS_FRAME_READY) {
+            result = write(opaque, texture, w, h);
+            exec_ops.frame_release(handle);
+        } else if (kind == OPTICS_FRAME_PENDING)
+            result = -1;
+        else if (kind == OPTICS_FRAME_SAME)
+            result = 2;
+        else if (kind == OPTICS_FRAME_FAILED)
+            failed(d, "native scanout export");
+    }
+    leave(d);
+    return result;
 }
 size_t optics_frontend_scanout(PtRadeon *d, uint8_t *out, size_t cap, uint32_t *w, uint32_t *h, uint32_t *bpp,
                                uint32_t *line) {

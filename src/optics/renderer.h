@@ -305,6 +305,9 @@ typedef struct {
 /* Guest rows [y0, y0 + height) only (a write-back of the rows draws touched). */
 - (PtR2Readback *)readback:(PtR2Target *)target y:(uint32_t)y0 height:(uint32_t)height resolveControl:(uint32_t)control
                      error:(NSError **)error;
+/* Borrow completed RGBA8 rows, including Metal padding. Keep the readback
+ * alive until the last CPU read. Pending, stale or failed returns NULL. */
+- (const uint8_t *)readbackBytes:(PtR2Readback *)readback stride:(size_t *)stride error:(NSError **)error;
 /* Copy only after its own successful completion; pending/stale/failed returns nil. Tight RGBA8 rows. */
 - (NSData *)copyReadback:(PtR2Readback *)readback error:(NSError **)error;
 /* One commit for many jobs. Admission/backpressure returns an error, never waits for the GPU.

@@ -94,11 +94,179 @@ static PtR2ShaderOperand us_select(unsigned sel, unsigned mod, bool rgb) {
     r.negate = (mod & 1) ? (uint8_t)((1u << r.type) - 1) : 0;
     return r;
 }
+/* R5xx straight-line texture programs. Keep the RGB and alpha
+ * address banks separate, including when RGB swizzles select alpha. */
+static bool rv_source(unsigned address, PtR2ShaderOperand *r) {
+    address &= 1023;
+    if (address < 30)
+        *r = ref(4, PT_R2_TEMP, address);
+    else if (address >= 256 && address < 256 + 29)
+        *r = ref(4, PT_R2_CONSTANT, address - 256);
+    else if (address >= 136 && address < 256)
+        *r = ref(4, PT_R2_R500_INLINE, address - 128);
+    else
+        return false;
+    return true;
+}
+
+static bool rv_arg(unsigned bits, unsigned lanes, PtR2ShaderOperand *r) {
+    unsigned slot = bits & 3, mod = bits >> (2 + 3 * lanes);
+    *r = ref(lanes, slot == 3 ? PT_R2_PRESUB_RGB : PT_R2_CS, slot == 3 ? 0 : slot);
+    r->absolute = mod >> 1 & 1;
+    r->negate = (mod & 1) ? (1u << lanes) - 1 : 0;
+    /* IR selectors 6 and 7 mean paired alpha and literal half. */
+    static const uint8_t selector[] = {0, 1, 2, 6, 4, 7, 5};
+    for (unsigned k = 0; k < lanes; k++) {
+        unsigned x = bits >> (2 + 3*k) & 7;
+        if (x == 7)
+            return false;
+        r->swizzle[k] = selector[x];
+    }
+    return true;
+}
+
+static bool rv_alu(PtR2ShaderUS *u, const uint32_t *v, const uint8_t *rgb, const uint8_t *alpha) {
+    unsigned rop = v[5] & 15, aop = v[4] & 15;
+    unsigned rd = v[5] >> 4 & 255, ad = v[4] >> 4 & 255;
+    unsigned mask = v[0] >> 11 & 15, out = v[0] >> 15 & 15;
+    unsigned rm = v[3] >> 26, am = v[4] >> 26;
+    if ((v[0] & ~0x1ffb05u) || (v[0] & 2) || rd >= 30 || ad >= 30 ||
+        rm >= 7 || am >= 7 || (out && !(v[0] & 1)) ||
+        ((out & 7) && rd) || ((out & 8) && ad) ||
+        rop >= 11 || aop >= 12 || rgb[rop] == 255 || alpha[aop] == 255 ||
+        (aop == 1 && (rop < 1 || rop > 3)))
+        return false;
+    unsigned r[] = {v[3], v[3] >> 13, v[5] >> 12};
+    unsigned a[] = {v[4] >> 12, v[4] >> 19, v[5] >> 25};
+    for (unsigned j = 0; j < 3; j++)
+        if (!rv_source(v[1] >> (10*j), &u->rgb_source[j]) ||
+            !rv_source(v[2] >> (10*j), &u->alpha_source[j]) ||
+            !rv_arg(r[j], 3, &u->rgb_arg[j]) || !rv_arg(a[j], 1, &u->alpha_arg[j]))
+            return false;
+    u->rgb_scale = (int8_t)(rm < 4 ? (int)rm : 3 - (int)rm);
+    u->alpha_scale = (int8_t)(am < 4 ? (int)am : 3 - (int)am);
+    u->rgb_op = rgb[rop];
+    u->alpha_op = alpha[aop];
+    u->rgb_presub = v[1] >> 30;
+    u->alpha_presub = v[2] >> 30;
+    u->rgb_clamp = v[0] >> 19 & 1;
+    u->alpha_clamp = v[0] >> 20 & 1;
+    u->rgb_temp = rd;
+    u->alpha_temp = ad;
+    u->rgb_mask = mask & 7;
+    u->alpha_mask = mask >> 3;
+    u->rgb_output_mask = out & 7;
+    u->alpha_output_mask = out >> 3;
+    return true;
+}
+
+/* Use T31 for normalized coordinates and T30 for partial samples.
+ * The shared interpreter and Metal backend see ordinary multiply steps. */
+static void rv_mul(PtR2ShaderStep *step, unsigned at, unsigned src, unsigned dst,
+                   unsigned mask, PtR2ShaderOperand scale) {
+    step->kind = PT_R2_STEP_US;
+    step->word = at;
+    PtR2ShaderUS *u = &step->u.us;
+    for (unsigned j = 0; j < 3; j++) {
+        u->alpha_source[j] = u->rgb_source[j] = ref(4, PT_R2_ZERO, 0);
+        u->rgb_arg[j] = ref(3, PT_R2_CS, j);
+        u->alpha_arg[j] = ref(1, PT_R2_ZERO, 0);
+    }
+    u->rgb_source[0] = ref(4, PT_R2_TEMP, src);
+    u->rgb_source[1] = scale;
+    u->rgb_op = PT_R2_OP_MUL;
+    u->rgb_mask = mask & 7;
+    u->rgb_temp = dst;
+    if (mask & 8) {
+        u->alpha_temp = dst;
+        u->alpha_mask = 1;
+        u->alpha_op = PT_R2_OP_MUL;
+        u->alpha_source[0] = ref(4, PT_R2_TEMP, src);
+        u->alpha_arg[0] = ref(1, PT_R2_AS, 0);
+        u->alpha_arg[0].swizzle[0] = 3;
+        u->alpha_arg[1] = ref(1, PT_R2_ONE, 0);
+    }
+}
+
+static PtR2ShaderStatus decode_rv(PtR2ShaderIR *p, PtR2ShaderError *e,
+                                  const uint8_t *rgb, const uint8_t *alpha) {
+    const uint32_t *w = p->words;
+    unsigned n = p->word_count;
+    if (n < 15 || n > 3 + 64 * 6 || (n - 3) % 6 || w[1] || w[2])
+        return fail(e, PT_R2_SHADER_LENGTH, w, n, 0, "RV530 program header/length");
+    _Static_assert(64 * 3 <= PT_R2_SHADER_STEPS, "RV530 expansion exceeds IR");
+    uint8_t pending[30] = {0};
+    unsigned reads = 0;
+    for (unsigned at = 3; at < n; at += 6) {
+        const uint32_t *v = w + at;
+        if ((v[0] & 3) != 3) {
+            PtR2ShaderStep *step = &p->step[p->step_count++];
+            step->kind = PT_R2_STEP_US;
+            step->word = at;
+            if (!!(v[0] & 256) != (at + 6 == n) || !rv_alu(&step->u.us, v, rgb, alpha))
+                return fail(e, PT_R2_SHADER_UNSUPPORTED, w, n, at, "RV530 ALU operand or control");
+            if (v[0] & 0x78000)
+                p->outputs |= 1;
+            memset(pending, 0, sizeof pending);
+            continue;
+        }
+        unsigned src = v[2] & 255, dst = v[2] >> 16 & 255, unit = v[1] >> 16 & 15;
+        unsigned mask = v[0] >> 11 & 15;
+        bool unscaled = (v[1] >> 27) & 1;
+        unsigned op = (v[1] >> 22) & 7, route = (v[2] >> 8) & 255, swizzle = v[2] >> 24;
+        /* Packed XY, XYZ (cube or volume) and XYZW (projective).
+         * Only overlapping components in a texture group are a hazard. */
+        unsigned lanes = route == 4 ? 3 : route == 0x24 ? 7 : route == 0xe4 ? 15 : 0;
+        if (at + 6 == n || (v[0] & ~0x7c04u) != 3 || !mask || !lanes ||
+            (v[1] & ~0x0fc30000u) || (op != 1 && op != 3) || (op == 3 && lanes != 15) ||
+            (unscaled && (unit > 2 || lanes != 3 || swizzle != 0xe4 ||
+                          (mask != 15 && !((mask == 7 || mask == 8) && unit)))) ||
+            (n == 15 && op != 3 && (!unscaled || mask != 15 || unit)) ||
+            src >= 30 || dst >= 30 ||
+            (pending[src] & lanes) || v[3] || v[4] || v[5])
+            return fail(e, PT_R2_SHADER_UNSUPPORTED, w, n, at, "RV530 texture routing");
+        pending[dst] |= mask;
+        reads++;
+        /* Normalized 2D reads already have UVs. Only pixel coordinates
+         * need the reciprocal size constants reserved for units 0..2. */
+        if (unscaled)
+            rv_mul(&p->step[p->step_count++], at, src, 31, 3, ref(4, PT_R2_CONSTANT, 31 - unit));
+        PtR2ShaderStep *step = &p->step[p->step_count++];
+        step->word = at;
+        step->kind = PT_R2_STEP_TEX;
+        step->u.tex.op = op;
+        step->u.tex.src = unscaled ? 31 : src;
+        bool merge = mask != 15 || swizzle != 0xe4;
+        step->u.tex.dst = merge ? 30 : dst;
+        step->u.tex.unit = unit;
+        p->textures |= 1u << unit;
+        if (merge) {
+            PtR2ShaderStep *move = &p->step[p->step_count++];
+            rv_mul(move, at, 30, dst, mask, ref(4, PT_R2_ONE, 0));
+            for (unsigned k = 0; k < 3; ++k)
+                move->u.us.rgb_arg[0].swizzle[k] = (swizzle >> (2*k)) & 3;
+            if (mask & 8)
+                move->u.us.alpha_arg[0].swizzle[0] = swizzle >> 6;
+        }
+    }
+    if (!p->outputs || !reads || (reads == 1 && ((w[3] & 3) != 3 || (n != 15 && ((w[4] >> 22) & 7) != 3))))
+        return fail(e, PT_R2_SHADER_UNSUPPORTED, w, n, 0, "RV530 incomplete multi-tap program");
+    return PT_R2_SHADER_OK;
+}
 /* Decodes the R300 pixel shader (US) words into IR: header, texture and ALU instructions, with every reserved or
  * unsupported encoding refused. */
 static PtR2ShaderStatus decode_us(PtR2ShaderIR *p, PtR2ShaderError *e) {
     const uint32_t *w = p->words;
     size_t n = p->word_count;
+    static const uint8_t rgb_op[13] = {PT_R2_OP_MAD, PT_R2_OP_DP3, PT_R2_OP_DP4, PT_R2_OP_D2A,
+                                       PT_R2_OP_MIN, PT_R2_OP_MAX, 255,          PT_R2_OP_CND,
+                                       PT_R2_OP_CMP, PT_R2_OP_FRC, PT_R2_OP_SOP,
+                                       PT_R2_OP_DDX, PT_R2_OP_DDY};
+    static const uint8_t alpha_op[12] = {PT_R2_OP_MAD,  PT_R2_OP_DP3,  PT_R2_OP_MIN, PT_R2_OP_MAX,
+                                         255,           PT_R2_OP_CND,  PT_R2_OP_CMP, PT_R2_OP_FRC,
+                                         PT_R2_OP_EXP2, PT_R2_OP_LOG2, PT_R2_OP_RCP, PT_R2_OP_RSQ};
+    if (w[0] == PT_R2_R500_US)
+        return decode_rv(p, e, rgb_op, alpha_op);
     if (n < 7)
         return fail(e, PT_R2_SHADER_LENGTH, w, n, 0, "US header is seven words");
     unsigned co = w[2], a0 = co & 63, na = ((co >> 6) & 63) + 1;
@@ -110,12 +278,6 @@ static PtR2ShaderStatus decode_us(PtR2ShaderIR *p, PtR2ShaderError *e) {
     if (w[1] > 31)
         return fail(e, PT_R2_SHADER_UNSUPPORTED, w, n, 1, "US pixel stack above 32 registers");
     unsigned nodes = (w[0] & 3) + 1;
-    static const uint8_t rgb_op[11] = {PT_R2_OP_MAD, PT_R2_OP_DP3, PT_R2_OP_DP4, PT_R2_OP_D2A,
-                                       PT_R2_OP_MIN, PT_R2_OP_MAX, 255,          PT_R2_OP_CND,
-                                       PT_R2_OP_CMP, PT_R2_OP_FRC, PT_R2_OP_SOP};
-    static const uint8_t alpha_op[12] = {PT_R2_OP_MAD,  PT_R2_OP_DP3,  PT_R2_OP_MIN, PT_R2_OP_MAX,
-                                         255,           PT_R2_OP_CND,  PT_R2_OP_CMP, PT_R2_OP_FRC,
-                                         PT_R2_OP_EXP2, PT_R2_OP_LOG2, PT_R2_OP_RCP, PT_R2_OP_RSQ};
     for (unsigned node = 4 - nodes; node < 4; ++node) {
         uint32_t v = w[3 + node];
         unsigned as = v & 63, ac = ((v >> 6) & 63) + 1;
@@ -148,7 +310,7 @@ static PtR2ShaderStatus decode_us(PtR2ShaderIR *p, PtR2ShaderError *e) {
             unsigned rop = (ri >> 23) & 15, aop = (ai >> 23) & 15;
             /* Not checked: US_ALU_RGB_ADDR bit 31, which AMD's R3xx register guide does not define, and US_ALU_ALPHA_ADDR
              * STAT_WE (31:28), a performance statistic. Panther's window server sets them (u530: 354 draws refused). */
-            if (rop >= 11 || aop >= 12 || rgb_op[rop] == 255 || alpha_op[aop] == 255 || ((ri >> 27) & 7) == 7 ||
+            if (rop >= 13 || (rop >= 11 && !(ri >> 31)) || aop >= 12 || rgb_op[rop] == 255 || alpha_op[aop] == 255 || ((ri >> 27) & 7) == 7 ||
                 ((ai >> 27) & 7) == 7)
                 return fail(e, PT_R2_SHADER_UNSUPPORTED, w, n, at, "US ALU opcode/modifier/address encoding");
             PtR2ShaderStep *s = &p->step[p->step_count++];
@@ -197,7 +359,7 @@ static PtR2ShaderStatus decode_us(PtR2ShaderIR *p, PtR2ShaderError *e) {
  * range. Tiger's driver leaves other programs' instructions there, and one program then came as many word images
  * (Leopard's desktop: 76 stored programs, 44 different ones). Words that fail decode_us's range checks stay as they are. */
 void pt_r2_shader_us_canonical(uint32_t *w, size_t n) {
-    if (n < 7)
+    if (n < 7 || w[0] == PT_R2_R500_US)
         return;
     unsigned na = ((w[2] >> 6) & 63) + 1, nt = ((w[2] >> 18) & 31) + 1, nodes = (w[0] & 3) + 1;
     if (n != 7 + nt + 4 * (size_t)na)
@@ -316,20 +478,22 @@ static PtR2ShaderStatus decode_pvs(PtR2ShaderIR *p, PtR2ShaderError *e) {
         bool math = (d & 64) != 0, dual = (d >> 28) & 1, macro = (d & 128) != 0;
         /* Destination types: temporary 0, A0 1 (FLT2FIX only), output 2, output with X replicated 3, alternate temporary
          * 4. A dual-math step pairs a vector op with the math op in its third source word; its vector half cannot write
-         * ATRM. A macro step is MAD (0) or M2ADD (1) with three distinct temporaries, which the hardware splits into two
+         * ATRM. A vector FLT2FIX may write A0 while the scalar half writes ATRM.
+         * A macro step is MAD (0) or M2ADD (1) with three distinct temporaries, which the hardware splits into two
          * clocks. */
-        if ((d & 0xec001000u) || dst > 4 || (dual && (math || macro || dst == 4 || dst == 1)) ||
+        if ((d & 0xec001000u) || dst > 4 || (dual && (math || macro || dst == 4)) ||
             (macro && (math || op > 1)))
             return fail(e, PT_R2_SHADER_UNSUPPORTED, w, n, at, "PVS macro/predication/relative destination/type");
         uint8_t typed_op = macro     ? (op ? PT_R2_OP_M2ADD : PT_R2_OP_MAD)
                            : math    ? math_op(op)
+                           : op == 23 ? PT_R2_OP_MUX_EQ
                            : op < 15 ? vector_op[op]
                                      : 255;
         if (typed_op == 255)
             return fail(e, PT_R2_SHADER_UNSUPPORTED, w, n, at, "PVS opcode not implemented in P1a");
         if ((dst == 1) != (typed_op == PT_R2_OP_ARL || typed_op == PT_R2_OP_ARR) || (dst == 1 && ((d >> 13) & 127)))
             return fail(e, PT_R2_SHADER_UNSUPPORTED, w, n, at, "PVS FLT2FIX other than into A0, or A0 from another op");
-        if (dual && (typed_op == PT_R2_OP_MAD || typed_op == PT_R2_OP_M2ADD))
+        if (dual && (typed_op == PT_R2_OP_MAD || typed_op == PT_R2_OP_M2ADD || typed_op == PT_R2_OP_MUX_EQ))
             return fail(e, PT_R2_SHADER_ENCODING, w, n, at, "PVS dual-math vector op with three sources");
         PtR2ShaderStep *s = &p->step[p->step_count++];
         s->kind = PT_R2_STEP_PVS;
@@ -349,7 +513,7 @@ static PtR2ShaderStatus decode_pvs(PtR2ShaderIR *p, PtR2ShaderError *e) {
          * input 68) are zero: neither decoded nor counted by the interface check or the input/constant counts. */
         unsigned used = typed_op == PT_R2_OP_NOP ? 0
                         : typed_op == PT_R2_OP_MAD || typed_op == PT_R2_OP_M2ADD || typed_op == PT_R2_OP_LIT ||
-                                        typed_op == PT_R2_OP_POW || typed_op == PT_R2_OP_POW01
+                                        typed_op == PT_R2_OP_POW || typed_op == PT_R2_OP_POW01 || typed_op == PT_R2_OP_MUX_EQ
                                 ? 3
                         : typed_op == PT_R2_OP_FRC || typed_op == PT_R2_OP_ARL || typed_op == PT_R2_OP_ARR ||
                                         (math && typed_op != PT_R2_OP_MUL)

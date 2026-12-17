@@ -36,6 +36,7 @@ uint32_t optics_r500_constant(const OpticsR300State *, unsigned word);
  * effects return without mutating the packet's prefix. Caller owns its atomic
  * admission/ordering. Unknown packet3 is never silently ignored. */
 OpticsStateResult optics_r300_packet(OpticsR300State *, const PtR2Pm4Packet *, OpticsStateEffect *);
+int optics_r500_pack_inputs(OpticsR300Program *program, uint32_t *slots);
 OpticsStateResult optics_r300_program(const OpticsR300State *, PtR2ShaderStage, OpticsR300Program *);
 /* Changes whenever the stage's program registers/SRAM may have changed (cheap reuse test); no value repeats, in any state. */
 uint64_t optics_r300_generation(const OpticsR300State *, PtR2ShaderStage);

@@ -1,0 +1,2358 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Differential execution on real AArch64, without an OS image.
+#include "x86-dbt.h"
+#include "x86-flags.h"
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static uint64_t pages[16][512], mirror[16][512];
+static X86Memory mem, ref;
+static X86DBT *jit;
+static uint8_t watch[65536];
+static unsigned cases;
+static uint64_t seed=UINT64_C(0x63bf424b8f1d7de9);
+
+static uint64_t random64(void)
+{
+    seed^=seed<<13;
+    seed^=seed>>7;
+    seed^=seed<<17;
+    return seed;
+}
+
+static X86System cpu(void)
+{
+    X86System s={.frame={.rip=0x4000,.rflags=2},.cr0=0x80010011,.cr4=544,
+                 .code64=true,.efer=0xd00,.segment={0,8,16}};
+    for (unsigned i=0;i<16;i++) {
+        s.frame.gpr[i]=random64();
+        for (unsigned j=0;j<16;j++) s.xmm[i][j]=random64();
+    }
+    s.frame.gpr[4]=0x9000;
+    s.frame.rflags|=random64()&0x8d5;
+    return s;
+}
+
+static void setup(void)
+{
+    memset(pages,0,sizeof pages);
+    for (unsigned j=0;j<3;j++) pages[j][0]=(j+1)*4096+0x67;
+    for (unsigned j=0;j<16;j++) pages[3][j]=j*4096+0x67;
+    mem=(X86Memory){.ram=(uint8_t *)pages,.size=sizeof pages};
+    ref=(X86Memory){.ram=(uint8_t *)mirror,.size=sizeof mirror};
+}
+
+static void install(const uint8_t *code, size_t bytes)
+{
+    memset(pages[4],0xcc,128);
+    memcpy(pages[4],code,bytes);
+}
+
+// First execute the reference on a separate copy. This also warms the
+// validated RAM translation cache. Require the JIT to retire every step.
+static void compare_budget(X86System s, unsigned count, unsigned budget)
+{
+    X86System expected=s;
+    memcpy(mirror,pages,sizeof pages);
+    for (unsigned j=0;j<count;j++)
+        assert(x86_system_step(&ref,&expected).status==STEP_OK);
+    unsigned ran=0;
+    for (unsigned heat=0;heat<3 && !ran;heat++) ran=x86_dbt_run(jit,&mem,&s,budget,watch);
+#ifdef PT_XNU_PROFILE
+    memset(expected.precise_ae,0,8*sizeof *expected.precise_ae);
+    // Compare the fence counters across the two execution paths before
+    // checking architectural state. Neither path records the other's hits.
+    for (unsigned i=0;i<3;i++) {
+        assert(s.translated_fences[i]==expected.precise_ae[8+i]);
+        s.translated_fences[i]=expected.precise_ae[8+i]=0;
+    }
+#endif
+    if (ran!=count || memcmp(&s,&expected,sizeof s) || memcmp(mirror,pages,sizeof pages)) {
+        fprintf(stderr,"case %u retired %u/%u rip=%llx expected=%llx bytes",cases,ran,count,
+                s.frame.rip,expected.frame.rip);
+        for (int j=0;j<32;j++) fprintf(stderr," %02x",mem.ram[0x4000+j]);
+        abort();
+    }
+    cases++;
+}
+
+static void compare(X86System s, unsigned count)
+{
+    compare_budget(s,count,count);
+}
+
+#define RUN(cpu, n, ...) do { const uint8_t code_[]={__VA_ARGS__}; \
+    install(code_,sizeof code_); compare(cpu,n); } while (0)
+
+static void arithmetic(void)
+{
+    static const unsigned ops[]={0,1,4,5,6,7};
+    for (unsigned j=0;j<4096;j++) {
+        X86System s=cpu();
+        unsigned cc=j&15, op=ops[random64()%6];
+        uint8_t a=random64(), b=random64();
+        uint8_t code[64];
+        unsigned len=0;
+        for (unsigned t=0;t<4;t++) {
+            unsigned n=random64()%4;
+            if (n==1) code[len++]=0x66;
+            code[len++]=(n==3 ? 0x48 : 0x40)|(random64()&7);
+            code[len++]=(op<<3)|(random64()&2)|(n!=0);
+            code[len++]=0xc0|(random64()&63);
+        }
+        code[len++]=0x48;
+        code[len++]=0xff;
+        code[len++]=0xc0|(a&15);
+        code[len++]=0x70|cc;
+        code[len++]=b;
+        install(code,len);
+        compare(s,6);
+        RUN(s,4,0x49,0x83,(0xc0|(op<<3)|1),a,0x4d,0x0f,0x40+cc,0xd1,
+            0x41,0x0f,0x90+cc,0xc5,0x0f,0x80+cc,b,0,0,0);
+        RUN(s,3,0x48,0xc1,0xe0,a,0xc1,0xe9,b,0x49,0xc1,0xfa,1);
+        RUN(s,2,0x48,0xc1,0xc0,a,0xc1,0xca,b);
+        RUN(s,3,0x39,0xf2,0x49,0xd3,0xc3,0xd3,0xc9);
+        RUN(s,2,0x49,0x69,0xd3,a,b,0,0x80,0x6b,0xc0,b);
+        RUN(s,2,0x49,0x0f,0xaf,0xc3,0x0f,0xaf,0xd2);
+    }
+}
+
+static void hot_ops(void)
+{
+    for (unsigned j=0;j<256;j++) {
+        X86System s=cpu();
+        s.frame.gpr[1]=j;
+        s.frame.gpr[3]=0x6000;
+        s.gs_base=0x5000;
+        // Zero and masked counts must preserve both high bits and flags.
+        RUN(s,2,0x29,0xf2,0xd3,0xe0);
+        RUN(s,2,0x48,0x01,0xd6,0x49,0xd3,0xe9);
+        RUN(s,1,0x48,0xd3,0xf9);
+        RUN(s,2,0x0f,0xb6,0xc4+(j&3),0x0f,0xbe,0xd4+(j&3));
+        RUN(s,3,0x48,0x98,0xf7,0xd2,0x49,0xf7,0xd4);
+        RUN(s,2,0x66,0x98,0x98);
+        RUN(s,1,0x48,0x01,0x03);
+        RUN(s,1,0x83,0x6b,8,j);
+        RUN(s,1,0x65,0xff,0x04,0x25,0x30,0,0,0);
+        RUN(s,1,0xfe,0x0b);
+        RUN(s,1,0x48,0x0f,0x40+(j&15),0x03);
+        RUN(s,1,0x74+(j&1),0x10);
+    }
+    X86System s=cpu();
+    s.frame.gpr[3]=0x6000;
+    pages[6][0]=0x4444;
+    RUN(s,1,0xff,0x13); // call [rbx]
+    RUN(s,1,0xff,0xd4); // call rsp uses the original stack pointer
+    RUN(s,1,0xff,0x23);
+    RUN(s,1,0xff,0xe3);
+    s.code64=false;
+    s.segment[1]=27;
+    RUN(s,1,0xff,0x13);
+    RUN(s,1,0xff,0xd3);
+}
+
+static void retry_hot_ops(void)
+{
+    X86System s=cpu();
+    s.frame.gpr[3]=0x6000;
+    pages[6][0]=0x4444;
+    RUN(s,1,0xff,0x13);
+    pages[6][0]=UINT64_C(1)<<48;
+    X86System before=s;
+    assert(!x86_dbt_run(jit,&mem,&s,1,watch));
+    assert(!memcmp(&s,&before,sizeof s));
+    pages[6][0]=0x4444;
+    pages[3][8]&=~2u;
+    assert(!x86_dbt_run(jit,&mem,&s,1,watch));
+    assert(!memcmp(&s,&before,sizeof s));
+    pages[3][8]|=2;
+    RUN(s,2,0x31,0xc0,0xff,0x23);
+    pages[6][0]=UINT64_C(1)<<48;
+    assert(x86_dbt_run(jit,&mem,&s,2,watch)==1);
+    assert(s.frame.rip==0x4002 && s.frame.gpr[0]==0 && (s.frame.rflags&ZF));
+    s=before;
+    RUN(s,1,0xff,0x03);
+    pages[3][6]&=~2u;
+    uint64_t value=pages[6][0];
+    assert(!x86_dbt_run(jit,&mem,&s,1,watch));
+    assert(pages[6][0]==value && !memcmp(&s,&before,sizeof s));
+    pages[3][6]|=2;
+}
+
+static void memory(void)
+{
+    X86System s=cpu();
+    s.frame.gpr[3]=0x6000;
+    s.frame.gpr[1]=3;
+    s.gs_base=0x1000;
+    pages[6][1]=0x8fef0180a3aa4fed;
+    RUN(s,5,0x48,0x8d,0x44,0x8b,0xfc,0x0f,0xbe,0x00,0x48,0x63,0x53,8,
+        0x65,0x48,0x8b,0x73,0,0x66,0x89,0x43,8);
+    RUN(s,3,0x48,0x8b,0x43,8,0x48,0x3b,0x43,8,0x74,0x0a);
+    RUN(s,1,0x48,0xc7,0x05,0xf5,0x1f,0,0,0xff,0xff,0xff,0xff);
+    RUN(s,1,0x55);
+    RUN(s,1,0xe8,0x15,0,0,0);
+    s.frame.gpr[4]-=8;
+    RUN(s,1,0xc3);
+    RUN(s,2,0x5e,0x5f);
+    s.frame.gpr[5]=0x8000;
+    RUN(s,1,0xc9);
+    s.code64=false;
+    s.segment[1]=27;
+    RUN(s,4,0x41,0x4a,0x8b,0x03,0x89,0x43,0x10);
+    RUN(s,1,0x68,0xff,0xee,0xaa,0xbb);
+    s.frame.gpr[4]-=4;
+    RUN(s,1,0xc2,4,0);
+}
+
+static void vectors(void)
+{
+    X86System s=cpu();
+    s.frame.gpr[0]=0x6000;
+    const uint8_t ops[]={0x63,0x67,0x6b,0xea,0xee,0xf5,0xe5,0xe4,0xd5,0xe8,0xe9,0xec,0xed,0xd8,0xd9,0xdc,0xdd,0x14,0x15,0x60,0x61,0x62,0x68,0x69,0x6a,0x6c,0x6d,0xfc,0xfd,0xfe,0xd4,0xf8,0xf9,0xfa,0xfb,0x74,0x75,0x76,
+                         0x54,0x55,0x56,0x57,0xef,0xdb,0xdf,0xeb};
+    for (unsigned j=0;j<sizeof ops;j++)
+        RUN(s,2,0x66,0x45,0x0f,ops[j],0xd1,0x66,0x44,0x0f,0x7f,0x10);
+    RUN(s,2,0xf3,0x90,0x48,0x6b,0x10,0xff);
+    for (unsigned j=0;j<256;j++)
+        RUN(s,1,0x66,0x0f,0x70,0xc9,j);
+    for (unsigned n=0;n<256;n++) {
+        for (unsigned op=0x71;op<=0x73;op++) {
+            RUN(s,1,0x66,0x0f,op,0xd1,n);
+            RUN(s,1,0x66,0x0f,op,0xf1,n);
+            if (op!=0x73) RUN(s,1,0x66,0x0f,op,0xe1,n);
+        }
+        RUN(s,1,0x66,0x0f,0x73,0xd9,n);
+        RUN(s,1,0x66,0x0f,0x73,0xf9,n);
+        RUN(s,1,0x66,0x0f,0xc5,0xc9,n);
+        RUN(s,1,0x66,0x0f,0xc4,0xc9,n);
+        X86System mask=cpu();
+        RUN(mask,1,0x66,0x0f,0xd7,0xc9);
+    }
+    RUN(s,1,0x66,0x0f,0xc4,0x08,3);
+    RUN(s,1,0x66,0x0f,0xd6,0xc1);
+    RUN(s,1,0x66,0x0f,0xd6,0x08);
+    RUN(s,1,0xf3,0x0f,0x7e,0xc1);
+    RUN(s,1,0xf3,0x0f,0x7e,0x08);
+    for (unsigned op=0x6e;op<=0x7e;op+=16) {
+        RUN(s,1,0x66,0x0f,op,0xca);
+        RUN(s,1,0x66,0x48,0x0f,op,0xca);
+        RUN(s,1,0x66,0x0f,op,0x08);
+        RUN(s,1,0x66,0x48,0x0f,op,0x08);
+    }
+    RUN(s,1,0x66,0x0f,0x70,0x10,0x1b);
+    RUN(s,1,0xf3,0x90);
+    RUN(s,2,0x0f,0xc9,0x49,0x0f,0xcf);
+    RUN(s,2,0x0f,0x14,0x08,0x0f,0x15,0xd1);
+    RUN(s,1,0x66,0x0f,0xe7,0x10);
+    RUN(s,1,0x0f,0x2b,0x08);
+    RUN(s,3,0xf3,0x0f,0x6f,0x48,3,0x0f,0x57,0xd1,0x0f,0x11,0x50,1);
+    s.cr0|=8;
+    assert(!x86_dbt_run(jit,&mem,&s,3,watch));
+    s.cr0&=~8u;
+    s.frame.gpr[0]++;
+    install((uint8_t[]){0x66,0x0f,0x6f,0x00},4);
+    for (int j=0;j<4;j++) assert(!x86_dbt_run(jit,&mem,&s,1,watch));
+}
+
+static void string_comparisons(void)
+{
+    setup();
+    for (unsigned wide=0;wide<=1;wide++) {
+        X86System s=cpu();
+        s.code64=wide;
+        s.segment[1]=wide ? 8 : 27;
+        s.frame.gpr[6]=0x6000;
+        s.frame.gpr[7]=0x7000;
+        s.frame.gpr[0]=UINT64_C(0xabababababababab);
+        s.frame.gpr[1]=32;
+        memset(pages[6],0xab,256);
+        memset(pages[7],0xab,256);
+        mem.ram[0x7010]=0xcd;
+        RUN(s,17,0xf3,0xa6);
+        RUN(s,9,0xf3,0x66,0xaf);
+        RUN(s,5,0xf3,0xa7);
+        if (wide) RUN(s,3,0xf3,0x48,0xaf);
+        s.frame.gpr[0]=0xcd;
+        RUN(s,17,0xf2,0xae);
+        RUN(s,8,0xf2,0xae);
+        s.frame.gpr[1]=0;
+        RUN(s,1,0xf3,0xa6);
+        RUN(s,1,0xf2,0xae);
+    }
+}
+
+static void strings(void)
+{
+    X86System s=cpu();
+    s.frame.gpr[1]=128;
+    s.frame.gpr[6]=0x6000;
+    s.frame.gpr[7]=0x6010;
+    RUN(s,128,0xf3,0x48,0xab);
+    RUN(s,128,0xf3,0x48,0xa5);
+    RUN(s,73,0xf3,0xa4);
+    RUN(s,128,0xf3,0x66,0xab);
+    s.frame.gpr[7]=0x6ff8;
+    RUN(s,2,0xf3,0xab);
+    s.frame.gpr[7]=0x6080;
+    s.deadline=9;
+    assert(x86_dbt_run(jit,&mem,&s,128,watch)==9 && s.frame.gpr[1]==119);
+    assert(!x86_dbt_run(jit,&mem,&s,128,watch));
+    s.deadline=0;
+    s.frame.rflags|=DF;
+    assert(!x86_dbt_run(jit,&mem,&s,128,watch));
+}
+
+// Also present unstructured instruction bytes. Run the reference only
+// on instructions the translator actually accepted and completed.
+static void decoder(void)
+{
+    unsigned accepted=0;
+    for (unsigned j=0;j<32768;j++) {
+        X86System s=cpu();
+        s.code64=!!(j&1);
+        s.segment[1]=27;
+        X86System expected=s;
+        uint8_t code[15];
+        for (unsigned k=0;k<15;k++) code[k]=random64();
+        if (j&2) code[0]=0x0f;
+        install(code,sizeof code);
+        memcpy(mirror,pages,sizeof pages);
+        unsigned ran=0;
+        for (unsigned k=0;k<3 && !ran;k++) ran=x86_dbt_run(jit,&mem,&s,1,watch);
+        if (!ran) continue;
+        assert(ran==1);
+        assert(x86_system_step(&ref,&expected).status==STEP_OK);
+        if (memcmp(&s,&expected,sizeof s)) {
+            fprintf(stderr,"decoder case %u (%u-bit):",j,s.code64 ? 64 : 32);
+            for (unsigned k=0;k<15;k++) fprintf(stderr," %02x",code[k]);
+            for (unsigned k=0;k<sizeof s;k++)
+                if (((uint8_t *)&s)[k]!=((uint8_t *)&expected)[k])
+                    fprintf(stderr," offset %u %02x/%02x",k,((uint8_t *)&s)[k],((uint8_t *)&expected)[k]);
+            abort();
+        }
+        assert(!memcmp(mirror,pages,sizeof pages));
+        ++accepted;
+    }
+    assert(accepted>1000);
+    cases+=accepted;
+}
+
+static void protection(void)
+{
+    X86System s=cpu();
+    s.frame.gpr[3]=0x6000;
+    RUN(s,1,0x48,0x89,0x03);
+    // A cached write must revalidate permissions at every level, even if
+    // the physical address and remaining three entries have not changed.
+    for (unsigned level=0;level<4;level++) {
+        uint64_t *slot=&pages[level][level==3 ? 6 : 0];
+        assert(x86_block_ram(&mem,&s,0x6000,8,true)==mem.ram+0x6000);
+        *slot^=2;
+        assert(!x86_block_ram(&mem,&s,0x6000,8,true));
+        *slot^=2;
+    }
+    pages[3][6]&=~2u;
+    s.frame.gpr[0]++;
+    assert(!x86_dbt_run(jit,&mem,&s,1,watch));
+    assert(!memcmp(mirror[6],pages[6],4096));
+    pages[3][6]=0x6067;
+    RUN(s,1,0x48,0x8b,0x03);
+    s.frame.gpr[3]=0x6fff;
+    assert(!x86_dbt_run(jit,&mem,&s,1,watch));
+    s.frame.gpr[3]=0x6000;
+    pages[3][6]=0x7067;
+    pages[7][0]=0xabcdef;
+    X86System remapped=s;
+    assert(x86_dbt_run(jit,&mem,&remapped,1,watch)==1);
+    assert(remapped.frame.gpr[0]==0xabcdef && remapped.frame.rip==0x4003);
+    compare(s,1);
+    pages[3][6]=0x6067;
+    pages[9][0]=0x4100;
+    RUN(s,1,0xc3);
+    pages[9][0]=UINT64_C(1)<<48;
+    assert(!x86_dbt_run(jit,&mem,&s,1,watch));
+    assert(s.frame.gpr[4]==0x9000 && s.frame.rip==0x4000);
+    // The destination aliases the page table and then the instruction.
+    // Even warm TLB entries cannot authorize an unchecked string loop.
+    s.frame.gpr[1]=64;
+    s.frame.gpr[7]=0x3000;
+    RUN(s,1,0x48,0x89,0x47,0x78);
+    install((uint8_t[]){0xf3,0x48,0xab},3);
+    for (int j=0;j<4;j++) assert(!x86_dbt_run(jit,&mem,&s,64,watch));
+    s.frame.gpr[7]=0x4000;
+    RUN(s,1,0x48,0x89,0x47,0x78);
+    install((uint8_t[]){0xf3,0x48,0xab},3);
+    for (int j=0;j<4;j++) assert(!x86_dbt_run(jit,&mem,&s,64,watch));
+}
+
+static void branches(void)
+{
+    // Each path has a different retirement count. The fallthrough reads
+    // RAM, so taking either branch must bypass that operation completely.
+    for (unsigned cc=0;cc<16;cc++) {
+        uint8_t code[]={0x70+cc,0x30,0x31,0xc0,0x74,0x20,0x48,0x8b,0x03};
+        install(code,sizeof code);
+        for (unsigned f=0;f<32;f++) {
+            X86System s=cpu();
+            s.frame.rflags=2 | (f&1 ? OF : 0) | (f&2 ? CF : 0) |
+                (f&4 ? ZF : 0) | (f&8 ? SF : 0) | (f&16 ? PF : 0);
+            s.frame.gpr[3]=0x20000;
+            compare_budget(s,condition(cc,s.frame.rflags) ? 1 : 3,4);
+        }
+    }
+    X86System s=cpu();
+    s.frame.gpr[3]=0x6000;
+    RUN(s,4,0x31,0xc0,0x75,0x10,0x8b,0x13,0x89,0x43,8);
+    s.frame.gpr[3]=0x20000;
+    assert(x86_dbt_run(jit,&mem,&s,4,watch)==2);
+    assert(s.frame.rip==0x4004 && s.frame.gpr[0]==0 && (s.frame.rflags&ZF));
+    // A fusion that would cross a deadline must preserve the first op’s flags.
+    s=cpu();
+    s.deadline=3;
+    compare_budget(s,1,4);
+    assert(x86_dbt_run(jit,&mem,&s,4,watch)==1);
+    assert(s.frame.rip==0x4002 && (s.frame.rflags&ZF) && s.ticks==1);
+    s=cpu();
+    install((uint8_t[]){0x31,0xc8,0x31,0xc0,0x90},5);
+    compare_budget(s,1,1);
+    mem.ram[0x4001]=0xd0;
+    compare_budget(s,1,1);
+    compare_budget(s,3,3);
+}
+
+static void page_reuse(void)
+{
+    // Warm both the store and its successor on the old mapping. The store
+    // retargets this very code page. The previous successor must not run.
+    setup();
+    X86System s=cpu();
+    s.frame.gpr[0]=0x5067;
+    s.frame.gpr[3]=0x3020;
+    install((uint8_t[]){0x48,0x89,0x03,0x31,0xc0},5);
+    memset(pages[5],0xcc,16);
+    s.frame.rip=0x4003;
+    compare(s,1);
+    s.frame.rip=0x4000;
+    compare(s,1);
+    pages[3][4]=0x4067;
+    assert(x86_dbt_run(jit,&mem,&s,2,watch)==1);
+    assert(s.frame.rip==0x4003 && s.frame.gpr[0]==0x5067);
+    assert(pages[3][4]==0x5067);
+    setup();
+    // Validate every byte in short, odd-length blocks at the page end.
+    for (unsigned size=1;size<=16;size++) {
+        s=cpu();
+        s.frame.rip=0x5000-size;
+        uint8_t *code=mem.ram+s.frame.rip;
+        memset(code,0x90,size);
+        compare(s,size);
+        for (unsigned i=0;i<size;i++) {
+            code[i]=0xcc;
+            assert(!x86_dbt_run(jit,&mem,&s,size,watch));
+            code[i]=0x90;
+            compare(s,size);
+        }
+    }
+}
+
+static void exchange_and_shift(void)
+{
+    setup();
+    for (int wide=0;wide<=1;wide++) {
+        X86System s=cpu();
+        s.code64=wide;
+        s.segment[1]=wide ? 8 : 27;
+        s.frame.rflags|=0x30000;
+        RUN(s,1,0x9c);
+        s.frame.rflags&=~UINT64_C(0x30000);
+        s.frame.gpr[3]=0x6000;
+        for (unsigned j=0;j<64;j++) {
+            // Alternate success/failure with nonzero upper halves and
+            // alias the accumulator with the source in some cases.
+            pages[6][0]=random64();
+            s.frame.gpr[0]=pages[6][0]^(j&1);
+            s.frame.gpr[1]=random64();
+            RUN(s,1,0xf0,0x0f,0xb1,0x0b);
+            pages[6][0]=s.frame.gpr[0]^(j&1);
+            RUN(s,1,0x66,0x0f,0xb1,0x0b);
+            pages[6][0]=s.frame.gpr[0]^(j&1);
+            RUN(s,1,0xf0,0x0f,0xb0,0x03);
+            if (wide) {
+                pages[6][0]=s.frame.gpr[0]^(j&1);
+                RUN(s,1,0xf0,0x4c,0x0f,0xb1,0x0b);
+                RUN(s,1,0x48,0x0f,0xc1,0x0b);
+                RUN(s,1,0x48,0xc1,0x3b,1+j%63);
+            }
+            RUN(s,1,0x0f,0xc0,0x0b);
+            RUN(s,1,0xf0,0x66,0x0f,0xc1,0x0b);
+            RUN(s,1,0xf0,0x0f,0xc1,0x0b);
+            RUN(s,1,0xc1,0x03,1+j%31);
+            RUN(s,1,0xc1,0x0b,1+j%31);
+            RUN(s,1,0xc1,0x23,1+j%31);
+            RUN(s,1,0xd1,0x2b);
+            s.frame.gpr[0]=j<3 ? j : random64();
+            s.frame.gpr[2]=j<3 ? UINT64_MAX : random64();
+            RUN(s,1,0xf7,0xe2);
+            RUN(s,1,0xf7,0xe8);
+            RUN(s,1,0xf7,0x23);
+            RUN(s,1,0xf7,0x2b);
+            RUN(s,1,0xf7,0x13);
+            RUN(s,1,0xf7,0x1b);
+            RUN(s,1,0xf6,0xd9);
+            RUN(s,1,0x66,0xf7,0xdb);
+            if (wide) {
+                RUN(s,1,0x48,0xf7,0xe0);
+                RUN(s,1,0x48,0xf7,0xea);
+                RUN(s,1,0x48,0xf7,0x23);
+                RUN(s,1,0x48,0xf7,0x2b);
+                RUN(s,1,0x48,0xf7,0x1b);
+            }
+        }
+        RUN(s,1,0xf0,0x0f,0xb1,0x0b);
+        // Even a failed compare requires write access. Retry before any
+        // change to flags or accumulator on a revoked or split mapping.
+        s.frame.gpr[0]=~pages[6][0];
+        pages[3][6]&=~UINT64_C(2);
+        X86System before=s;
+        assert(!x86_dbt_run(jit,&mem,&s,1,watch));
+        assert(!memcmp(&s,&before,sizeof s));
+        pages[3][6]|=2;
+        s.frame.gpr[3]=0x6ffe;
+        before=s;
+        assert(!x86_dbt_run(jit,&mem,&s,1,watch));
+        assert(!memcmp(&s,&before,sizeof s));
+        // These encodings must not become unrestricted native operations.
+        const uint8_t rejected[][4]={
+            {0xf0,0x90},             // LOCK NOP
+            {0xf0,0x0f,0xb1,0xc1},   // LOCK on a register
+            {0x66,0x9c},             // unsupported 16-bit PUSHF
+        };
+        s.frame.gpr[3]=0x6000;
+        for (unsigned j=0;j<sizeof rejected/sizeof rejected[0];j++) {
+            install(rejected[j],sizeof rejected[j]);
+            for (int heat=0;heat<4;heat++)
+                assert(!x86_dbt_run(jit,&mem,&s,8,watch));
+        }
+    }
+}
+
+static void cross_page_code(void)
+{
+    setup();
+    X86System s=cpu();
+    s.frame.rip=0x4ffe;
+    mem.ram[0x4ffe]=0xb8;
+    mem.ram[0x4fff]=1;
+    pages[3][5]=0x7067;
+    pages[7][0]=0x123456;
+    compare(s,1);
+    pages[7][0]=0xabcdef;
+    compare(s,1);
+    pages[3][5]=0x8067;
+    pages[8][0]=0x123;
+    compare(s,1);
+    pages[3][5]|=UINT64_C(1)<<63;
+    X86System before=s;
+    for (unsigned j=0;j<4;j++) assert(!x86_dbt_run(jit,&mem,&s,1,watch));
+    assert(!memcmp(&s,&before,sizeof s));
+    pages[3][5]=0x8047;
+    assert(!x86_dbt_run(jit,&mem,&s,1,watch));
+    assert(pages[3][5]==0x8047);
+    pages[3][5]=0x8067;
+    compare(s,1);
+}
+
+static void control_writes(void)
+{
+    setup();
+    X86System s=cpu();
+    s.gs_base=0x4000;
+    s.segment[5]=0x33;
+    s.frame.gpr[0]=0x10000;
+    RUN(s,1,0x8e,0xe8);
+    s.frame.gpr[0]=0x33;
+    assert(!x86_dbt_run(jit,&mem,&s,1,watch) && s.gs_base==0x4000);
+    s.frame.gpr[0]=s.cr0|8;
+    RUN(s,1,0x0f,0x22,0xc0);
+    s.frame.gpr[0]=32;
+    RUN(s,1,0x0f,0x22,0xe0);
+    s.frame.gpr[0]=4095;
+    install((uint8_t[]){0x0f,0x22,0xd8,0x90},4);
+    assert(!x86_dbt_run(jit,&mem,&s,4,watch) && !mem.cr3);
+    s.frame.gpr[0]=0x8000;
+    compare_budget(s,1,4);
+    assert(mem.cr3==0x8000 && ref.cr3==mem.cr3);
+    setup();
+}
+
+static void packed_conversions(void)
+{
+    setup();
+    X86System s=cpu();
+    s.mxcsr=0x1f80;
+    for (unsigned j=0;j<256;j++) {
+        s.frame.gpr[1]=j;
+        s.frame.gpr[3]=0x6000;
+        RUN(s,1,0x0f,0xad,0xd0);
+        RUN(s,1,0x48,0x0f,0xa5,0xd0);
+        RUN(s,1,0x0f,0xa5,0x13);
+        RUN(s,1,0x48,0x0f,0xad,0x13);
+        double v[]={j-127.5,-2.75};
+        memcpy(s.xmm[1],v,16);
+        memcpy(pages[6],v,16);
+        memcpy(s.xmm[0],v,16);
+        RUN(s,1,0xf2,0x0f,0x70,0xc1,j);
+        RUN(s,1,0xf3,0x0f,0x70,3,j);
+        RUN(s,1,0xf2,0x0f,0x12,0xc1);
+        RUN(s,1,0x0f,0x5b,0xc1);
+        RUN(s,1,0x66,0x0f,0x7c,3);
+        RUN(s,1,0xf2,0x0f,0x7c,0xc1);
+        RUN(s,1,0xf2,0x0f,0xe6,0xc1);
+        RUN(s,1,0x66,0x0f,0xe6,3);
+        RUN(s,1,0xf3,0x0f,0xe6,0xc1);
+        if (j&1) memset(s.xmm[1],255,16);
+        RUN(s,1,0x66,0x0f,0xc2,0xc1,j);
+        RUN(s,1,0x0f,0xc2,0xc1,j);
+        RUN(s,1,0x0f,0xc2,3,j);
+    }
+    s.frame.gpr[3]=0x6ff8;
+    pages[3][7]=0;
+    RUN(s,1,0xf3,0x0f,0xe6,3);
+    RUN(s,1,0xf2,0x0f,0x12,3);
+    double bad[]={0x1p31,1};
+    memcpy(s.xmm[1],bad,16);
+    X86System before=s;
+    install((uint8_t[]){0x66,0x0f,0xe6,0xc1},4);
+    for (unsigned j=0;j<4;j++) assert(!x86_dbt_run(jit,&mem,&s,1,watch));
+    assert(!memcmp(&s,&before,sizeof s));
+    setup();
+}
+
+static void protected_bootstrap(void)
+{
+    setup();
+    X86System s=cpu();
+    s.code64=false;
+    s.cr0=17;
+    s.cr4=s.efer=0;
+    s.frame.gpr[1]=0xc0000080;
+    s.frame.gpr[2]=0;
+    s.frame.gpr[0]=0x100;
+    RUN(s,1,0x0f,0x30);
+    RUN(s,1,0x0f,0x32);
+    RUN(s,1,0x0f,0x20,0xc0);
+    s.frame.gpr[0]=32;
+    RUN(s,1,0x0f,0x22,0xe0);
+    s.frame.gpr[3]=0x6000;
+    pages[6][0]=UINT64_C(0x7000007f);
+    RUN(s,1,0x0f,0x01,0x13);
+    RUN(s,1,0x0f,0x01,0x1b);
+    s.gdt=0x7000;
+    s.gdt_limit=127;
+    pages[7][2]=UINT64_C(0x00c092000000ffff);
+    s.frame.gpr[0]=16;
+    RUN(s,1,0x8e,0xd0);
+    s.shadow=true;
+    RUN(s,1,0x8e,0xd8);
+    s.shadow=false;
+    s.cr4=32;
+    s.efer=256;
+    s.frame.gpr[0]=0x80010011;
+    RUN(s,1,0x0f,0x22,0xc0);
+    s.cr0=s.frame.gpr[0];
+    s.efer|=1024;
+    pages[7][1]=UINT64_C(0x00af9b000000ffff);
+    pages[9][0]=UINT64_C(0x800004020);
+    RUN(s,1,0xcb);
+    s.code64=true;
+    RUN(s,1,0x0f,0xa2);
+    RUN(s,1,0x0f,0x09);
+    pages[7][3]=UINT64_C(0x0000890000000067);
+    s.frame.gpr[0]=24;
+    RUN(s,1,0x0f,0x00,0xd8);
+    s.frame.gpr[0]=0;
+    RUN(s,1,0x0f,0x00,0xd0);
+    s.frame.gpr[1]=s.frame.gpr[2]=0;
+    s.frame.gpr[0]=0x6000;
+    RUN(s,1,0x0f,0x01,0xc8);
+    s.monitor_armed=true;
+    s.frame.rflags|=512;
+    s.svr=256;
+    s.deadline=1000;
+    s.lvt[0]=0x40;
+    RUN(s,1,0x0f,0x01,0xc9);
+    setup();
+}
+
+static void state_transitions(void)
+{
+    setup();
+    X86System s=cpu();
+    s.gdt=0x7000;
+    s.gdt_limit=127;
+    pages[7][2]=UINT64_C(0x00c092000000ffff);
+    pages[7][3]=UINT64_C(0x00affa000000ffff);
+    pages[7][4]=UINT64_C(0x00cff2000000ffff);
+    pages[7][5]=UINT64_C(0x00cffa000000ffff);
+    pages[7][6]=UINT64_C(0x00cff2123456ffff);
+    s.frame.gpr[3]=0x6000;
+    pages[6][0]=51;
+    RUN(s,1,0x8e,0x2b);
+    assert(x86_dbt_run(jit,&mem,&s,1,watch)==1 && s.gs_base==0x123456);
+    s.frame.rip=0x4000;
+    // GS via the first non-null LDT entry. Check the actual base, since
+    // both engines intentionally share descriptor interpretation.
+    s.ldt=56;
+    pages[7][7]=UINT64_C(0x000082006000000f);
+    pages[7][8]=0;
+    pages[6][1]=UINT64_C(0x00cff2654321ffff);
+    s.frame.gpr[0]=15;
+    RUN(s,1,0x8e,0xe8);
+    assert(x86_dbt_run(jit,&mem,&s,1,watch)==1 && s.gs_base==0x654321 && s.segment[5]==15);
+    s.frame.rip=0x4000;
+    s.frame.gpr[0]=23;
+    X86System invalid=s;
+    assert(!x86_dbt_run(jit,&mem,&s,1,watch) && !memcmp(&invalid,&s,sizeof s));
+    RUN(s,1,0x8c,0xe8);
+    RUN(s,1,0x8c,0x2b);
+    s.frame.gpr[0]=16;
+    RUN(s,1,0x8e,0xd0);
+    pages[6][0]=0;
+    RUN(s,1,0x8e,0x03);
+    RUN(s,1,0x8e,0x1b);
+    RUN(s,1,0x8e,0x23);
+    s.frame.gpr[1]=0xc0000101;
+    s.frame.gpr[0]=0x123456;
+    s.frame.gpr[2]=0;
+    RUN(s,1,0x0f,0x30);
+    RUN(s,1,0x0f,0x32);
+    s.frame.gpr[1]=0x1b;
+    RUN(s,1,0x0f,0x32);
+    s.frame.gpr[1]=0xdeadbeef;
+    invalid=s;
+    assert(!x86_dbt_run(jit,&mem,&s,1,watch) && !memcmp(&invalid,&s,sizeof s));
+    s.frame.gpr[1]=0x1b;
+    s.sysenter[0]=8;
+    s.sysenter[1]=0x9000;
+    s.sysenter[2]=0xffffff8000100000;
+    RUN(s,1,0x0f,0x35);
+    s.shadow=true;
+    s.pending=0x40;
+    s.frame.rflags|=512;
+    RUN(s,1,0x0f,0x35);
+    s.shadow=false;
+    s.pending=0;
+    for (unsigned j=0;j<3;j++) {
+        // Each IRET frame crosses a page boundary.
+        uint64_t frame[]={0x4012,j==0 ? 8 : j==1 ? 27 : 43,0x246,0x8500,j ? 35 : 16};
+        s.frame.gpr[4]=0x8fe8;
+        memcpy(mem.ram+0x8fe8,frame,sizeof frame);
+        RUN(s,1,0x48,0xcf);
+    }
+    X86System before=s;
+    pages[3][9]&=~UINT64_C(1);
+    assert(!x86_dbt_run(jit,&mem,&s,1,watch) && !memcmp(&before,&s,sizeof s));
+    pages[3][9]|=1;
+    pages[9][0]=UINT64_C(1)<<32;
+    assert(!x86_dbt_run(jit,&mem,&s,1,watch) && !memcmp(&before,&s,sizeof s));
+    s.segment[1]=43;
+    s.code64=false;
+    RUN(s,1,0x0f,0x34);
+    setup();
+}
+
+static void fx_transfers(void)
+{
+    setup();
+    X86System s=cpu();
+    s.fpu_initialized=true;
+    s.fcw=0x37f;
+    s.mxcsr=0x1fa0;
+    s.ftw=0x53;
+    s.fsw=5<<11;
+    memset(s.st,0x5a,sizeof s.st);
+    for (unsigned j=0;j<8;j++) s.st[j][0]=j;
+    s.frame.gpr[3]=0x6f00;
+    memset(mem.ram+0x6f00,0xcc,512);
+    RUN(s,1,0x48,0x0f,0xae,3);
+    for (unsigned j=0;j<8;j++) assert(mem.ram[0x6f20+16*j]==((5+j)&7));
+    memset(s.st,0,sizeof s.st);
+    assert(mem.ram[0x6f04]==0x53 && mem.ram[0x6f00+416]==0xcc);
+    memset(s.xmm,0,sizeof s.xmm);
+    RUN(s,1,0x48,0x0f,0xae,0x0b);
+    X86System restored=s;
+    assert(x86_dbt_run(jit,&mem,&restored,1,watch)==1);
+    for (unsigned j=0;j<8;j++) assert(restored.st[j][0]==j);
+    X86System before=s;
+    mem.ram[0x6f00+27]=1;
+    assert(!x86_dbt_run(jit,&mem,&s,1,watch) && !memcmp(&before,&s,sizeof s));
+    s.frame.gpr[3]++;
+    assert(!x86_dbt_run(jit,&mem,&s,1,watch));
+    for (unsigned wide=0;wide<=1;wide++) {
+        s.segment[1]=wide ? 8 : 27;
+        s.code64=wide;
+        s.frame.gpr[3]=0x6ffe;
+        RUN(s,1,0x0f,0xae,0x1b);
+        RUN(s,1,0x0f,0xae,0x13);
+        s.cr0|=8;
+        assert(!x86_dbt_run(jit,&mem,&s,1,watch));
+        RUN(s,1,0x0f,0xae,0x3b);
+        s.cr0&=~UINT64_C(8);
+        RUN(s,1,0x99);
+        RUN(s,1,0x66,0x99);
+        if (wide) RUN(s,1,0x48,0x99);
+    }
+    setup();
+}
+
+static void syscall_transitions(void)
+{
+    setup();
+    X86System s=cpu();
+    s.segment[1]=0x2b;
+    s.efer|=1;
+    s.lstar=0xffffff8000123456;
+    s.star=UINT64_C(0x001b000800000000);
+    s.sfmask=0x700;
+    s.frame.rflags|=0x10200;
+    install((uint8_t[]){0x0f,0x05},2);
+    compare_budget(s,1,8);
+    s.lstar=UINT64_C(1)<<48;
+    assert(!x86_dbt_run(jit,&mem,&s,8,watch) && s.segment[1]==0x2b);
+    s.frame.gpr[1]=0x4000;
+    s.frame.gpr[11]=0x246;
+    install((uint8_t[]){0x48,0x0f,0x07},3);
+    assert(!x86_dbt_run(jit,&mem,&s,8,watch));
+    s.segment[1]=8;
+    compare_budget(s,1,8);
+    s.frame.gpr[11]|=0x100;
+    assert(!x86_dbt_run(jit,&mem,&s,8,watch) && s.segment[1]==8);
+}
+
+static void descriptor_and_shadow(void)
+{
+    setup();
+    for (unsigned wide=0;wide<2;wide++) {
+        X86System s=cpu();
+        s.code64=wide;
+        s.segment[1]=27;
+        s.gdt=0x123456789abcdef0;
+        s.idt=0xfedcba9876543210;
+        s.gdt_limit=0xabcd;
+        s.idt_limit=0x4321;
+        s.frame.gpr[3]=0x6043;
+        RUN(s,1,0x0f,0x01,0x03);
+        RUN(s,1,0x0f,0x01,0x0b);
+        s.frame.gpr[3]=0x6ffc;
+        assert(!x86_dbt_run(jit,&mem,&s,8,watch));
+        s.frame.gpr[3]=0x6043;
+        s.segment[1]=8;
+        assert(!x86_dbt_run(jit,&mem,&s,8,watch));
+    }
+    X86System s=cpu();
+    s.shadow=true;
+    s.frame.rflags|=512;
+    s.pending=0x40;
+    install((uint8_t[]){0xeb,0xfe},2);
+    compare_budget(s,1,8);
+    assert(x86_dbt_run(jit,&mem,&s,8,watch)==1 && !s.shadow);
+    assert(!x86_dbt_run(jit,&mem,&s,8,watch));
+    s.shadow=true;
+    s.frame.gpr[3]=0x10000;
+    install((uint8_t[]){0x89,3},2);
+    assert(!x86_dbt_run(jit,&mem,&s,8,watch) && s.shadow);
+}
+
+static void device_moves(void)
+{
+    setup();
+    X86System s=cpu();
+    s.frame.gpr[3]=0x6020;
+    pages[3][6]=0xfee00067;
+    install((uint8_t[]){0x8b,3,0x90},3);
+    compare_budget(s,1,2);
+    assert(s.apic_reads==0);
+    assert(x86_dbt_run(jit,&mem,&s,2,watch)==1);
+    assert(s.apic_reads==1 && s.frame.rip==0x4002);
+    s.frame.rip=0x4000;
+    s.segment[1]=27;
+    assert(!x86_dbt_run(jit,&mem,&s,2,watch));
+    assert(s.apic_reads==1);
+    s.segment[1]=8;
+    s.frame.gpr[3]++;
+    assert(!x86_dbt_run(jit,&mem,&s,2,watch));
+    assert(s.apic_reads==1);
+
+    install((uint8_t[]){0x89,3,0x90},3);
+    s.frame.gpr[3]=0x6380;
+    s.frame.gpr[0]=UINT64_C(0xdeadbeef00000042);
+    s.ticks=123;
+    compare_budget(s,1,2);
+    assert(x86_dbt_run(jit,&mem,&s,2,watch)==1);
+    assert(s.timer_initial==0x42 && s.timer_start==123 && s.frame.rip==0x4002);
+    assert(s.frame.gpr[0]==UINT64_C(0xdeadbeef00000042));
+    s.frame.rip=0x4000;
+    s.segment[1]=27;
+    s.frame.gpr[0]=17;
+    assert(!x86_dbt_run(jit,&mem,&s,2,watch) && s.timer_initial==0x42);
+}
+
+static void retry_one(X86System s,const uint8_t *code,unsigned len)
+{
+    install(code,len);
+    memcpy(mirror,pages,sizeof pages);
+    X86System expected=s;
+    assert(x86_system_step(&ref,&expected).status==STEP_OK);
+    assert(x86_dbt_dispatch(jit,&mem,&s,1,watch)==1);
+    if (memcmp(&s,&expected,sizeof s) || memcmp(mirror,pages,sizeof pages)) {
+        fprintf(stderr,"retry %02x %02x %02x mxcsr=%x/%x ram=%d\n",code[0],code[1],code[2],s.mxcsr,expected.mxcsr,memcmp(mirror,pages,sizeof pages));
+        for (size_t z=0;z<sizeof s;z++) if (((uint8_t *)&s)[z]!=((uint8_t *)&expected)[z]) fprintf(stderr,"%zu %x vs %x\n",z,((uint8_t *)&s)[z],((uint8_t *)&expected)[z]);
+        abort();
+    }
+    cases++;
+}
+#define RETRY_ONE(s,...) do { const uint8_t op_[]={__VA_ARGS__}; retry_one(s,op_,sizeof op_); } while (0)
+
+static void fault_delivery(void)
+{
+    setup();
+    X86System s=cpu();
+    s.idt=0x5000;
+    s.idt_limit=4095;
+    for (unsigned vector=0;vector<256;vector++)
+        pages[5][vector*2]=UINT64_C(0x00008e0000084100);
+    s.frame.gpr[3]=0x6000;
+    s.mxcsr=0x1f80;
+    s.fpu_initialized=true;
+    s.fcw=0x37f;
+    pages[3][6]=0;
+    // Missing vs read-only RMW pages have distinct fault codes and
+    // leave RIP at the start of the instruction in the exception frame.
+    RETRY_ONE(s,0x83,3,1);
+    assert(pages[8][506]==0 && pages[8][507]==0x4000);
+    pages[3][6]=0x6065;
+    RETRY_ONE(s,0x83,3,1);
+    assert(pages[8][506]==3);
+    pages[3][6]=0;
+    RETRY_ONE(s,0xf2,0x0f,0x59,3);
+    s.ftw=1;
+    RETRY_ONE(s,0xd8,3);
+    RETRY_ONE(s,0xdf,0x2b);
+    s.frame.gpr[1]=4;
+    s.frame.gpr[7]=0x6000;
+    RETRY_ONE(s,0xf3,0xab);
+    s.shadow=true;
+    RETRY_ONE(s,0xcd,0xff);
+    s.shadow=false;
+    s.pending=0x40;
+    s.frame.rflags|=512;
+    RETRY_ONE(s,0x90);
+    s.pending=0;
+    s.cr0|=8;
+    RETRY_ONE(s,0x0f,0x59,3);
+    // TS alone permits FWAIT. MP enables lazy context restoration (#NM).
+    RUN(s,1,0x9b);
+    s.cr0|=2;
+    RETRY_ONE(s,0x9b);
+    assert(pages[8][507]==0x4000);
+    pages[5][16*2]=UINT64_C(0x00008e0000084200);
+    s.cr0|=32;
+    s.fsw=128;
+    assert(x86_wait_vector(&s)==7);
+    RETRY_ONE(s,0x9b);
+    s.cr0&=~UINT64_C(8);
+    assert(x86_wait_vector(&s)==16);
+    RETRY_ONE(s,0x9b);
+    assert(pages[8][507]==0x4000);
+    s.fsw=0;
+    s.cr0|=4;
+    RUN(s,1,0x9b);
+
+    // Reproduce the 32-bit FWAIT / FNSTSW AX boundary with a kernel TSS.
+    s.cr0=(s.cr0&~UINT64_C(4))|10;
+    s.code64=false;
+    s.segment[1]=27;
+    s.segment[2]=35;
+    s.gdt=0x7000;
+    s.gdt_limit=127;
+    s.tr=40;
+    pages[7][1]=UINT64_C(0x00af9b000000ffff);
+    pages[7][5]=UINT64_C(0x00008b0060000067);
+    pages[3][6]=0x6067;
+    pages[6][0]=UINT64_C(0x9000)<<32;
+    RETRY_ONE(s,0x9b,0xdf,0xe0);
+    assert(pages[8][507]==0x4000 && pages[8][508]==27);
+    assert(x86_dbt_dispatch(jit,&mem,&s,1,watch)==1 && s.frame.rip==0x4100 && s.code64);
+    setup();
+}
+
+static void guarded_paths(void)
+{
+    for (unsigned wide=0;wide<2;wide++) {
+        setup();
+        X86System s=cpu();
+        s.code64=wide;
+        s.segment[1]=wide ? 8 : 27;
+        s.frame.gpr[3]=0x6ffa;
+        s.fcw=0x37f;
+        s.fpu_initialized=true;
+        s.mxcsr=0x1f80;
+        pages[3][7]=0x9027;
+        memset(s.xmm[1],0x69,16);
+        RETRY_ONE(s,0xf3,0x0f,0x7f,0x0b);
+        assert((pages[3][7]&64) && mem.ram[0x6fff]==0x69 && mem.ram[0x9009]==0x69);
+        RETRY_ONE(s,0xf3,0x0f,0x6f,3);
+        pages[3][7]&=~UINT64_C(2);
+        install((uint8_t[]){0xf3,0x0f,0x7f,3},4);
+        memcpy(mirror,pages,sizeof pages);
+        X86System before=s;
+        assert(!x86_dbt_dispatch(jit,&mem,&s,1,watch));
+        assert(!memcmp(&s,&before,sizeof s) && !memcmp(mirror,pages,sizeof pages));
+        pages[3][7]=0x7067;
+        s.frame.gpr[3]=0x6000;
+        RUN(s,1,0xff,0x33);
+        RUN(s,1,0x92);
+        RUN(s,1,0x66,0x69,0xc0,0xff,0xff);
+        RUN(s,1,0xf6,0xe4);
+        RUN(s,1,0xf6,0xeb);
+        RUN(s,1,0x66,0xf7,0xe3);
+        RUN(s,1,0x66,0xf7,0x2b);
+        RUN(s,1,0xf0,0x0f,0xc7,0x0b);
+        if (wide) {
+            RUN(s,1,0x48,0x0f,0xc7,0x0b);
+            RUN(s,1,0xe6,0x21);
+            RUN(s,1,0xe4,0x21);
+        }
+        s.frame.gpr[1]=5;
+        RUN(s,1,0xd3,0x23);
+        s.frame.gpr[1]=0;
+        pages[3][6]&=~UINT64_C(2);
+        RUN(s,1,0xd3,0x23);
+        RUN(s,1,0xc1,0x23,0);
+        pages[3][6]|=2;
+        s.frame.gpr[6]=0x6000;
+        s.frame.gpr[7]=0x7000;
+        RUN(s,1,0xa5);
+        RUN(s,1,0xaa);
+        RUN(s,1,0xab);
+        RUN(s,1,0xfd);
+        pages[3][6]&=~UINT64_C(96);
+        RETRY_ONE(s,0xc7,3,0x44,0x33,0x22,0x11);
+        assert((pages[3][6]&96)==96);
+        for (unsigned j=0;j<16;j++) {
+            s.mxcsr=0x1f80 | ((j&3)<<13) | ((j&4)<<4) | ((j&8)<<12);
+            uint32_t v[]={1,0x80000003,0x40000001,0x7f7fffff};
+            memcpy(s.xmm[0],v,16);
+            memcpy(s.xmm[1],v,16);
+            memcpy(pages[6],v,16);
+            RETRY_ONE(s,0x0f,0x59,0xc1);
+            RETRY_ONE(s,0x0f,0x58,3);
+            RETRY_ONE(s,0xf3,0x0f,0x2d,0xc1);
+            RETRY_ONE(s,0xf2,0x0f,0x2c,3);
+            RETRY_ONE(s,0x0f,0x5b,0xc1);
+            RETRY_ONE(s,0x66,0x0f,0x5b,3);
+            RETRY_ONE(s,0x0f,0x5f,0xc1);
+            RETRY_ONE(s,0x0f,0x5d,3);
+            RETRY_ONE(s,0x66,0x0f,0xda,3);
+            RETRY_ONE(s,0x66,0x0f,0xde,0xc1);
+            RETRY_ONE(s,0x66,0x0f,0xe0,3);
+            RETRY_ONE(s,0x66,0x0f,0xf4,3);
+            RETRY_ONE(s,0x66,0x0f,0x66,3);
+            RETRY_ONE(s,0x0f,0x52,3);
+            RETRY_ONE(s,0xf3,0x0f,0x53,3);
+        }
+        s.mxcsr=0x1f80;
+        for (unsigned j=0;j<8;j++) {
+            s.fsw=j<<11;
+            s.ftw=0;
+            RUN(s,4,0xd9,0xe8,0xd9,0xe8,0xd8,0xc1,0xde,0xc9);
+            RUN(s,4,0xd9,0xeb,0xd9,0xfe,0xd9,0xfc,0x9b);
+            RUN(s,3,0xd9,0xe8,0xd9,0xe8,0xde,0xf9);
+            RUN(s,1,0xdf,0xe0);
+            RUN(s,1,0xd9,0x3b);
+            RUN(s,1,0xd9,0x2b);
+            RUN(s,1,0xdf,3);
+            RUN(s,1,0xdf,0x2b);
+            s.ftw=1<<j;
+            memset(s.st[j],0,10);
+            s.st[j][7]=128;
+            s.st[j][8]=255;
+            s.st[j][9]=63;
+            pages[6][0]=0x40000000;
+            RUN(s,1,0xd8,3);
+            RUN(s,1,0xd8,0x0b);
+            RUN(s,1,0xda,3);
+            RUN(s,1,0xde,3);
+        }
+    }
+    setup();
+}
+
+static void stack_transfers(void)
+{
+    setup();
+    for (unsigned wide=0;wide<2;wide++) {
+        X86System s=cpu();
+        s.code64=wide;
+        s.segment[1]=wide ? 8 : 27;
+        s.frame.gpr[3]=0x6000;
+        s.fcw=0x37f;
+        s.fpu_initialized=true;
+        for (unsigned j=0;j<32;j++) {
+            pages[6][0]=random64();
+            pages[6][1]=random64();
+            s.fsw=(j&7)<<11;
+            RUN(s,5,0xd9,0xe8,0xd9,0xee,0xd9,0xc9,0xd9,0xc1,0xdd,0xda);
+            RUN(s,5,0xd9,0xe8,0xd9,0xe0,0xd9,0xee,0xdb,0xe9,0xdf,0xf1);
+            RUN(s,5,0xd9,0xee,0xd9,0xe8,0xda,0xc1,0xdb,0xd9,0xd9,0xe1);
+            RUN(s,2,0xd9,3,0xd9,0x5b,16);
+            RUN(s,2,0xdd,3,0xdd,0x5b,16);
+            s.fcw=0x37f|((j&3)<<10);
+            RUN(s,2,0xdd,3,0xdb,0x53,16);
+            RUN(s,2,0xdd,3,0xdb,0x5b,16);
+            RUN(s,2,0xdd,3,0xdb,0x4b,16);
+            RUN(s,2,0xdd,3,0xdd,0x4b,16);
+            RUN(s,2,0xdd,3,0xdf,0x7b,16);
+            RUN(s,2,0xdd,3,0xdf,0x5b,16);
+            s.fcw=0x37f;
+            RUN(s,2,0xdb,3,0xdd,0x53,16);
+            RUN(s,2,0xdb,0x2b,0xdb,0x7b,16);
+            RUN(s,2,0xdb,3,0xd9,0x5b,16);
+        }
+        s.ftw=255;
+        X86System before=s;
+        assert(!x86_dbt_run(jit,&mem,&s,2,watch));
+        assert(!memcmp(&s,&before,sizeof s));
+        s.ftw=0;
+        s.cr0|=8;
+        before=s;
+        assert(!x86_dbt_run(jit,&mem,&s,2,watch));
+        assert(!memcmp(&s,&before,sizeof s));
+    }
+}
+
+// Independent known answers for the conversion used by both CPU paths.
+static void integer_store_boundaries(void)
+{
+    setup();
+    X86System s=cpu();
+    s.fpu_initialized=true;
+    s.frame.gpr[3]=0x6000;
+    const struct { double x; int32_t result[4]; } vectors[]={
+        { 0.5,{0,0,1,0}}, {-0.5,{0,-1,0,0}},
+        { 1.5,{2,1,2,1}}, {-1.5,{-2,-2,-1,-1}},
+        { 2.5,{2,2,3,2}}, {-2.5,{-2,-3,-2,-2}},
+        { 2147483647.75,{INT32_MIN,INT32_MAX,INT32_MIN,INT32_MAX}},
+        {-2147483648.,{INT32_MIN,INT32_MIN,INT32_MIN,INT32_MIN}}
+    };
+    for (unsigned j=0;j<sizeof vectors/sizeof *vectors;j++) {
+        memcpy(pages[6],&vectors[j].x,8);
+        for (unsigned r=0;r<4;r++) {
+            s.fcw=0x37f|(r<<10);
+            RUN(s,2,0xdd,3,0xdb,0x5b,16);
+            assert((int32_t)pages[6][2]==vectors[j].result[r]);
+            RUN(s,2,0xdd,3,0xdb,0x4b,16);
+            assert((int32_t)pages[6][2]==vectors[j].result[3]);
+        }
+    }
+    // An unmasked invalid conversion must not pop or touch its destination.
+    s.fcw=0x37e;
+    s.ftw=1;
+    s.st[0][7]=0x80;
+    s.st[0][8]=0x1e;
+    s.st[0][9]=0x40; // +2^31
+    X86System before=s;
+    pages[6][2]=UINT64_MAX;
+    install((uint8_t[]){0xdb,0x5b,16},3);
+    for (unsigned j=0;j<4;j++) assert(!x86_dbt_run(jit,&mem,&s,1,watch));
+    assert(!memcmp(&s,&before,sizeof s) && pages[6][2]==UINT64_MAX);
+}
+
+static void round_vectors(void)
+{
+    setup();
+    X86System s=cpu();
+    s.frame.gpr[3]=0x6000;
+    for (unsigned j=0;j<64;j++) {
+        s.mxcsr=0x1f80|((j>>4)<<13);
+        float f[]={-0.5f,0.75f,-1.5f,2.5f};
+        double d[]={-2.5,1.5};
+        memcpy(s.xmm[1],f,16);
+        memcpy(pages[6],d,16);
+        RUN(s,1,0x66,0x0f,0x3a,8,0xc1,j);
+        RUN(s,1,0x66,0x0f,0x3a,9,3,j);
+        RUN(s,1,0x66,0x0f,0x3a,10,0xc1,j);
+        RUN(s,1,0x66,0x0f,0x3a,11,3,j);
+        for (unsigned k=0;k<16;k++) s.xmm[1][k]=random64();
+        RUN(s,1,0x66,0x0f,0x3a,8,0xc9,j);
+        RUN(s,1,0x66,0x0f,0x3a,9,0xc1,j);
+        const uint32_t special[]={0x80000000,0xff800000,0x7f800001,1};
+        memcpy(s.xmm[1],special,16);
+        s.mxcsr|=64;
+        RUN(s,1,0x66,0x0f,0x3a,8,0xc1,j);
+    }
+}
+
+static void variable_shifts(void)
+{
+    setup();
+    X86System s=cpu();
+    s.frame.gpr[3]=0x6000;
+    s.cr0|=8;
+    RUN(s,1,0x0f,0x06);
+    s.cr0&=~UINT64_C(8);
+    const unsigned ops[]={0xd1,0xd2,0xd3,0xe1,0xe2,0xf1,0xf2,0xf3};
+    for (unsigned j=0;j<256;j++) {
+        RUN(s,1,0x66,0x0f,0x3a,15,0xc1,j);
+        RUN(s,1,0x66,0x0f,0x3a,15,3,j);
+        uint64_t count=j<128 ? j : j==255 ? UINT64_MAX : UINT64_C(1)<<40 | (j&127);
+        memcpy(s.xmm[1],&count,8);
+        pages[6][0]=count;
+        for (unsigned k=0;k<8;k++) {
+            RUN(s,1,0x66,0x0f,ops[k],0xc1);
+            RUN(s,1,0x66,0x0f,ops[k],3);
+        }
+    }
+}
+
+static void float_conversions(void)
+{
+    setup();
+    X86System s=cpu();
+    s.mxcsr=0x1f84;
+    s.frame.gpr[3]=0x6000;
+    for (unsigned j=0;j<16;j++) {
+        float v[]={1.5f,2.5f,0x1p-149f,2147483520.f};
+        for (unsigned k=0;k<4;k++) if (j&(1u<<k)) v[k]=-v[k];
+        memcpy(s.xmm[1],v,16);
+        memcpy(pages[6],v,16);
+        RUN(s,1,0x0f,0x50,0xc1);
+        RUN(s,1,0x66,0x0f,0x50,0xc1);
+        RUN(s,1,0x66,0x0f,0x5b,0xc1);
+        RUN(s,1,0xf3,0x0f,0x5b,3);
+        RUN(s,1,0xf3,0x0f,0x2c,0xc1);
+        RUN(s,1,0xf3,0x48,0x0f,0x2d,3);
+        double d=j&1 ? -3.75 : 2.5;
+        memcpy(s.xmm[1],&d,8);
+        RUN(s,1,0xf2,0x48,0x0f,0x2c,0xc1);
+        RUN(s,1,0xf2,0x0f,0x2d,0xc1);
+    }
+    memset(s.xmm[1],255,16);
+    X86System before=s;
+    assert(!x86_dbt_run(jit,&mem,&s,1,watch) && !memcmp(&s,&before,sizeof s));
+    install((uint8_t[]){0x66,0x0f,0x5b,0xc1},4);
+    assert(!x86_dbt_run(jit,&mem,&s,1,watch) && !memcmp(&s,&before,sizeof s));
+}
+
+static void packed_math(void)
+{
+    setup();
+    X86System s=cpu();
+    s.mxcsr=0x1f80;
+    s.frame.gpr[3]=0x6000;
+    const float x[]={1,2,0x1p-149f,0x1.fffffep127f},y[]={3,0,0.5f,4};
+    const double a[]={1,0x1p-1074},b[]={3,0.5};
+    for (unsigned j=0;j<256;j++) {
+        RUN(s,1,0x0f,0xc6,0xc1,j);
+        RUN(s,1,0x66,0x0f,0xc6,0xc1,j);
+    }
+    for (unsigned j=0;j<4;j++) {
+        float f=j&1 ? -0.f : 1.f, g=j&2 ? 0.f : 2.f;
+        memcpy(s.xmm[0],&f,4);
+        memcpy(s.xmm[1],&g,4);
+        RUN(s,1,0xf3,0x0f,0x5d,0xc1);
+        RUN(s,1,0xf3,0x0f,0x5f,0xc1);
+        double d=f,h=g;
+        memcpy(s.xmm[0],&d,8);
+        memcpy(pages[6],&h,8);
+        RUN(s,1,0xf2,0x0f,0x5d,3);
+        RUN(s,1,0xf2,0x0f,0x5f,3);
+    }
+    const unsigned ops[]={0x51,0x58,0x59,0x5c,0x5e};
+    for (unsigned j=0;j<5;j++) {
+        unsigned op=ops[j];
+        memcpy(s.xmm[0],x,16);
+        memcpy(s.xmm[1],y,16);
+        memcpy(pages[6],y,16);
+        RUN(s,1,0x0f,op,0xc1);
+        RUN(s,1,0x0f,op,0x03);
+        memcpy(s.xmm[0],a,16);
+        memcpy(s.xmm[1],b,16);
+        memcpy(pages[6],b,16);
+        RUN(s,1,0x66,0x0f,op,0xc1);
+        RUN(s,1,0x66,0x0f,op,0x03);
+        memcpy((uint8_t*)pages[6]+8,&(uint64_t){UINT64_C(0x7ff8000000000001)},8);
+        X86System before=s;
+        assert(!x86_dbt_run(jit,&mem,&s,1,watch));
+        assert(!memcmp(&s,&before,sizeof s));
+    }
+    for (unsigned pre=0xf2;pre<=0xf3;pre++) {
+        for (unsigned j=0;j<4;j++) {
+            uint64_t vals[]={0,UINT64_C(0x3ff000003f800000),UINT64_C(0xbfe00000bf800000),UINT64_C(0x7ff800007fc01234)};
+            memcpy(s.xmm[1],vals+j,8);
+            for (unsigned m=0;m<8;m++)
+                RUN(s,1,pre,0x0f,0xc2,0xc1,m);
+            if (j<3) RUN(s,1,pre,0x0f,0x5a,0xc1);
+            if (j<2) RUN(s,1,pre,0x0f,0x51,0xc1);
+        }
+    }
+}
+
+// The first load and store miss their respective slice TLBs. The next
+// pair must use a different nonzero offset on the same translated pages.
+static void indexed_transfers(void)
+{
+    for (unsigned wide=0;wide<2;wide++) {
+        setup();
+        X86System s=cpu();
+        s.code64=wide;
+        s.segment[1]=wide ? 8 : 27;
+        s.frame.gpr[3]=0x6021;
+        s.frame.gpr[6]=0x7035;
+        for (unsigned j=0;j<4;j++) pages[6][4+j]=random64();
+        RUN(s,4,0x8b,3,0x89,6,0x8b,0x4b,4,0x89,0x4e,4);
+        RUN(s,4,0x0f,0xb6,3,0x88,6,0x0f,0xb7,0x4b,7,0x66,0x89,0x4e,9);
+        if (wide) RUN(s,4,0x48,0x8b,3,0x48,0x89,6,0x48,0x8b,0x4b,8,0x48,0x89,0x4e,8);
+    }
+}
+
+static void address_widths(void)
+{
+    setup();
+    X86System s=cpu();
+    s.frame.gpr[3]=UINT64_C(0x12345678fffffff0);
+    s.frame.gpr[1]=UINT64_C(0xabcdef0100000004);
+    s.frame.gpr[9]=s.frame.gpr[1];
+    s.frame.gpr[11]=s.frame.gpr[3];
+    // LEA with a 64-bit destination exposes any missing zero-extension.
+    RUN(s,1,0x67,0x48,0x8d,0x03);
+    RUN(s,1,0x67,0x48,0x8d,0x43,0x20);
+    RUN(s,1,0x67,0x48,0x8d,0x43,0xe0);
+    RUN(s,1,0x67,0x48,0x8d,0x83,0,0,0,0x80);
+    RUN(s,1,0x67,0x48,0x8d,0x04,0x25,0,0,0,0x80);
+    for (unsigned scale=0;scale<4;scale++) {
+        unsigned sib=(scale<<6)|0x0b;
+        RUN(s,1,0x48,0x8d,0x04,sib);
+        RUN(s,1,0x67,0x48,0x8d,0x04,sib);
+        RUN(s,1,0x67,0x4b,0x8d,0x04,sib);
+        RUN(s,1,0x67,0x4b,0x8d,0x44,sib,0xf0);
+    }
+    s.code64=false;
+    s.segment[1]=27;
+    s.gs_base=0x6000;
+    pages[6][0]=0x11223344;
+    RUN(s,1,0x65,0x8b,0x04,0x8b); // GS:[ebx+ecx*4] wraps to GS:[0]
+    RUN(s,1,0x89,0x83,0x10,0x60,0,0);
+}
+
+static void narrow_and_flags(void)
+{
+    setup();
+    X86System s=cpu();
+    s.frame.gpr[3]=0x6001;
+    for (unsigned op=0;op<8;op++) {
+        if (op==2 || op==3 || op==6) continue;
+        for (unsigned n=1;n<16;n++) {
+            s.frame.gpr[0]=random64();
+            pages[6][0]=random64();
+            RUN(s,1,0x66,0xc1,0xc0+(op<<3),n);
+            RUN(s,1,0x66,0xc1,3+(op<<3),n);
+            if (n<8) {
+                RUN(s,1,0xc0,0xc0+(op<<3),n);
+                RUN(s,1,0xc0,3+(op<<3),n);
+            }
+        }
+    }
+    for (unsigned op=0x12;op<=0x17;op++) {
+        if (op==0x14 || op==0x15) continue;
+        RUN(s,1,0x66,0x0f,op,0x0b);
+        RUN(s,1,0x0f,op,0x0b);
+        if (!(op&1)) RUN(s,1,0x0f,op,0xc1);
+    }
+    s.frame.gpr[3]=0x6040;
+    s.frame.gpr[1]=-5;
+    for (unsigned op=0xa3;op<=0xb3;op+=8) {
+        RUN(s,1,0x0f,op,0xc8);
+        RUN(s,1,0x66,0x0f,op,0x0b);
+        RUN(s,1,0x0f,op,0x0b);
+        RUN(s,1,0x48,0x0f,op,0x0b);
+        if (op!=0xa3) RUN(s,1,0xf0,0x0f,op,0x0b);
+    }
+    RUN(s,1,0xf0,0x0f,0xba,0x2b,33);
+    RUN(s,1,0xf0,0x83,0x03,1);
+    RUN(s,1,0xf0,0x48,0xff,0x03);
+    for (unsigned j=0;j<16;j++) RUN(s,1,0x0f,0x90+j,0x03);
+    for (unsigned j=0;j<6;j++) {
+        RUN(s,1,0x8c,3+(j<<3));
+        RUN(s,1,0x8c,0xc0+(j<<3));
+    }
+    RUN(s,1,0x87,0xc1);
+    RUN(s,1,0x86,0x0b);
+    RUN(s,1,0x48,0x87,0x0b);
+    RUN(s,1,0x66,0x87,0x0b);
+    RUN(s,1,0x0f,0x20,0xc0);
+    RUN(s,1,0x0f,0x20,0xd1);
+    RUN(s,1,0x0f,0x20,0xd9);
+    RUN(s,1,0x0f,0x20,0xe1);
+    s.kernel_gs_base=0x6000;
+    RUN(s,1,0x0f,0x01,0xf8);
+    for (unsigned j=4;j<8;j++) {
+        RUN(s,1,0x0f,0x94,0xc0+j);
+        RUN(s,1,0xf6,0xc0+j,0x7f);
+        RUN(s,1,0x80,0xc0+j,0xff);
+        RUN(s,1,0xc0,0xe0+j,3);
+        RUN(s,1,0x88,0xc4+(j<<3));
+        RUN(s,1,0x0f,0xb6,0xc0+j);
+        RUN(s,1,0x40,0x0f,0xb6,0xc0+j);
+    }
+    s.frame.rflags|=512|DF;
+    RUN(s,2,0xfa,0xfc);
+    RUN(s,1,0xfb);
+    s.frame.rflags&=~UINT64_C(512);
+    RUN(s,1,0xfb);
+    s.pending=0x80;
+    pages[9][0]=0x202;
+    install((uint8_t[]){0x9d,0x90},2);
+    compare_budget(s,1,2);
+    for (unsigned bit=0;bit<3;bit++) {
+        pages[9][0]=(uint64_t[]){0x100,0x4000,0x40000}[bit];
+        X86System before=s;
+        assert(!x86_dbt_run(jit,&mem,&s,2,watch));
+        assert(!memcmp(&s,&before,sizeof s));
+    }
+    pages[9][0]=0x202;
+    s.segment[1]=27;
+    compare_budget(s,1,2);
+    pages[9][0]=0x3203;
+    compare_budget(s,1,2);
+    s.code64=false;
+    compare_budget(s,1,2);
+}
+
+static void integer_vectors(void)
+{
+    setup();
+    const uint64_t values[]={0,1,2,0x8000,0x1000001,0x7fffffff,0x80000000,
+        UINT32_MAX,UINT64_MAX,UINT64_C(1)<<63,(UINT64_C(1)<<53)+1,INT64_MAX};
+    for (unsigned wide=0;wide<2;wide++) {
+        X86System s=cpu();
+        s.code64=wide;
+        s.segment[1]=wide ? 8 : 27;
+        s.frame.gpr[3]=0x6003;
+        for (unsigned j=0;j<sizeof values/sizeof *values;j++) {
+            s.frame.gpr[1]=values[j];
+            memcpy(mem.ram+0x6003,&values[j],8);
+            s.mxcsr=0x1f81;
+            for (unsigned op=0xbc;op<=0xbd;op++) {
+                RUN(s,1,0x0f,op,0xc1);
+                RUN(s,1,0x0f,op,0xc9);
+                RUN(s,1,0x0f,op,0x03);
+                RUN(s,1,0x66,0x0f,op,0xc1);
+                if (wide) RUN(s,1,0x48,0x0f,op,0xc1);
+            }
+            for (unsigned pre=0xf2;pre<=0xf3;pre++) {
+                RUN(s,1,pre,0x0f,0x2a,0xc1);
+                RUN(s,1,pre,0x0f,0x2a,0x03);
+                if (wide) {
+                    RUN(s,1,pre,0x48,0x0f,0x2a,0xc1);
+                    RUN(s,1,pre,0x48,0x0f,0x2a,0x03);
+                }
+            }
+        }
+        s.mxcsr=0x3f80;
+        install((uint8_t[]){0xf3,0x0f,0x2a,0xc1},4);
+        X86System before=s;
+        for (unsigned n=0;n<4;n++) assert(!x86_dbt_run(jit,&mem,&s,1,watch));
+        assert(!memcmp(&before,&s,sizeof s));
+    }
+}
+
+static void division_other_widths(void)
+{
+    setup();
+    X86System s=cpu();
+    s.frame.gpr[3]=0x6000;
+    for (unsigned i=0;i<96;i++) {
+        uint64_t d=random64()|1;
+        s.frame.gpr[1]=pages[6][0]=d;
+        s.frame.gpr[0]=random64();
+        s.frame.gpr[2]=random64()%d;
+        RUN(s,1,0x48,0xf7,0xf1);
+        RUN(s,1,0x48,0xf7,0x33);
+        s.frame.gpr[2]=(int64_t)s.frame.gpr[0]<0 ? UINT64_MAX : 0;
+        RUN(s,1,0x48,0xf7,0xf9);
+        s.frame.gpr[2]=random64()%((uint16_t)d);
+        RUN(s,1,0x66,0xf7,0xf1);
+        s.frame.gpr[0]&=~UINT64_C(0xff00);
+        RUN(s,1,0xf6,0xf1);
+    }
+    s.frame.gpr[2]=UINT64_C(1)<<63;
+    s.frame.gpr[0]=0;
+    s.frame.gpr[1]=UINT64_MAX;
+    install((uint8_t[]){0x48,0xf7,0xf9},3);
+    X86System before=s;
+    for (int n=0;n<4;n++) assert(!x86_dbt_run(jit,&mem,&s,1,watch));
+    assert(!memcmp(&before,&s,sizeof s));
+}
+
+static void division32(void)
+{
+    setup();
+    for (unsigned wide=0;wide<2;wide++) {
+        X86System s=cpu();
+        s.code64=wide;
+        s.segment[1]=wide ? 8 : 27;
+        s.frame.gpr[3]=0x6003;
+        for (unsigned j=0;j<256;j++) {
+            uint32_t divisor=(uint32_t)random64()|3;
+            s.frame.gpr[0]=random64();
+            s.frame.gpr[1]=divisor;
+            s.frame.gpr[2]=random64()%divisor;
+            memcpy(mem.ram+0x6003,&divisor,4);
+            RUN(s,1,0xf7,0xf1);
+            RUN(s,1,0xf7,0x33);
+            s.frame.gpr[2]=(int32_t)s.frame.gpr[0]<0 ? UINT64_MAX : 0;
+            if (divisor==UINT32_MAX && (uint32_t)s.frame.gpr[0]==0x80000000) continue;
+            RUN(s,1,0xf7,0xf9);
+            RUN(s,1,0xf7,0x3b);
+        }
+        s.frame.gpr[0]=41;
+        s.frame.gpr[2]=0;
+        RUN(s,1,0xf7,0xf0);
+        s.frame.gpr[2]=UINT32_MAX;
+        s.frame.gpr[0]=UINT32_MAX-40;
+        RUN(s,1,0xf7,0xfa);
+        // The last ADD would normally make the XOR flags dead. An IDIV
+        // error must expose the XOR flags and leave EDX:EAX untouched.
+        s.frame.gpr[0]=17;
+        s.frame.gpr[2]=0;
+        s.frame.gpr[1]=3;
+        RUN(s,3,0x31,0xf6,0xf7,0xf9,0x01,0xc8);
+        s.frame.gpr[1]=0;
+        X86System expected=s,actual=s;
+        assert(x86_system_step(&mem,&expected).status==STEP_OK);
+        assert(x86_dbt_run(jit,&mem,&actual,3,watch)==1);
+        assert(!memcmp(&actual,&expected,sizeof actual));
+
+        // A memory divisor can fail at either the load or quotient guard.
+        memcpy(mem.ram+0x6003,&(uint32_t){3},4);
+        RUN(s,1,0xf7,0x3b);
+        memcpy(mem.ram+0x6003,&(uint32_t){0},4);
+        actual=s;
+        assert(!x86_dbt_run(jit,&mem,&actual,1,watch));
+        assert(!memcmp(&actual,&s,sizeof actual));
+        s.frame.gpr[3]=0x6fff;
+        actual=s;
+        assert(!x86_dbt_run(jit,&mem,&actual,1,watch));
+        assert(!memcmp(&actual,&s,sizeof actual));
+
+        // Division errors retry at the original RIP before either GPR changes.
+        for (unsigned op=0xf1;op<=0xf9;op+=8) {
+            install((uint8_t[]){0xf7,op},2);
+            for (unsigned j=0;j<3;j++) {
+                s.frame.gpr[0]=0;
+                s.frame.gpr[2]=j==2 ? 0x80000000 : 1;
+                s.frame.gpr[1]=j==2 ? UINT32_MAX : j;
+                X86System before=s;
+                if (op==0xf1 && j==2) continue;
+                for (unsigned n=0;n<4;n++) assert(!x86_dbt_run(jit,&mem,&s,1,watch));
+                assert(!memcmp(&s,&before,sizeof s));
+            }
+        }
+    }
+}
+
+static void absolute_moves(void)
+{
+    setup();
+    pages[6][0]=UINT64_C(0x8badf00d12345678);
+    for (unsigned wide=0;wide<=1;wide++) {
+        X86System s=cpu();
+        s.code64=wide;
+        s.segment[1]=wide ? 8 : 27;
+        s.gs_base=0x1000;
+        for (unsigned op=0xa0;op<=0xa3;op++) {
+            if (wide) {
+                RUN(s,1,op,1,0x60,0,0,0,0,0,0);
+                RUN(s,1,0x66,op,1,0x60,0,0,0,0,0,0);
+                RUN(s,1,0x48,op,1,0x60,0,0,0,0,0,0);
+                RUN(s,1,0x65,0x67,0x48,op,1,0x50,0,0);
+            } else {
+                RUN(s,1,op,1,0x60,0,0);
+                RUN(s,1,0x65,0x66,op,1,0x50,0,0);
+            }
+        }
+        // A split operand exits at the MOV, preserving the accumulator.
+        if (wide) install((uint8_t[]){0xa1,0xfe,0x6f,0,0,0,0,0,0},9);
+        else install((uint8_t[]){0xa1,0xfe,0x6f,0,0},5);
+        X86System before=s;
+        for (unsigned n=0;n<4;n++) assert(!x86_dbt_run(jit,&mem,&s,1,watch));
+        assert(!memcmp(&s,&before,sizeof s));
+    }
+}
+
+static void comparison_guards(void)
+{
+    setup();
+    for (unsigned wide=0;wide<2;wide++) for (unsigned op=0x2e;op<=0x2f;op++) {
+        X86System s=cpu();
+        s.code64=wide;
+        s.segment[1]=wide ? 8 : 27;
+        s.mxcsr=0x1f80;
+        s.frame.gpr[3]=0x6003;
+        const float a=-1.0f,b=1.0f;
+        memcpy(s.xmm[0],&a,4);
+        memcpy(s.xmm[1],&b,4);
+        memcpy(mem.ram+0x6003,&b,4);
+        // Compare then consume carry and zero without returning to dispatch.
+        RUN(s,3,0x0f,op,0xc1,0x0f,0x92,0xc0,0x0f,0x94,0xc1);
+        RUN(s,2,0x0f,op,0xc1,0x72,2);
+        RUN(s,1,0x0f,op,0x03);
+        X86System before=s;
+        for (unsigned j=0;j<2;j++) {
+            uint32_t nan=j ? 0x7fc00001 : 0x7f800001;
+            memcpy(mem.ram+0x6003,&nan,4);
+            uint64_t saved,observed;
+            __asm__ volatile("mrs %0,fpsr" : "=r"(saved));
+            __asm__ volatile("msr fpsr,%0" :: "r"(UINT64_C(4)));
+            unsigned ran=x86_dbt_run(jit,&mem,&s,1,watch);
+            __asm__ volatile("mrs %0,fpsr" : "=r"(observed));
+            __asm__ volatile("msr fpsr,%0" :: "r"(saved));
+            assert(!ran && observed==4 && !memcmp(&s,&before,sizeof s));
+        }
+        memcpy(mem.ram+0x6003,&b,4);
+        s.frame.gpr[3]=0x6ffd;
+        before=s;
+        assert(!x86_dbt_run(jit,&mem,&s,1,watch) && !memcmp(&s,&before,sizeof s));
+        s.frame.gpr[3]=0x6003;
+        s.mxcsr=0x1f00;
+        before=s;
+        assert(!x86_dbt_run(jit,&mem,&s,1,watch) && !memcmp(&s,&before,sizeof s));
+        s.mxcsr=0x1f80;
+        const double d=1.0;
+        memcpy(s.xmm[0],&d,8);
+        memcpy(s.xmm[1],&d,8);
+        RUN(s,2,0x66,0x0f,op,0xc1,0x74,2);
+        uint64_t nan64=UINT64_C(0x7ff8000000000001);
+        memcpy(s.xmm[0],&nan64,8);
+        before=s;
+        assert(!x86_dbt_run(jit,&mem,&s,2,watch) && !memcmp(&s,&before,sizeof s));
+    }
+}
+
+static void scalar_arithmetic(void)
+{
+    setup();
+    const float values[]={0.0f,-0.0f,1.0f,-1.0f,3.0f,0x1p-149f,0x1p-126f,0x1.fffffep127f};
+    const double doubles[]={0.0,-0.0,1.0,-1.0,3.0,0x1p-1074,0x1p-1022,0x1.fffffffffffffp1023};
+    const uint8_t operations[]={0x58,0x59,0x5c,0x5e};
+    for (unsigned wide=0;wide<=1;wide++) {
+        X86System s=cpu();
+        s.code64=wide;
+        s.segment[1]=wide ? 8 : 27;
+        s.frame.gpr[3]=0x6003;
+        s.mxcsr=0x1f82;
+        for (unsigned j=0;j<8;j++) for (unsigned k=0;k<8;k++) {
+            for (unsigned op=0x2e;op<=0x2f;op++) {
+                memcpy(s.xmm[0],values+j,4);
+                memcpy(s.xmm[1],values+k,4);
+                memcpy(mem.ram+0x6003,values+k,4);
+                RUN(s,1,0x0f,op,0xc1);
+                RUN(s,1,0x0f,op,0x03);
+                memcpy(s.xmm[0],doubles+j,8);
+                memcpy(s.xmm[1],doubles+k,8);
+                memcpy(mem.ram+0x6003,doubles+k,8);
+                RUN(s,1,0x66,0x0f,op,0xc1);
+                RUN(s,1,0x66,0x0f,op,0x03);
+            }
+            for (unsigned m=0;m<4;m++) {
+                unsigned op=operations[m];
+                if (op==0x5e && j<2 && k<2) continue;
+                memcpy(s.xmm[0],values+j,4);
+                memcpy(s.xmm[1],values+k,4);
+                memcpy(mem.ram+0x6003,values+k,4);
+                RUN(s,1,0xf3,0x0f,op,0xc1);
+                RUN(s,1,0xf3,0x0f,op,0x03);
+                memcpy(s.xmm[0],doubles+j,8);
+                memcpy(s.xmm[1],doubles+k,8);
+                memcpy(mem.ram+0x6003,doubles+k,8);
+                RUN(s,1,0xf2,0x0f,op,0xc1);
+                RUN(s,1,0xf2,0x0f,op,0x03);
+            }
+        }
+        // A memory operand can miss before arithmetic, or raise an
+        // unordered result after the load. Neither may commit anything.
+        memcpy(s.xmm[0],values+2,4);
+        memcpy(mem.ram+0x6003,values+3,4);
+        RUN(s,1,0xf3,0x0f,0x58,0x03);
+        uint32_t quiet=0x7fc12345;
+        memcpy(mem.ram+0x6003,&quiet,4);
+        X86System before=s;
+        assert(!x86_dbt_run(jit,&mem,&s,1,watch));
+        assert(!memcmp(&before,&s,sizeof s));
+        s.frame.gpr[3]=0x6ffd;
+        before=s;
+        assert(!x86_dbt_run(jit,&mem,&s,1,watch));
+        assert(!memcmp(&before,&s,sizeof s));
+        s.frame.gpr[3]=0x6003;
+
+        // Guest divide-by-zero must set guest status without absorbing or
+        // erasing a sticky overflow in the host's floating point state.
+        memcpy(s.xmm[1],values,4);
+        RUN(s,1,0xf3,0x0f,0x5e,0xc1);
+        uint64_t saved,seen;
+        __asm__ volatile("mrs %0,fpsr" : "=r"(saved));
+        __asm__ volatile("msr fpsr,%0" :: "r"(UINT64_C(4)));
+        assert(x86_dbt_run(jit,&mem,&s,1,watch)==1);
+        __asm__ volatile("mrs %0,fpsr" : "=r"(seen));
+        __asm__ volatile("msr fpsr,%0" :: "r"(saved));
+        assert(seen==4 && s.mxcsr==0x1f86);
+        s.frame.rip=0x4000;
+        s.ticks=0;
+        // Non-default host rounding also takes the precise path.
+        __asm__ volatile("mrs %0,fpcr" : "=r"(saved));
+        __asm__ volatile("msr fpcr,%0" :: "r"(UINT64_C(1)<<22) : "memory");
+        unsigned retired=x86_dbt_run(jit,&mem,&s,1,watch);
+        __asm__ volatile("msr fpcr,%0" :: "r"(saved) : "memory");
+        assert(!retired);
+        // A retry after a flag-producing instruction must keep those flags.
+        memcpy(s.xmm[0],values+2,4);
+        memcpy(s.xmm[1],values+4,4);
+        RUN(s,3,0x31,0xc0,0xf3,0x0f,0x59,0xc1,0x01,0xc8);
+        uint32_t nan=0x7f800001;
+        memcpy(s.xmm[1],&nan,4);
+        X86System original=s;
+        assert(x86_dbt_run(jit,&mem,&s,3,watch)==1);
+        assert(s.frame.rip==0x4002 && (s.frame.rflags&ZF));
+        assert(!memcmp(s.xmm,original.xmm,sizeof s.xmm) && s.mxcsr==original.mxcsr);
+        for (unsigned mode=0;mode<4;mode++) {
+            s=original;
+            s.mxcsr|=(unsigned[]){0x40,0x8000,0x2000,0x4000}[mode];
+            assert(!x86_dbt_run(jit,&mem,&s,3,watch));
+        }
+    }
+}
+
+static void carry_chains(void)
+{
+    setup();
+    const uint64_t edges[]={0,1,0x7f,0x80,0xff,0x7fff,0x8000,0xffff,
+        0x7fffffff,0x80000000,0xffffffff,INT64_MAX,UINT64_C(1)<<63,UINT64_MAX};
+    for (unsigned wide=0;wide<2;wide++) {
+        X86System s=cpu();
+        s.code64=wide;
+        s.segment[1]=wide ? 8 : 27;
+        s.frame.gpr[3]=0x6000;
+        for (unsigned j=0;j<sizeof edges/sizeof *edges;j++)
+        for (unsigned k=0;k<sizeof edges/sizeof *edges;k++)
+        for (unsigned carry=0;carry<2;carry++) {
+            s.frame.rflags=(s.frame.rflags&~UINT64_C(1))|carry;
+            s.frame.gpr[0]=edges[j];
+            s.frame.gpr[1]=pages[6][0]=edges[k];
+            RUN(s,1,0x10,0xc8);
+            RUN(s,1,0x18,0xc8);
+            RUN(s,1,0x66,0x13,0x03);
+            RUN(s,1,0x66,0x1b,0x03);
+            RUN(s,1,0x11,0xc8);
+            RUN(s,1,0x19,0xc8);
+            RUN(s,1,0x83,0xd0,0xff);
+            RUN(s,1,0x83,0xd8,0xff);
+            RUN(s,3,0x01,0xc8,0x13,0xc1,0x1b,0xc9);
+            RUN(s,1,0x11,0x03);
+            if (wide) {
+                RUN(s,1,0x48,0x13,0xc1);
+                RUN(s,1,0x48,0x1b,0xc1);
+                RUN(s,1,0x48,0x19,0x03);
+            }
+        }
+    }
+}
+
+static void scalar_moves_and_time(void)
+{
+    setup();
+    for (int wide=0;wide<=1;wide++) {
+        X86System s=cpu();
+        s.code64=wide;
+        s.segment[1]=wide ? 8 : 27;
+        s.mxcsr=0x1f80;
+        s.frame.gpr[3]=0x6003;
+        memset(pages[6],0xa5,4096);
+        for (int prefix=0xf2;prefix<=0xf3;prefix++) {
+            RUN(s,1,prefix,0x0f,0x10,0xc1);
+            RUN(s,1,prefix,0x0f,0x11,0xc1);
+            RUN(s,1,prefix,0x0f,0x10,0x0b);
+            RUN(s,1,prefix,0x0f,0x11,0x0b);
+            if (wide) RUN(s,2,prefix,0x44,0x0f,0x10,0x0b,prefix,0x45,0x0f,0x11,0xca);
+        }
+        RUN(s,1,0xf3,0x0f,0x10,0x0b);
+        s.mxcsr=0;
+        assert(!x86_dbt_run(jit,&mem,&s,1,watch));
+        s.mxcsr=0x1f80;
+        s.frame.gpr[3]=0x6ffd;
+        assert(!x86_dbt_run(jit,&mem,&s,1,watch));
+        s.frame.gpr[3]=0x6000;
+        s.ticks=UINT64_C(0x1fffffffe);
+        RUN(s,5,0x0f,0xae,0xe8,0x0f,0xae,0xf0,0x0f,0xae,0xf8,0x90,0x0f,0x31);
+        // Other 0F AE forms are not fences, including these two with
+        // identical reg fields but a memory ModRM.
+        for (unsigned modrm=0x2b;modrm<=0x33;modrm+=8) {
+            install((uint8_t[]){0x0f,0xae,modrm},3);
+            for (int heat=0;heat<4;heat++)
+                assert(!x86_dbt_run(jit,&mem,&s,1,watch));
+        }
+        RUN(s,2,0x0f,0x31,0x0f,0x31);
+        s.ticks=UINT64_MAX-1;
+        RUN(s,3,0x0f,0x31,0x90,0x0f,0x31);
+        s.ticks=0;
+        RUN(s,3,0x8b,0x03,0x0f,0x31,0x0f,0x31);
+        install((uint8_t[]){0x0f,0x31,0xeb,0xfc},4);
+        compare(s,100);
+        for (unsigned j=1;j<32;j++) {
+            RUN(s,1,0x0f,0xac,0xc8,j);
+            RUN(s,1,0x0f,0xa4,0xd1,j);
+            RUN(s,1,0x0f,0xac,0x0b,j);
+            if (wide) {
+                RUN(s,1,0x48,0x0f,0xac,0xc8,j+32);
+                RUN(s,1,0x48,0x0f,0xa4,0x13,j+32);
+            }
+        }
+    }
+}
+
+static void changed_pages(void)
+{
+    for (unsigned wide=0;wide<2;wide++) {
+        setup();
+        X86System s=cpu();
+        s.code64=wide;
+        s.segment[1]=wide ? 8 : 27;
+        for (unsigned level=0;level<4;level++) {
+            uint64_t *slot=&pages[level][level==3 ? 6 : 0];
+            uint64_t old=*slot;
+            assert(x86_block_ram(&mem,&s,0x6010,8,true)==mem.ram+0x6010);
+            // Redirecting a table must replace its cached path too.
+            if (level<3) memcpy(pages[10],pages[level+1],4096);
+            *slot=level==3 ? 0x7067 : 0xa067;
+            uint8_t *target=mem.ram+(level==3 ? 0x7010 : 0x6010);
+            assert(x86_block_ram(&mem,&s,0x6010,8,true)==target);
+            uint64_t *leaf=level==2 ? &pages[10][6] : &pages[3][6];
+            for (unsigned bit=1;bit<=64;bit*=2) {
+                if (bit==8 || bit==16 || (bit==4 && wide)) continue;
+                *leaf^=bit;
+                memcpy(mirror,pages,sizeof pages);
+                assert(!x86_block_ram(&mem,&s,0x6010,8,true));
+                assert(!memcmp(mirror,pages,sizeof pages));
+                *leaf^=bit;
+                assert(x86_block_ram(&mem,&s,0x6010,8,true)==target);
+                cases++;
+            }
+            *slot=old;
+        }
+    }
+    setup();
+}
+
+static void displaced_pages(void)
+{
+    setup();
+    X86System s=cpu();
+    s.code64=false;
+    s.segment[1]=27;
+    s.frame.gpr[3]=0x6000;
+    s.frame.gpr[6]=0x106000;
+    pages[3][262]=0x7067;
+    pages[6][0]=17;
+    pages[7][0]=23;
+    // Two virtual pages one MiB apart occupy the same data slot.
+    RUN(s,300,0x8b,3,0x8b,0x0e,0xeb,0xfa);
+    RUN(s,1,0x89,0x0e);
+    assert(x86_block_ram(&mem,&s,0x6000,4,true)==mem.ram+0x6000);
+    assert(x86_block_ram(&mem,&s,0x106000,4,true)==mem.ram+0x7000);
+    // Leave page 262 resident. A miss on page 6 may never set accessed
+    // or dirty, even if the corresponding entry aliases executable RAM.
+    for (unsigned level=0;level<4;level++) {
+        uint64_t *entry=&pages[level][level==3 ? 6 : 0];
+        *entry&=~UINT64_C(32);
+        memcpy(mirror,pages,sizeof pages);
+        assert(!x86_block_ram(&mem,&s,0x6000,4,false));
+        assert(!x86_block_ram(&mem,&s,0x6000,4,true));
+        assert(!memcmp(mirror,pages,sizeof pages));
+        *entry|=32;
+    }
+    for (unsigned bit=1;bit<=64;bit*=2) {
+        if (bit!=1 && bit!=2 && bit!=4 && bit!=64) continue;
+        pages[3][6]=0x6067^bit;
+        memcpy(mirror,pages,sizeof pages);
+        assert(!x86_block_ram(&mem,&s,0x6000,4,true));
+        assert(!memcmp(mirror,pages,sizeof pages));
+        assert(x86_block_ram(&mem,&s,0x106000,4,true)==mem.ram+0x7000);
+    }
+    pages[3][6]=0x8067;
+    assert(x86_block_ram(&mem,&s,0x6000,4,true)==mem.ram+0x8000);
+    pages[3][6]=0x8065;
+    assert(!x86_block_ram(&mem,&s,0x6000,4,true));
+}
+
+static void checksum_reads(void)
+{
+    setup();
+    for (unsigned j=0;j<8;j++) mem.ram[0x6ffc+j]=0xf0+j;
+    // Include runs ending at a page boundary and straddling it.
+    for (unsigned j=0;j<=4;j++) {
+        X86System s=cpu();
+        s.frame.gpr[3]=0x6ffb+j;
+        RUN(s,8,0x0f,0xb6,0x43,1,0x48,0x8d,0x14,2,
+                0x0f,0xb6,0x43,2,0x48,0x8d,0x14,2,
+                0x0f,0xb6,0x43,3,0x48,0x8d,0x14,2,
+                0x0f,0xb6,0x43,4,0x48,0x8d,0x14,2);
+    }
+    X86System s=cpu();
+    s.frame.gpr[3]=0x6ffc;
+    // LEA changing the base must terminate a run.
+    RUN(s,4,0x0f,0xb6,0x03,0x48,0x8d,0x5b,1,
+            0x0f,0xb6,0x4b,1,0x0f,0xb6,0x53,2);
+    // A missing page must leave the first two results visible.
+    pages[3][7]=0;
+    s.frame.gpr[3]=0x6ffe;
+    install((uint8_t[]){0x0f,0xb6,3,0x0f,0xb6,0x4b,1,0x0f,0xb6,0x53,2},11);
+    compare_budget(s,2,3);
+    setup();
+}
+
+static void slice_reuse(void)
+{
+    setup();
+    X86System s=cpu();
+    s.frame.gpr[3]=0x6000;
+    pages[6][0]=0xabcdef;
+    // A cached read must not cross a page, bypass alignment, or outlive a slice.
+    install((uint8_t[]){0x8b,0x03,0x8b,0x4b,4,0xeb,0xf9},7);
+    compare_budget(s,300,301);
+    s.frame.gpr[3]=0x6ffa;
+    assert(x86_dbt_run(jit,&mem,&s,3,watch)==1 && s.frame.rip==0x4002);
+    s=cpu();
+    s.frame.gpr[3]=0x6000;
+    install((uint8_t[]){0x8b,0x03,0x0f,0x28,0x43,0x10},6);
+    compare(s,2);
+    s.frame.gpr[3]++;
+    assert(x86_dbt_run(jit,&mem,&s,2,watch)==1 && s.frame.rip==0x4002);
+    s.frame.rip=0x4000;
+    pages[3][6]&=~UINT64_C(1);
+    assert(!x86_dbt_run(jit,&mem,&s,2,watch));
+    setup();
+
+    // Populate both halves separately. A taken jump must still stop before
+    // the next timer deadline or a watched instruction on re-entry.
+    s=cpu();
+    install((uint8_t[]){0x89,0xc8,0xeb,0,0x89,0xd1,0xeb,0xf8},8);
+    compare(s,2);
+    s.frame.rip=0x4004;
+    compare(s,2);
+    s.frame.rip=0x4000;
+    compare(s,400);
+    s.deadline=s.ticks+13;
+    assert(x86_dbt_run(jit,&mem,&s,400,watch)==12 && s.frame.rip==0x4000);
+
+    // The branch retires only two instructions until its last iteration,
+    // when it falls through to a store. Cover Halo's 32-bit code mode too.
+    for (int wide=0;wide<=1;wide++) {
+        s=cpu();
+        s.code64=wide;
+        s.segment[1]=wide ? 8 : 27;
+        s.frame.gpr[1]=10;
+        s.frame.gpr[3]=0x6000;
+        install((uint8_t[]){0xff,0xc9,0x75,0xfc,0x89,0x03},6);
+        compare(s,21);
+    }
+
+    // A write through a different linear mapping rewrites the very next
+    // instruction. The fetch mapping survives, but its cached bytes cannot.
+    setup();
+    s=cpu();
+    pages[3][8]=0x4067;
+    s.frame.gpr[3]=0x8003;
+    install((uint8_t[]){0xc6,0x03,0xcc,0x90},4);
+    s.frame.rip=0x4003;
+    compare(s,1);
+    s.frame.rip=0x4000;
+    compare(s,1);
+    mem.ram[0x4003]=0x90;
+    assert(x86_dbt_run(jit,&mem,&s,2,watch)==1 && s.frame.rip==0x4003);
+    assert(mem.ram[0x4003]==0xcc);
+
+    // First read caches the old data mapping. A store through an alias of
+    // the leaf table remaps that data page before the following read.
+    setup();
+    s=cpu();
+    pages[3][8]=0x3067;
+    s.frame.gpr[3]=0x6000;
+    s.frame.gpr[6]=0x8030;
+    s.frame.gpr[2]=0x7067;
+    install((uint8_t[]){0x8b,0x03,0x48,0x89,0x16,0x8b,0x0b},7);
+    s.frame.rip=0x4005;
+    compare(s,1);
+    s.frame.rip=0x4000;
+    compare(s,2);
+    pages[3][6]=0x6067;
+    pages[6][0]=11;
+    pages[7][0]=19;
+    assert(x86_dbt_run(jit,&mem,&s,3,watch)==3 && s.frame.rip==0x4007);
+    assert(pages[3][6]==0x7067 && s.frame.gpr[0]==11 && s.frame.gpr[1]==19);
+
+    // Occupy slot zero first. Page six must be read from the borrowed
+    // slot, and that slot must also be invalidated by the remapping store.
+    setup();
+    s=cpu();
+    pages[3][8]=0x3067;
+    pages[3][10]=0xa067;
+    pages[10][0]=31;
+    pages[6][0]=11;
+    pages[7][0]=19;
+    s.frame.gpr[3]=0x6000;
+    s.frame.gpr[6]=0x8030;
+    s.frame.gpr[7]=0xa000;
+    s.frame.gpr[2]=0x7067;
+    install((uint8_t[]){0x8b,0x2f,0x8b,0x03,0x8b,0x23,0x48,0x89,0x16,0x8b,0x0b},11);
+    s.frame.rip=0x4009;
+    compare(s,1);
+    s.frame.rip=0x4000;
+    compare(s,4);
+    pages[3][6]=0x6067;
+    assert(x86_dbt_run(jit,&mem,&s,5,watch)==5 && s.frame.rip==0x400b);
+    assert(s.frame.gpr[5]==31 && s.frame.gpr[0]==11 && s.frame.gpr[4]==11);
+    assert(pages[3][6]==0x7067 && s.frame.gpr[1]==19);
+
+    // A read following a stable store must see the newly written bytes.
+    // Repeat with a self-remapping store which must discard the host page.
+    for (unsigned remap=0;remap<2;remap++) {
+        setup();
+        s=cpu();
+        if (remap) pages[3][6]=0x3067;
+        pages[7][6]=0x1357;
+        s.frame.gpr[3]=0x6030;
+        s.frame.gpr[2]=0x7067;
+        install((uint8_t[]){0x48,0x89,0x13,0x8b,0x03},5);
+        s.frame.rip=0x4003;
+        compare(s,1);
+        s.frame.rip=0x4000;
+        compare(s,1);
+        if (remap) pages[3][6]=0x3067;
+        assert(x86_dbt_run(jit,&mem,&s,2,watch)==2 && s.frame.rip==0x4005);
+        assert(s.frame.gpr[0]==(remap ? 0x1357 : 0x7067));
+    }
+    setup();
+}
+
+static void retire_watch(void)
+{
+    setup();
+    X86System s=cpu();
+    install((uint8_t[]){0x90,0x90,0x90,0x90,0xeb,0xfa},6);
+    // Two symbols share the low bits of the first stop. Warming a block
+    // and retiring its first stop must not bypass the following one.
+    watch[0x4002]=2;
+    watch[0x4004]=1;
+    for (unsigned left=2;left;left--) {
+        s.frame.rip=0x4000;
+        assert(x86_dbt_run(jit,&mem,&s,8,watch)==2 && s.frame.rip==0x4002);
+        watch[0x4002]--;
+    }
+    s.frame.rip=0x4000;
+    assert(x86_dbt_run(jit,&mem,&s,8,watch)==4 && s.frame.rip==0x4004);
+    watch[0x4004]=0;
+    s.frame.rip=0x4000;
+    assert(x86_dbt_run(jit,&mem,&s,10,watch)==10 && s.frame.rip==0x4000);
+}
+
+// Exercise every long cache-key length, including unaligned tails. Each
+// block ends exactly at the page boundary. A changed immediate in the
+// middle must invalidate the entry even if later MOVs overwrite its result.
+static void long_block_reuse(void)
+{
+    setup();
+    for (unsigned n=17;n<=128;n++) {
+        X86System s=cpu();
+        s.frame.rip=0x5000-n;
+        uint8_t *code=mem.ram+s.frame.rip;
+        memset(code,0x90,n);
+        for (unsigned j=0;j<n/5;j++) code[5*j]=0xb8; // mov eax, imm32
+        unsigned count=n/5+n%5;
+        compare(s,count);
+        compare(s,count);
+        uint64_t before=x86_dbt_stats(jit).invalidated;
+        code[5*(n/10)+1]^=1;
+        compare(s,count);
+        assert(x86_dbt_stats(jit).invalidated>before);
+    }
+}
+
+static void block_reuse(void)
+{
+    for (unsigned wide=0;wide<=1;wide++) {
+        setup();
+        X86System s=cpu();
+        s.code64=wide;
+        s.segment[1]=wide ? 8 : 27;
+        s.frame.gpr[3]=0x6000;
+        s.frame.gpr[6]=0x7000;
+        pages[6][0]=0x123456789abcdef;
+        pages[6][1]=0x111222333;
+        // Three stores followed by a branch back to the first load.
+        RUN(s,700,0x8b,3,0x89,6,0x8b,0x43,4,0x89,0x46,4,
+            0x8b,0x43,8,0x89,0x46,8,0xeb,0xee);
+        // 0x4042 and 0x4843 collide in the recent cache. Chain a
+        // direct jump to the upper half of the jump cache, then an
+        // indirect jump within that half and a return to the lower half.
+        s.frame.rip=0x4042;
+        s.frame.gpr[0]=0x4850;
+        s.frame.gpr[1]=0x4042;
+        memcpy(mem.ram+0x4042,(uint8_t[]){0xe9,0xfc,0x07,0,0},5);
+        memcpy(mem.ram+0x4843,(uint8_t[]){0xff,0xe0},2);
+        memcpy(mem.ram+0x4850,(uint8_t[]){0xff,0xe1},2);
+        uint64_t entries=x86_dbt_stats(jit).blocks;
+        compare(s,400);
+        // A bad cache offset still computes the right result via slow
+        // dispatch. Check the chain really stays in generated code.
+        assert(x86_dbt_stats(jit).blocks-entries<10);
+        s.deadline=s.ticks+19;
+        compare_budget(s,19,400);
+        s.deadline=0;
+        // A later block patches the first through a physical alias.
+        // A cached jump at the old target would incorrectly keep looping.
+        pages[3][8]=0x4067;
+        s.frame.gpr[3]=0x8080;
+        s.frame.rip=0x4080;
+        memcpy(mem.ram+0x4080,(uint8_t[]){0xeb,0,0xeb,0,0xc6,3,0xcc,0xeb,0xf7},9);
+        memcpy(mirror,pages,sizeof pages);
+        X86System expected=s;
+        for (unsigned i=0;i<4;i++) assert(x86_system_step(&ref,&expected).status==STEP_OK);
+        assert(x86_dbt_run(jit,&mem,&s,20,watch)==4);
+        assert(!memcmp(&s,&expected,sizeof s) && !memcmp(mirror,pages,sizeof pages));
+        cases++;
+    }
+    setup();
+}
+
+static void store_loops(void)
+{
+    for (unsigned wide=0;wide<2;wide++) {
+        setup();
+        X86System s=cpu();
+        s.code64=wide;
+        s.segment[1]=wide ? 8 : 27;
+        s.frame.gpr[3]=0x6000;
+        s.frame.gpr[0]=0x12345678;
+        // Repeated writes, including the last aligned word of the page.
+        RUN(s,64,0x89,3,0xeb,0xfc);
+        s.frame.gpr[3]=0x6ffc;
+        RUN(s,64,0x89,3,0xeb,0xfc);
+        // A store replaces its own opcode via an alias. The jump back
+        // must observe MOV ecx, eax instead of replaying the old store.
+        pages[3][6]=0x4067;
+        s.frame.gpr[0]=0xfcebc189;
+        s.frame.gpr[3]=0x6000;
+        install((uint8_t[]){0x89,3,0xeb,0xfc},4);
+        X86System modified=s;
+        memcpy(mirror,pages,sizeof pages);
+        X86System baseline=s;
+        for (unsigned i=0;i<3;i++) assert(x86_system_step(&ref,&baseline).status==STEP_OK);
+        // Modified blocks cool down before recompilation.
+        assert(x86_dbt_run(jit,&mem,&modified,3,watch)==2);
+        assert(x86_dbt_dispatch(jit,&mem,&modified,1,watch)==1);
+        assert(modified.frame.gpr[1]==0xfcebc189 && modified.frame.rip==0x4002);
+        assert(!memcmp(&modified,&baseline,sizeof baseline) && !memcmp(pages,mirror,sizeof pages));
+        cases++;
+        // The first store rewrites its own PTE. A second write through
+        // the same VA must not touch the old frame, even in this slice.
+        pages[3][6]=0x3067;
+        s.frame.gpr[3]=0x6030;
+        s.frame.gpr[0]=0x7067;
+        s.frame.gpr[1]=0xabcdef;
+        install((uint8_t[]){0x89,3,0x89,0x0b},4);
+        memcpy(mirror,pages,sizeof pages);
+        baseline=s;
+        assert(x86_system_step(&ref,&baseline).status==STEP_OK);
+        bool stable=true;
+        assert(x86_block_store(&mem,&s,0x6030,4,&stable)==mem.ram+0x3030 && !stable);
+        unsigned ran=0;
+        for (unsigned heat=0;heat<3 && !ran;heat++) ran=x86_dbt_run(jit,&mem,&s,2,watch);
+        assert(ran==1 || ran==2);
+        assert(pages[3][6]==0x7067);
+        if (ran==1) assert(x86_dbt_dispatch(jit,&mem,&s,1,watch)==1);
+        assert(pages[3][6]==0x7067 && pages[7][6]==0xabcdef);
+        cases++;
+    }
+    setup();
+}
+
+static void guards(void)
+{
+    X86System s=cpu();
+    s.frame.gpr[3]=0x6000-s.frame.gpr[1];
+    RUN(s,2,0x48,0x01,0xcb,0x48,0x8b,0x03);
+    compare_budget(s,1,1);
+    s.frame.gpr[3]=0x10000-s.frame.gpr[1];
+    X86System expected=s;
+    assert(!x86_system_step(&ref,&expected).status);
+    assert(x86_dbt_run(jit,&mem,&s,8,watch)==1);
+    assert(!memcmp(&s,&expected,sizeof s));
+    assert(x86_system_step(&mem,&s).status==STEP_PAGE_FAULT);
+    s=cpu();
+    RUN(s,2,0x90,0x90);
+    s.shadow=true;
+    compare_budget(s,1,8);
+    s.shadow=false;
+    s.monitor_armed=true;
+    assert(!x86_dbt_run(jit,&mem,&s,8,watch));
+    s.monitor_armed=false;
+    s.hpet_enabled=true;
+    s.hpet_mode[0]=4;
+    s.hpet_match[0]=1;
+    s.ticks=199;
+    compare_budget(s,1,8);
+    s.hpet_enabled=false;
+    s.pending=0x40;
+    s.frame.rflags|=512;
+    assert(!x86_dbt_run(jit,&mem,&s,8,watch));
+    s.frame.rflags&=~512u;
+    assert(x86_dbt_run(jit,&mem,&s,2,watch)==2);
+    s=cpu();
+    pages[3][4]|=UINT64_C(1)<<63;
+    assert(!x86_dbt_run(jit,&mem,&s,8,watch));
+    pages[3][4]=0x5067;
+    memset(pages[5],0xcc,16);
+    assert(!x86_dbt_run(jit,&mem,&s,8,watch));
+    pages[3][4]=0x4067;
+    pages[3][6]=0x4067;
+    s.frame.gpr[3]=0x6000;
+    RUN(s,1,0xc6,0x03,0xcc);
+    s.frame.rip=0x4000;
+    assert(!x86_dbt_run(jit,&mem,&s,8,watch));
+    s.frame.rip=0x4fff;
+    mem.ram[0x4fff]=0x48;
+    for (int j=0;j<4;j++) assert(!x86_dbt_run(jit,&mem,&s,8,watch));
+    s.frame.rip=0x4000;
+    RUN(s,4,0x90,0x90,0x90,0x90,0x90);
+    assert(x86_dbt_run(jit,&mem,&s,8,watch)==4 && s.frame.rip==0x4004);
+}
+
+#ifdef PT_DBT_TEST_ROLLOVER
+// A deliberately tiny arena forces rollover during normal, single-op and
+// recovery compilation. No instruction here requires the interpreter.
+static void rollover(void)
+{
+    X86System s=cpu();
+    s.mxcsr=0x3f80; // non-default rounding forces the guarded SIMD path
+    memset(s.xmm,0,sizeof s.xmm);
+    const uint8_t seq[]={0xf3,0x0f,0x59,0xc1,0x55,0x5d,0x90,0x90};
+    // Vary the instruction order so rollover lands on different entries.
+    for (unsigned i=0;i<4096;i+=sizeof seq) {
+        unsigned start=(i/8%7)<3 ? 4 : 0;
+        for (unsigned j=0;j<8;j++) mem.ram[0x4000+i+j]=seq[(start+j)%8];
+    }
+    memcpy(mirror,pages,sizeof pages);
+    X86System expected=s;
+    for (unsigned i=0;i<512*5;i++) {
+        assert(x86_system_step(&ref,&expected).status==STEP_OK);
+        assert(x86_dbt_dispatch(jit,&mem,&s,1,watch)==1);
+        assert(!memcmp(&s,&expected,sizeof s));
+    }
+    assert(!memcmp(mirror,pages,sizeof pages));
+    X86DBTStats stats=x86_dbt_stats(jit);
+    assert(stats.flushes>1 && stats.recovered>=512);
+    printf("PASS %llu arena rollovers, %llu translated steps, %llu recoveries\n",
+           (unsigned long long)stats.flushes,(unsigned long long)stats.instructions,
+           (unsigned long long)stats.recovered);
+}
+#endif
+
+int main(void)
+{
+    setup();
+    jit=x86_dbt_create();
+    assert(jit);
+#ifdef PT_DBT_TEST_ROLLOVER
+    rollover();
+    x86_dbt_destroy(jit);
+    return 0;
+#endif
+    arithmetic();
+    memory();
+    vectors();
+    strings();
+    string_comparisons();
+    // Isolate single-instruction random decoder tests from block length.
+    x86_dbt_destroy(jit);
+    jit=x86_dbt_create();
+    assert(jit);
+    memset(watch,1,sizeof watch);
+    decoder();
+    x86_dbt_destroy(jit);
+    jit=x86_dbt_create();
+    assert(jit);
+    memset(watch,0,sizeof watch);
+    hot_ops();
+    retry_hot_ops();
+    protection();
+    branches();
+    page_reuse();
+    changed_pages();
+    displaced_pages();
+    checksum_reads();
+    slice_reuse();
+    exchange_and_shift();
+    scalar_moves_and_time();
+    carry_chains();
+    cross_page_code();
+    device_moves();
+    control_writes();
+    syscall_transitions();
+    packed_conversions();
+    protected_bootstrap();
+    state_transitions();
+    fx_transfers();
+    descriptor_and_shadow();
+    fault_delivery();
+    guarded_paths();
+    stack_transfers();
+    round_vectors();
+    integer_store_boundaries();
+    variable_shifts();
+    float_conversions();
+    packed_math();
+    narrow_and_flags();
+    integer_vectors();
+    division_other_widths();
+    division32();
+    absolute_moves();
+    comparison_guards();
+    scalar_arithmetic();
+    address_widths();
+    indexed_transfers();
+    setup();
+    // Permanent trace point outside the first pair of instructions.
+    x86_dbt_destroy(jit);
+    jit=x86_dbt_create();
+    assert(jit);
+    retire_watch();
+    x86_dbt_destroy(jit);
+    jit=x86_dbt_create();
+    assert(jit);
+    long_block_reuse();
+    block_reuse();
+    watch[0x4004]=1;
+    store_loops();
+    guards();
+    setup();
+    X86System loop=cpu();
+    loop.frame.rip=0x4004;
+    install((uint8_t[]){0,0,0,0,0x90,0xeb,0xfd},7);
+    compare_budget(loop,2,40);
+    assert(x86_dbt_stats(jit).invalidated);
+    x86_dbt_destroy(jit);
+    printf("PASS %u ARM64 differential cases and dispatch guards\n",cases);
+}

@@ -1,5 +1,8 @@
 // Minimal console control for Apple's EFI loader in a disposable OVMF guest.
 #include "clock.h"
+#ifdef PT_SYSTEM_ID
+#include "smbios.h"
+#endif
 #ifdef PT_X1600
 #include "optics/efi-x1600.h"
 #endif
@@ -77,6 +80,9 @@ U entry(void *image, void *table) {
   }
   logline("Low memory guard active\n");
   attach_display((Services *)bs, *(void **)((B *)table + 56));
+#ifdef PT_SYSTEM_ID
+  installLegacySMBIOS(table, bs);
+#endif
   void *found = 0;
   if (locate(&control, 0, &found) && install(&image, &control, 0, &api))
     return (1ULL << 63) | 3;

@@ -13,7 +13,7 @@ here = Path(__file__).resolve().parent
 Monitor = runpy.run_path(str(here / 'kernel-probe.py'))['Monitor']
 
 
-def expected(primary=False, x1600=False):
+def expected(primary=False, x1600=False, padded=False):
     pixels = bytearray(640 * 480 * 3)
     for y in range(3, 7):
         pixels[(y*640+2)*3:(y*640+7)*3] = bytes.fromhex('1a334d') * 5
@@ -34,23 +34,28 @@ def expected(primary=False, x1600=False):
                     pixels[offset:offset+3] = bytes.fromhex('abcdef' if left == 50 and x >= 6 else color)
     if primary:
         # The new surface has a half-green cursor over blue at the origin.
-        pixels = bytearray(3 * 1024 * 768)
+        width, height = (800, 600) if padded else (1024, 768)
+        pixels = bytearray(3 * width * height)
         pixels[:3] = bytes.fromhex('00807f')
         pixels[-3:] = bytes.fromhex('192aff')
-        return b'P6\n1024 768\n255\n' + pixels
+        return f'P6\n{width} {height}\n255\n'.encode() + pixels
     return b'P6\n640 480\n255\n' + pixels
 
 
-def run(work, exe, data, metal=False, x1600=False, primary=False, deny=None):
+def run(work, exe, data, metal=False, x1600=False, primary=False, deny=None, mode="desktop"):
     x1600 = x1600 or primary
     device = 'pt-optics-x1600-trace' if x1600 else 'pt-optics'
     device_id = 0x71c5 if x1600 else 0x4e44
     disk = work / 'pci.img'
     defines = ['-DX1600'] if x1600 else []
+    if x1600 and metal and os.environ.get('PT_SNOW_POSTED') == '1':
+        defines.append('-DPOSTED_DENY' if deny else '-DPOSTED')
     if deny:
         defines.append('-DDENY_' + deny.upper())
     if primary:
         defines.append('-DRV_BOOT')
+        if mode != 'desktop':
+            defines.append('-D' + mode.upper())
     subprocess.run(['nasm', *defines, '-f', 'bin', '-I', str(here/'optics') + '/',
                     here/'optics/pci.asm', '-o', disk], check=True)
     with disk.open('ab') as f:
@@ -98,9 +103,10 @@ def run(work, exe, data, metal=False, x1600=False, primary=False, deny=None):
                     raise RuntimeError(f'Incorrect PCI mapping: {bars}')
                 dump = work / f'boot-{boot}.ppm'
                 monitor.command('screendump', filename=str(dump))
-                if dump.read_bytes() != expected(primary, x1600):
+                if dump.read_bytes() != expected(primary, x1600, mode == 'padded'):
                     raise RuntimeError(f'QEMU scanout mismatch on boot {boot}')
-                print(f'PASS: PCI boot {boot}, {device}, BAR0/2, INTx handler, DMA gating, fence, {786432 if primary else 307200} RGB pixels')
+                total = 480000 if mode == 'padded' else 786432 if primary else 307200
+                print(f'PASS: PCI boot {boot}, {device}, BAR0/2, INTx handler, DMA gating, fence, {total} RGB pixels')
             monitor.command('quit')
             if vm.wait(timeout=5):
                 raise RuntimeError('QEMU shutdown failed')
@@ -128,6 +134,11 @@ if __name__ == '__main__':
     if args.check_permissions and args.primary:
         parser.error('the primary mode exercises disabled permission checks')
     for deny in (('ring', 'fence', 'empty', 'address') if args.check_permissions else (None,)):
-        with tempfile.TemporaryDirectory(dir=vm_root()) as temp:
-            run(Path(temp), args.qemu.resolve(strict=True), args.data.resolve(strict=True),
-                args.metal, args.x1600 or args.check_permissions, args.primary, deny)
+        for mode in (('desktop', 'fullscreen', 'padded') if args.primary else ('desktop',)):
+            if mode == 'padded':
+                print('Testing Snow Leopard 800x600 with 832-pixel row pitch')
+            elif mode == 'fullscreen':
+                print('Testing Snow Leopard full-screen GL layout 0x00300002')
+            with tempfile.TemporaryDirectory(dir=vm_root()) as temp:
+                run(Path(temp), args.qemu.resolve(strict=True), args.data.resolve(strict=True),
+                    args.metal, args.x1600 or args.check_permissions, args.primary, deny, mode)

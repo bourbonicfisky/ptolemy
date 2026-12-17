@@ -5,16 +5,44 @@ cd "$(dirname "$0")/.."
 if [ -n "${PT_PRODUCT_ENGINE:-}" ]; then python3 tools/check-product-engine.py "$PT_PRODUCT_ENGINE"; fi
 # Start from an empty bundle, so a build without private inputs never keeps an earlier epicycle/ROM/Tools
 # and codesign never meets a stale file's extended attributes.
-rm -rf build/Ptolemy.app
+if [ -e build/Ptolemy.app ]; then rm -rf build/Ptolemy.app; fi
 mkdir -p build/product/modules build/Ptolemy.app/Contents/MacOS build/Ptolemy.app/Contents/Resources
 # About Ptolemy and its puzzle: Objective-C shared with the engine and Ptolemy Tools (guest/agent/about.h).
 clang -x objective-c -fobjc-arc -O2 -Wall -Wextra -Werror -target arm64-apple-macos15 -c guest/agent/about.h -o build/product/about.o
-swiftc -swift-version 5 -target arm64-apple-macos15 -O -module-cache-path "$PWD/build/product/modules" \
+snow_flags=
+if [ "${PT_XNU_PRIMARY:-0}" = 1 ]; then snow_flags='-D SNOW_PRIMARY'; fi
+if [ -n "${PT_PRODUCT_SNOW_ENGINE:-}" ]; then
+    snow_flags='-D SNOW_LEGACY'
+    if [ "${PT_PRODUCT_SNOW_EXPERIMENTAL:-0}" = 1 ]; then
+        snow_flags="$snow_flags -D SNOW_EXPERIMENTAL"
+    fi
+fi
+swiftc $snow_flags -swift-version 5 -target arm64-apple-macos15 -O -module-cache-path "$PWD/build/product/modules" \
     product/InstallCore.swift product/Launcher.swift product/PtolemyApp.swift product/SelfTest.swift product/Snapshot.swift \
     product/main.swift build/product/about.o \
     -framework AppKit -framework CryptoKit -framework IOKit -framework DiskArbitration \
     -o build/Ptolemy.app/Contents/MacOS/Ptolemy
-cp product/Info.plist build/Ptolemy.app/Contents/Info.plist
+cp -X product/Info.plist build/Ptolemy.app/Contents/Info.plist
+if [ -n "${PT_PRODUCT_BUNDLE_ID:-}" ]; then
+    plutil -replace CFBundleIdentifier -string "$PT_PRODUCT_BUNDLE_ID" build/Ptolemy.app/Contents/Info.plist
+fi
+if [ -z "${PT_PRODUCT_SNOW_ENGINE:-}" ]; then
+    sh experimental/intel/build-native-snow.sh --product build/Ptolemy.app/Contents/MacOS
+else
+    intel=build/Ptolemy.app/Contents/Resources/Intel
+    mkdir -p "$intel/optics"
+    for f in boot-snow.sh display-mode.sh console.c hfs.c clock.h smbios.h display-mode.h efi.h optics/efi-x1600.h optics/rv-panel.h optics/rv-properties.h optics/rv-modes.h \
+        utm-main.c utm-img.c GuestDisplay.swift vm_storage.py relocate.py kernel-probe.py scanout.py snow_clip.py \
+        snow_drop.py guest_web.py network.py; do
+        cp -X "experimental/intel/$f" "$intel/$f"
+    done
+    (
+        clipdir=$(mktemp -d)
+        trap 'rm -rf "$clipdir"' EXIT
+        sh experimental/intel/build-clip.sh "$clipdir"
+        cp -X "$clipdir/clip.iso" "$intel/clip.iso"
+    )
+fi
 # The build's label in the launcher's title ("dev8", "rc1"), when given.
 if [ -n "${PT_PRODUCT_LABEL:-}" ]; then plutil -replace PtolemyBuildLabel -string "$PT_PRODUCT_LABEL" build/Ptolemy.app/Contents/Info.plist; fi
 icons=assets   # the icon and launcher art: assets/ in the repository
@@ -46,6 +74,15 @@ if [ -n "${PT_PRODUCT_TOOLS_CLASSIC:-}" ]; then
 fi
 # The program store's seed (renderer.mm): the system's own Optics programs, compiled in the background at the first start.
 if [ -n "${PT_PRODUCT_SEED:-}" ]; then cp -X "$PT_PRODUCT_SEED" build/Ptolemy.app/Contents/Resources/optics-programs.bin; fi
+if [ -n "${PT_PRODUCT_SNOW_ENGINE:-}" ]; then
+    codesign --verify --strict "$PT_PRODUCT_SNOW_ENGINE"
+    cp -X "$PT_PRODUCT_SNOW_ENGINE" "build/Ptolemy.app/Contents/MacOS/qemu-snow"
+    swiftc -O -target arm64-apple-macos15 experimental/intel/GuestDisplay.swift -o "build/Ptolemy.app/Contents/MacOS/snow-display"
+    codesign --force --sign - "build/Ptolemy.app/Contents/MacOS/snow-display"
+fi
+# On exFAT, Finder metadata sidecars inside MacOS are treated as unsigned
+# nested code. Remove them only from the freshly assembled product.
+find build/Ptolemy.app -type f -name '._*' -delete
 codesign --force --sign - build/Ptolemy.app
 if [ "${1:-}" = --test ]; then build/Ptolemy.app/Contents/MacOS/Ptolemy --self-test; fi
 # --snapshot DIR: the launcher's states as PNG files, drawn off screen (product/Snapshot.swift).

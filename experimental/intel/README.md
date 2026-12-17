@@ -1,5 +1,307 @@
 # Intel Mac experiment
 
+## Native 144 accelerated 1080p and saved sessions
+
+Open [Ptolemy Native 144](../../../VM-Tests/work/optics/Ptolemy-Native-144.app)
+with the guest stopped. **Fit to Display** now includes 1920×1080.
+Choose **Machine → Snow Leopard Resolution** for a fixed size at next boot.
+
+Sessions are temporary by default. Turn on **Machine → Keep Snow Leopard
+Changes** before starting to store writes in a separate file beside the
+selected disk. For example, Snow.qcow2 gets Snow.qcow2.ptolemy.sqlite.
+This setting applies to subsequent Snow Leopard launches. Each disk has
+its own saved state. The original disk stays read-only. Turning the setting
+off starts a temporary session from the original disk, leaving the saved
+state untouched. Older overlay formats are separate.
+
+Use **Shut Down** from Snow Leopard's Apple menu before closing. Forcing
+the window closed can lose unsaved work. Keep the disk and its companion
+files together, including any SQLite journal left after interruption.
+The viewer refuses a busy overlay or a mismatch in the disk header, size
+or modification time. The disk folder must be writable for saved sessions.
+See [graphics and disk checks](NATIVE-OPTICS.md).
+
+## Native 143 widescreen X1600
+
+Open [Ptolemy Native 143](../../../VM-Tests/work/optics/Ptolemy-Native-143.app)
+with the disk stopped. In **Machine → Snow Leopard Resolution**, leave
+**Fit to Display** enabled or select a resolution before starting Snow Leopard.
+Automatic selection follows the PowerPC window profile up to 1600×900.
+1920×1080 is experimental. The viewer scales the image when you resize the
+window. The guest resolution stays fixed until the next boot.
+
+This build uses the independent ARM64 translator and Metal. It discards
+guest writes on close. See [graphics validation](NATIVE-OPTICS.md).
+
+## Native 142 primary X1600
+
+Open [Ptolemy Native 142](../../../VM-Tests/work/optics/Ptolemy-Native-142.app)
+with the test disk stopped and click **Start Snow Leopard**. This independent
+viewer uses the X1600 and Metal at 1024×768. Changes disappear on close.
+It uses the same disk layout and launcher as Native 140. See the
+[graphics probe and translation map](NATIVE-OPTICS.md) for reproduction.
+
+## Native 140 app
+
+Open [Ptolemy Native 140](../../../VM-Tests/work/optics/Ptolemy-Native-140.app)
+with the test disk stopped. Click **Start Snow Leopard** in the launcher.
+This bundle selects Snow-Desktop-02 on first use. **Machine → Open Snow
+Leopard** and dropping an installed standalone QCOW2 v3 disk use the same
+native viewer. Closing the guest discards changes. Legacy saved overlays
+are untouched and their installed applications are unavailable here.
+The [launcher preview](../../../VM-Tests/evidence/native140/launcher.png)
+uses example machines. The viewer uses the Native 139 CPU and devices,
+with the same [limitations](#native-139-arm64-snow-leopard-desktop).
+
+The default product build includes the native viewer and omits the legacy
+runtime. An explicit PT_PRODUCT_SNOW_ENGINE build selects the old path at
+compile time. There is no runtime fallback. To reproduce the local app
+from the repository root, run
+
+```sh
+PT_PRODUCT_LABEL=Native-140 PT_PRODUCT_BUNDLE_ID=org.ptolemy.experimental.native140 sh tools/build-product.sh --test
+PT_NATIVE_SNOW_ROOT="$PWD/../VM-Tests" build/Ptolemy.app/Contents/MacOS/Ptolemy --check-native-desktop
+```
+
+The layout under VM-Tests uses targets/Snow-Desktop-02.qcow2,
+prior-runs/esp/mach_kernel and prior-runs/Extensions.mkext. The local app
+in work/optics detects that layout by location. For a different location,
+choose the disk and the folder containing mach_kernel and Extensions.mkext.
+The guest files and owner-only AppleSMC file remain external. The test app
+uses a separate preferences identifier and contains no private PowerPC assets.
+
+## Native 139 ARM64 Snow Leopard desktop
+
+[Open the native window](../../../VM-Tests/work/optics/Ptolemy-Native-139-Screen.command)
+with the saved test disk stopped. A separate Terminal shows boot progress.
+The screen starts with verbose kernel messages. Allow time for the console,
+cursor and Finder to appear. Close the window to discard this session.
+The original installation and the PPC library stay unchanged.
+
+The [translator](jit/x86-dbt.c) runs frequently executed x86 blocks
+as ARM64 machine code in both the kernel and applications. Ptolemy's own
+interpreter handles cold code, privileged operations, exceptions and other
+instructions without a native translation. Both paths share the same CPU
+state and virtual clock. Native 139 keeps conditional fallthrough paths
+in a single block and reuses validated instruction mappings within read-only
+execution on the same page. Set `PT_XNU_INTERPRET=1` for a reference run.
+
+The window and the command-line runner use the same Ptolemy x86 CPU, MMU,
+interrupt controllers, timers, SMC interface, PCI devices and disk backend.
+They start at the guest kernel entry and load the guest extension archive
+directly. No QEMU process or boot snapshot is involved. The Apple kernel, drivers, OS installation and
+local SMC data are external inputs.
+
+### Local checks
+
+* [Root and first spawn](../../../VM-Tests/work/optics/Ptolemy-Native-139.command)
+  exits early after mounting disk0s2, entering user space, taking a Unix
+  system call and requesting a process launch. The AppKit variant also
+  checks for nonblack pixels. This check ignores PT_OSK_FILE.
+* [Desktop check](../../../VM-Tests/work/optics/Ptolemy-Native-139-Desktop-Check.command)
+  boots the local xnu-1456.1.25 x86_64 test system. It checks the guest
+  process list for loginwindow, WindowServer, Finder, Dock and SystemUIServer.
+  It also requires three successive samples with a light menu bar containing
+  dark pixels and a varied color image below. This heuristic is specific to
+  the test system. It cannot prove interactivity. USB configuration is
+  reported separately. The AppKit variant runs in a hidden window.
+* [Measurements and checks](CPU-RESULTS.md#native-139-snow-leopard-desktop)
+  describe the development runs and their limitations.
+
+### Building and running
+
+Use a stopped, standalone QCOW2 v3 installation on GPT partition 2.
+Supply an uncompressed Snow Leopard x86_64 mach_kernel with symbols
+and the matching Extensions.mkext. Build both arm64 programs on macOS
+from this directory.
+
+```sh
+sh build-native-snow.sh /tmp/ptolemy-native
+sh test-xnu.sh
+sh test-xnu.sh --compare-root "$disk" "$kernel" "$mkext"
+/tmp/ptolemy-native/ptolemy-xnu139 --check-root "$disk" "$kernel" "$mkext"
+export PT_OSK_FILE="$HOME/Library/Application Support/Ptolemy/AppleSMC.txt"
+/tmp/ptolemy-native/ptolemy-xnu139 --check-desktop "$disk" "$kernel" "$mkext"
+/tmp/ptolemy-native/ptolemy-screen139 --disk "$disk" "$kernel" "$mkext"
+```
+
+The optional `--compare-root` test builds a diagnostic runner with a fixed
+RTC starting value. It compares both runs through the first spawn, including
+the trace, tick count, faults, interrupts and checksum of guest RAM. It
+uses no SMC file. The normal build samples the host clock at startup.
+
+Use an existing owner-only regular file for the local SMC data, outside the
+project. No value is bundled. The guest's RAM and disk writes are temporary.
+The disk backend rejects backing chains and keeps a bounded 256 MiB write
+layer in memory. Do not install software expecting it to survive closing
+the window.
+
+This test has one translated CPU, 1 GiB guest RAM, and a 1024×768 software
+framebuffer. The board shares the PPC OHCI controller, keyboard, mouse and
+absolute tablet implementations. The AppKit view sends HID reports and
+releases held inputs on focus loss. Networking, sound, clipboard, file
+transfer, dynamic resolutions and accelerated graphics are outside this
+build. The CLI has a step budget. The visible window runs until closed,
+a detected guest panic or an unsupported operation. Terminal reports the
+stop reason. A desktop boot establishes no performance result for games.
+
+## Native 138 ARM64 Snow Leopard desktop
+
+The [previous viewer](../../../VM-Tests/work/optics/Ptolemy-Native-138-Screen.command)
+and its [measurements](CPU-RESULTS.md#native-138-snow-leopard-desktop) remain
+available for comparison.
+
+## Native 137 ARM64 Snow Leopard desktop
+
+The first [translated viewer](../../../VM-Tests/work/optics/Ptolemy-Native-137-Screen.command)
+and its [measurements](CPU-RESULTS.md#native-137-snow-leopard-desktop) remain
+available for comparison.
+
+## Native 136 independent Snow Leopard desktop
+
+The earlier [interpreter viewer](../../../VM-Tests/work/optics/Ptolemy-Native-136-Screen.command)
+and its [measurements](CPU-RESULTS.md#native-136-snow-leopard-desktop) remain
+available for comparison.
+
+## Native 135 Snow Leopard kernel test
+
+[Run the local test](../../../VM-Tests/work/optics/Ptolemy-Native-135.command)
+or build it here with `sh test-xnu.sh`. The test takes an uncompressed
+Snow Leopard x86_64 kernel and its matching Extensions.mkext. Supply
+both paths for a different local media directory.
+
+```sh
+sh test-xnu.sh /path/to/mach_kernel /path/to/Extensions.mkext
+```
+
+The independent [boot loader](jit/xnu-image.c) enters XNU in 32-bit
+protected mode. The [system interpreter](jit/x86-system.c) runs the
+kernel's own mode transition, memory management, scheduler, interrupt
+handlers and kernel extension code. It uses one emulated processor and
+64 MiB of fresh RAM. No QEMU, UTM, EFI executable, saved VM or AppleSMC
+value is used. There is no graphical display or root disk in this target.
+
+The [checkpoint](jit/xnu-run.c) requires symbols from the local Darwin
+10.0.0 build. It checks the console banner, page-fault retry, scheduler,
+timer and extension execution. Omit `--check` on the compiled runner to
+continue until the first unsupported operation, panic or step limit.
+[Results and limits](CPU-RESULTS.md#native-135-snow-leopard-kernel).
+
+## Existing desktop build
+
+The [Intel-134 Snow Leopard test](../../../VM-Tests/work/optics/TEST-134.md)
+uses the standalone translator’s [ARM64 scalar emitter](jit/pt-scalar.h)
+inside the private QEMU engine. See the [verified scope and timings](CPU-RESULTS.md#intel-134-snow-leopard-scalar-sse2).
+
+## Native x86 engine
+
+The development target is a Ptolemy CPU that executes x86 guest code
+on Apple Silicon. Keep the existing QEMU build available for booting
+Snow Leopard and checking results against an independent implementation.
+The standalone hardware test runs without QEMU or UTM.
+
+```sh
+sh test-jit.sh --native
+```
+
+The [x86 walker](jit/x86-mmu.c) resolves a guest instruction fetch.
+The [translator](jit/translate.c) emits an ARM64 copy loop. The
+[hardware test](jit/hvf-pages.c) runs it on one Hypervisor.framework
+vCPU. The first data access fills a 4 KiB ARM mapping on demand.
+Repeated aligned accesses then use ARM loads and stores directly.
+See [native paging results](CPU-RESULTS.md#native-x86-demand-paging).
+
+Carry three practices forward from [Epicycle](../../epicycle/README.md).
+
+* Keep guest registers live across linked blocks. Record enough state at
+  each possible fault to recover the exact x86 instruction and flags.
+* Resolve translations on a miss. Invalidate derived mappings and code
+  when the address space, table entries or executable bytes change.
+* Compare short runs against a reference before timing them. Include
+  faults, branches, modified code and interrupt boundaries in the checks.
+
+The [integer interpreter](jit/x86-interp.c) can take over a simple MOV
+when translated code traps on an unaligned address. The test reconstructs
+the x86 instruction pointer, integer registers and flags, runs that one
+instruction, then resumes the translated loop. A split store must pass
+both permission checks before either half can change. See the
+[handoff results](CPU-RESULTS.md#native-x86-interpreter-handoff).
+
+The hardware test now [links a pair of translated blocks](CPU-RESULTS.md#native-x86-direct-links).
+An ARM branch skips the second block's register reloads. If a MOV
+faults at the start of that block, the test recovers the first block's
+arithmetic flags even after the original inputs have been overwritten.
+The [link cache](jit/hvf-link.c) rechecks executable bytes, both
+physical pages and the address space at dispatch. An exit to the
+interpreter carries the link generation. Changing the code while
+stopped makes the saved ARM return address unusable, even if the
+original bytes are later translated again. See the
+[retranslation tests](CPU-RESULTS.md#native-link-invalidation).
+
+The [hardware write watch](jit/hvf-watch.c) protects a linked pair's
+physical code and page tables during execution. The test traps stores
+through writable aliases, steps each store once and rechecks the pair.
+An unrelated write can resume at the following ARM instruction. See
+[write tracking results](CPU-RESULTS.md#native-write-tracking).
+
+The [shared write watch](CPU-RESULTS.md#native-shared-write-protection)
+now covers up to 16 regions. One vCPU can complete an aligned MOV
+through an existing dirty mapping and retire the affected translations
+while keeping other regions protected.
+
+### Ptolemy Native 132
+
+The standalone [native window](jit/native-window.m) displays the output of
+an x86-64 SSE2 program translated to ARM64. It runs on Apple Silicon using
+Hypervisor.framework. No guest installation, disk, network, or QEMU is
+needed. This is a CPU experiment with one vCPU. Snow Leopard and Halo
+continue to use the existing app.
+
+Build with Apple Clang, NASM and xxd from this directory. Choose a new output path.
+
+```sh
+sh build-native.sh "$PWD/Ptolemy Native.app"
+"$PWD/Ptolemy Native.app/Contents/MacOS/PtolemyNative" --test
+```
+
+Open the app and drag to pan. Scroll, pinch or double-click to zoom around
+the pointer. Press R to reset. Compare 1024 × 640 with 1920 × 1080. While
+moving, the app draws a small preview. After input settles, the selected
+resolution should return and the time should replace the Preview label.
+The reported milliseconds cover translated execution only. The host
+colors the escape counts and displays the image.
+
+See [benchmarks and limitations](CPU-RESULTS.md#native-sse2-renderer).
+The next engine work is to support mapped guest data and precise exits
+from scalar SSE2 regions. The CPU cannot yet boot Snow Leopard or deliver
+its exceptions.
+
+## PowerPC behavior as the reference
+
+Use the [PowerPC app](../../docs/architecture.md#the-macs-side) as the
+user-visible reference. Compare the same action on both guests. The
+CPU implementation, guest helper protocol and host display plumbing
+can differ. These checks describe the target behavior. Record a gap
+when a fallback is still visible to the user.
+
+| Action | What to compare with PPC |
+| --- | --- |
+| Start, change display mode and quit | One guest window, correct orientation, scaling and cursor hotspot, clean shutdown with the saved desktop intact |
+| Move, click, drag and scroll | Cursor motion over a stationary frame, click position after scaling, button release outside the window, both scroll axes and game capture |
+| Paste and drop | Pasteboard contents including line breaks, a file arriving as a file, and an optical image appearing in the tray. Record simulated typing or temporary volumes separately. |
+| Run a game | Actual in-game resolution, scene and quality settings, time below 30 FPS, long frame gaps, audio discontinuities and matching visual effects |
+
+Use [Epicycle](../../epicycle/README.md#design-notes) as the first
+implementation reference for block-local register reuse, short NEON
+sequences and page-aware branch dispatch. For the x86 implementation,
+check fault and interrupt boundaries, address-space changes, partial
+register writes and floating-point state against the unaccelerated guest.
+See the [vector experiment](CPU-RESULTS.md#intel-118-vector-registers-and-shuffles)
+and [game measurements](GAME-BENCHMARKS.md). A synthetic loop measures
+the operation it exercises. Report whole-guest results independently.
+
+## Initial boot probe
+
 The first milestone is a repeatable x86 guest boot test on Apple silicon.
 Run from this directory with Python 3 and NASM installed. Keep the checkout
 on a non-boot volume or set PT_VM_ROOT to an existing directory on one.
@@ -34,6 +336,8 @@ and launchd startup, plus the framebuffer passed to Darwin. With a compatible
 SMC configuration, both editions reached their graphical installer windows.
 Retail also reached Setup Assistant from its installed virtual disk.
 Set PT_WINDOW=1 for a local preview with tablet and keyboard input.
+Run `sh boot-snow.sh` without arguments for the installer drop window.
+See [file drops and clipboard setup](EFI-TEST.md#installer-drops-and-file-exchange).
 PT_RESOLUTION selects the EFI framebuffer up to 1920x1080.
 PT_NETWORK=isolated enables Intel Ethernet with private DHCP. The
 default is no NIC. PT_VIDEO=ramfb enables a verified shared framebuffer
@@ -119,8 +423,12 @@ the generated block. Keep guest CPUID fixed across host generations.
 
 `jit/translate.c` decodes actual x86 machine code and emits AArch64
 instructions. `jit/run.c` executes the resulting function via MAP_JIT.
-QEMU is a separate reference process. The Snow Leopard launcher still
-uses QEMU for all guest execution.
+The standalone tests use a separate QEMU reference process. The private
+Snow Leopard installer can also use the [shared NEON emitter](jit/pt-neon.h)
+directly inside QEMU translation blocks with
+[PT_SNOW_JIT=1](optics/README.md#arm64-vector-translation).
+QEMU still manages the system, memory and block cache. The standalone
+counted-loop and whole-function execution engines remain separate.
 
 The counted-loop input is at most 128 bytes and ends with one counted loop. Optional
 blocks before the loop may end with forward short JMP or Jcc. Each body accepts
@@ -148,7 +456,9 @@ result. The harness rejects reads of undefined flags. Registers
 and the memory window are live at exit.
 
 The first SSE2 operations on XMM0 through XMM2 are packed integer ADD
-and SUB at 8, 16, 32 and 64 bits per lane, PXOR, PAND and POR. SSSE3
+and SUB at 8, 16, 32 and 64 bits per lane, PXOR, PAND and POR.
+The shared emitter also handles low and high integer unpacks at all
+four lane widths and rounded unsigned byte and word averages. SSSE3
 PSHUFB uses NEON TBL with each index masked by 0x8f. This preserves
 high-bit zeroing while ignoring bits 4 through 6. The test covers all
 256 possible control bytes. SSE4.1 and later are outside this target.
@@ -283,7 +593,7 @@ and a bare-metal guest includes the same bytes verbatim in long mode.
 The harness compares all six final registers against a Python reference
 for 64 reproducible programs, including eight also run in QEMU. It checks
 22 invalid inputs and 49 out-of-window accesses. QEMU comparisons cover
-92 flag and branch cases, 31 vector cases, 35 memory cases, 15 linked cases and each of
+92 flag and branch cases, 41 vector cases, 35 memory cases, 15 linked cases and each of
 seven benchmarks at 1, 31 and 20 million iterations. The guest returns
 six GPRs, three XMM registers and all 256 memory bytes for comparison.
 

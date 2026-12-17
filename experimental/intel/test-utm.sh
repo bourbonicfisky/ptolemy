@@ -15,6 +15,9 @@ clang utm-main.c "$frameworks/qemu-x86_64-softmmu.framework/qemu-x86_64-softmmu"
 "$QEMU" --version
 python3 probe.py
 python3 -B test-optics.py
+if [ "${PT_SNOW_JIT:-0}" = 1 ]; then
+    python3 -B test-snow-jit.py "${PT_OPTICS_QEMU:?Set PT_OPTICS_QEMU for JIT tests}"
+fi
 if [ "${PT_SNOW_IDLE:-0}" = 1 ]; then
     python3 -B test-snow-idle.py "${PT_OPTICS_QEMU:?Set PT_OPTICS_QEMU for idle tests}" --data "$QEMU_DATA"
 fi
@@ -24,25 +27,46 @@ if [ -n "${PT_OPTICS_QEMU:-}" ]; then
     python3 -B test-optics-pci.py "$PT_OPTICS_QEMU" --data "$QEMU_DATA" --check-permissions
     python3 -B test-optics-pci.py "$PT_OPTICS_QEMU" --data "$QEMU_DATA" --primary
 fi
-clang -O2 -Wall -Werror -Wno-unused-function optics/test-efi-x1600.c -o "$tmp/test-efi-x1600"
-"$tmp/test-efi-x1600"
+for mode in 1024x768 1280x800 1600x900 1920x1080; do
+    clang -O2 -Wall -Werror -Wno-unused-function "-DPT_WIDTH=${mode%x*}" "-DPT_HEIGHT=${mode#*x}" \
+        optics/test-efi-x1600.c -o "$tmp/test-efi-x1600"
+    "$tmp/test-efi-x1600"
+done
 op=../../src/optics
 clang -O2 -Wall -Werror -I"$op" -I../../include optics/test-r500.c "$op/r300_state.c" \
     "$op/foundation/pm4.c" "$op/foundation/shader_decode.c" "$op/foundation/shader_eval.c" \
     "$op/foundation/shader_msl.c" -o "$tmp/test-r500"
-"$tmp/test-r500"
+"$tmp/test-r500" "$tmp/desktop.fixture"
+sh optics/build.sh "$tmp/test-r500-packets" packets
+"$tmp/test-r500-packets"
 clang -arch x86_64 -mmacosx-version-min=10.6 -nostdlib -Wl,-e,_start -Wl,-no_pie \
     -Wall -Werror -O2 -lSystem -framework Cocoa -framework OpenGL -lobjc \
     guest-gpu.m guest-start.s -o "$tmp/guest-gpu"
+clang -arch x86_64 -mmacosx-version-min=10.6 -nostdlib -Wl,-e,_start -Wl,-no_pie \
+    -Wall -Werror -O2 -lSystem -framework Cocoa -lobjc \
+    guest-apps.m guest-start.s -o "$tmp/guest-apps"
+otool -l "$tmp/guest-apps" | grep -q LC_UNIXTHREAD
+clang -arch x86_64 -mmacosx-version-min=10.6 -nostdlib -Wl,-e,_start -Wl,-no_pie \
+    -Wall -Werror -O2 -lSystem -msse2 -ffp-contract=off \
+    guest-fp.c guest-start.s -o "$tmp/guest-fp"
+otool -l "$tmp/guest-fp" | grep -q LC_UNIXTHREAD
 python3 -B test-hardware.py
 if [ "${PT_TEST_NAT:-0}" = 1 ]; then python3 -B test-nat.py; fi
+for profile in CLOCK_ONLY TEST_IDENTITY; do
+    clang -O2 -Wall -Werror -Wno-unused-function -fshort-wchar -D"$profile" test_platform.c -o "$tmp/test-platform"
+    "$tmp/test-platform"
+done
 clang -O2 -Wall -Werror test_display.c -o "$tmp/test-display"
 "$tmp/test-display"
 swiftc -O -module-cache-path "$tmp/swift-cache" GuestDisplay.swift -o "$tmp/display"
 "$tmp/display" --geometry-test
+for mode in 1024x768 1280x800 1600x900 1920x1080; do
+    PT_RESOLUTION="$mode" "$tmp/display" --pointer-test
+done
+PT_CLIPBOARD=1 "$tmp/display" --exchange-test
 "$tmp/display" --reference-test
 python3 -B test-gl-overlay.py "$tmp/display"
-python3 -B -m unittest test_optics_boot test_kernel_probe test_devices test_guest_web test_gl_parity
+python3 -B -m unittest test_optics_boot test_snow_exchange test_kernel_probe test_devices test_guest_web test_gl_parity
 python3 - "$tmp" <<'PY'
 from pathlib import Path
 import sys
@@ -74,6 +98,8 @@ check_metal() {
     echo "SKIP: no Metal device for $*"
     unavailable=1
 }
+swiftc -module-cache-path "$tmp/swift-cache" optics/test-desktop.swift -o "$tmp/test-desktop"
+check_metal "$tmp/test-desktop" "$tmp/desktop.fixture"
 check_metal "$tmp/display" --metal-test
 check_metal python3 -B test-optics.py --metal
 if [ -n "${PT_OPTICS_QEMU:-}" ]; then

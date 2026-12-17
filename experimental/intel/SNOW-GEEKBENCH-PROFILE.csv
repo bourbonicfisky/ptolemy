@@ -1,0 +1,41 @@
+guest_elapsed_s,workload_at_start,symbol,leaf_samples
+94,Mandelbrot,float64_mul,610
+94,Mandelbrot,float64_add,486
+94,Mandelbrot,helper_mulsd,351
+94,Mandelbrot,float64_sub,350
+94,Mandelbrot,helper_addsd,260
+94,Mandelbrot,helper_subsd,222
+94,Mandelbrot,helper_lookup_tb_ptr,145
+94,Mandelbrot,helper_cc_compute_c,119
+94,Mandelbrot,float64_compare_quiet,104
+94,Mandelbrot,qht_lookup_custom,50
+119,Dot Product,float32_mul,425
+119,Dot Product,float32_add,363
+119,Dot Product,helper_lookup_tb_ptr,308
+119,Dot Product,helper_addss,140
+119,Dot Product,helper_mulss,138
+119,Dot Product,qht_lookup_custom,86
+119,Dot Product,probe_access_internal,65
+119,Dot Product,tlb_set_page_full,48
+119,Dot Product,mmu_translate,37
+119,Dot Product,tb_htable_lookup,34
+154,Dot Product,float32_add,607
+154,Dot Product,float32_mul,566
+154,Dot Product,helper_lookup_tb_ptr,301
+154,Dot Product,probe_access_internal,88
+154,Dot Product,qht_lookup_custom,81
+154,Dot Product,helper_cc_compute_c,75
+154,Dot Product,helper_mulps_xmm,55
+154,Dot Product,tlb_set_page_full,40
+154,Dot Product,mmu_translate,39
+154,Dot Product,helper_addps_xmm,37
+199,LU Decomposition,helper_lookup_tb_ptr,243
+199,LU Decomposition,float64_mul,132
+199,LU Decomposition,float64_sub,125
+199,LU Decomposition,qht_lookup_custom,73
+199,LU Decomposition,helper_cc_compute_c,60
+199,LU Decomposition,probe_access_internal,57
+199,LU Decomposition,helper_subsd,50
+199,LU Decomposition,helper_mulsd,42
+199,LU Decomposition,tlb_set_page_full,36
+199,LU Decomposition,get_ptr_rcu_reader,30

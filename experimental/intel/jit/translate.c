@@ -2,6 +2,7 @@
 // Guest register i lives in Xi+1. X0 holds the state pointer throughout.
 // W11 saves the last result for parity. W12 is scratch. Apple silicon has FlagM.
 #include "jit.h"
+#include "pt-neon.h"
 
 #if !defined(__APPLE__) || !defined(__aarch64__)
 #error "The Intel JIT targets Apple silicon only"
@@ -18,26 +19,6 @@ typedef struct {
 
 static int supported(unsigned r) {
     return r == 0 || r == 1 || r == 2 || r == 3 || r == 6 || r == 7 || r == 8 || r == 9;
-}
-
-// SSE2 packed integer instructions and SSSE3 PSHUFB. Only XMM0..2.
-// These instructions leave integer flags unchanged.
-static unsigned vector_opcode(unsigned op) {
-    switch (op) {
-    case 0xfc: return 0x4e208400; // PADDB
-    case 0xfd: return 0x4e608400; // PADDW
-    case 0xfe: return 0x4ea08400; // PADDD
-    case 0xd4: return 0x4ee08400; // PADDQ
-    case 0xf8: return 0x6e208400; // PSUBB
-    case 0xf9: return 0x6e608400; // PSUBW
-    case 0xfa: return 0x6ea08400; // PSUBD
-    case 0xfb: return 0x6ee08400; // PSUBQ
-    case 0xef: return 0x6e201c00; // PXOR
-    case 0xdb: return 0x4e201c00; // PAND
-    case 0xeb: return 0x4ea01c00; // POR
-    case 0x3800: return 0x4e030000; // TBL using masked indices in V3
-    default: return 0;
-    }
 }
 
 // MOV with a 64-bit effective address. Require a base, optionally a
@@ -80,7 +61,7 @@ static unsigned address(Insn *ins, unsigned rex, unsigned modrm,
 // X13 = effective address minus 0x6000, modulo 2^64. An unsigned
 // comparison rejects underflow and any transfer straddling the upper end.
 // X15 points at the RAM array. On fault return the guest byte offset + 1.
-static unsigned memory(const Insn *ins, unsigned pc, uint32_t *out) {
+static unsigned memory(const Insn *ins, unsigned pc, uint32_t *out, HVFFault *fault_pc) {
     unsigned n = 0;
     if (!ins->memory_source && (ins->needed & NZCV))
         out[n++] = 0xd53b420e; // MRS X14,NZCV
@@ -96,12 +77,21 @@ static unsigned memory(const Insn *ins, unsigned pc, uint32_t *out) {
         out[n++] = 0x8b2cc1ad; // ADD X13,X13,W12,SXTW
     }
     unsigned limit = RAM_SIZE - (ins->vector ? 16 : ins->wide ? 8 : 4);
-    out[n++] = 0xf10001bf | (limit << 10); // CMP X13,#limit
-    out[n++] = 0x54000069; // B.LS past fault return
+    if (fault_pc) {
+        // HVF sandbox: three pages, followed by an unmapped guard.
+        // SCTLR.A traps unaligned accesses before a split store.
+        out[n++] = 0xf1400dbf; // CMP X13,#3,LSL #12
+        out[n++] = 0x54000063; // B.LO past fault return
+    } else {
+        out[n++] = 0xf10001bf | (limit << 10); // CMP X13,#limit
+        out[n++] = 0x54000069; // B.LS past fault return
+    }
     out[n++] = 0x52800000 | ((pc + 1) << 5);
     out[n++] = 0xd65f03c0;
     if (!ins->memory_source && (ins->needed & NZCV))
         out[n++] = 0xd51b420e; // MSR NZCV,X14
+    if (fault_pc)
+        fault_pc[n].offset_plus_one = pc + 1;
     if (ins->vector) {
         out[n++] = 0x3ced69e0 | ins->src; // LDR Qsrc,[X15,X13]
         return n;
@@ -172,7 +162,7 @@ static int decode(const uint8_t *p, unsigned *limit, Insn *block, unsigned *vect
             unsigned modrm = p[i++];
             ins->src = modrm & 7;
             ins->dst = (modrm >> 3) & 7;
-            ins->vector = vector_opcode(ins->op);
+            ins->vector = pt_neon_opcode(ins->op);
             if (!ins->vector || modrm < 0xc0 || ins->src > 2 || ins->dst > 2)
                 return 0;
             *vectors |= (1u << ins->src) | (1u << ins->dst);
@@ -289,8 +279,8 @@ static unsigned condition(uint32_t *out, unsigned n, unsigned op) {
 // All body instructions consume >=2 bytes and emit at most 14 words.
 // A nonzero prefix limit stops at the next known guest block boundary.
 // The decoder can end earlier at a forward branch.
-Layout translate_block(const uint8_t *p, unsigned len, unsigned pc, unsigned prefix,
-                       uint32_t *out) {
+static Layout translate_block_impl(const uint8_t *p, unsigned len, unsigned pc, unsigned prefix,
+                                   uint32_t *out, HVFFault *fault_pc) {
     Layout bad = {0};
     if (len < 8 || len > MAX_CODE || pc > MAX_CODE - len || prefix > len - 8)
         return bad;
@@ -300,6 +290,22 @@ Layout translate_block(const uint8_t *p, unsigned len, unsigned pc, unsigned pre
     int leaf = !prefix && leaf_exit(p, len);
     if (!decode(p, &end, block, &vectors, prefix != 0, leaf, counter_reg(p, len)))
         return bad;
+    // HVF pairs enter the loop with resident registers. Restrict the
+    // predecessor to straight register operations with an unambiguous
+    // last arithmetic producer. Reject paths that would need a merge.
+    if (fault_pc && prefix) {
+        if (end != prefix || vectors)
+            return bad;
+        unsigned producer = 0;
+        for (unsigned i = 0; i < end; i = block[i].next) {
+            const Insn *ins = &block[i];
+            if (ins->base || (ins->op != 0x01 && ins->op != 0x29 && ins->op != 0x89))
+                return bad;
+            producer |= ins->op != 0x89;
+        }
+        if (!producer)
+            return bad;
+    }
     Layout layout = {.length = len};
     if (prefix) {
         layout.length = end;
@@ -333,32 +339,40 @@ Layout translate_block(const uint8_t *p, unsigned len, unsigned pc, unsigned pre
         if (vectors & (1u << v))
             out[n++] = 0x3dc02000 | (v << 10) | v; // LDR Qv,[X0,#128+16*v]
     if (vectors & (1u << 4))
-        out[n++] = 0x4f04e5e4; // MOVI V4.16B,#0x8f
-    out[n++] = 0x9100000f | (offsetof(State, ram) << 10); // ADD X15,X0,#ram
+        out[n++] = pt_neon_mask(4);
+    out[n++] = fault_pc ? 0xd140100f : // SUB X15,X0,#4,LSL #12 (HVF sandbox only)
+               0x9100000f | (offsetof(State, ram) << 10); // ADD X15,X0,#ram
     unsigned loop = n;
+    // Only a straight MOV/NOP prefix preserves the incoming guest flags.
+    // On later iterations the preceding SUB RCX,1 supplies those flags.
+    int restartable = !leaf && !prefix;
     for (unsigned i = 0; i < end; i = block[i].next) {
         Insn *ins = &block[i];
         ins->offset = n;
         if (ins->op == 0x200)
             continue;
+        if (ins->op != 0x89 && ins->op != 0x8b)
+            restartable = 0;
         if (ins->target) {
             n = condition(out, n, ins->op);
             continue;
         }
         if (ins->base) {
-            n += memory(ins, pc + i, out + n);
+            n += memory(ins, pc + i, out + n, fault_pc ? fault_pc + n : NULL);
+            // The last word is the actual LDR/STR. Skip it on successful
+            // emulation for the interpreter's simple [base] form. Linked
+            // entries also preserve live NZCV and parity across the MOV.
+            if (fault_pc && restartable && (!ins->needed || pc) && !ins->vector &&
+                (p[ins->next - 1] & 0xc0) == 0 &&
+                ins->next - i == 2u + ((p[i] & 0xf0) == 0x40)) {
+                fault_pc[n-1].mov_length = ins->next - i;
+                fault_pc[n-1].linked_flags = pc != 0;
+            }
             if (!ins->memory_source)
                 continue;
         }
         if (ins->vector) {
-            unsigned op = ins->vector;
-            if (ins->op == 0x3800) {
-                // Keep bit 7 to force TBL out-of-range zeroing. Ignore bits 4..6.
-                out[n++] = 0x4e241c03 | (ins->src << 5); // AND V3,Vsrc,V4
-            } else {
-                op |= ins->src << 16;
-            }
-            out[n++] = op | (ins->dst << 5) | ins->dst;
+            n += pt_neon_emit(out + n, ins->op, ins->dst, ins->dst, ins->src, 3, 4);
             continue;
         }
         unsigned lhs = ins->dst, dst = lhs, base;
@@ -394,6 +408,10 @@ Layout translate_block(const uint8_t *p, unsigned len, unsigned pc, unsigned pre
         }
         if (ins->op == 0x39 || ins->op == 0x85)
             dst = parity ? 11 : 31;
+        // AF is bit 4 of lhs XOR rhs XOR result. Capture the inputs
+        // before either register can be overwritten. W11 holds the result.
+        if (fault_pc && prefix && parity && ins->op != 0x89)
+            out[n++] = 0x4a000010 | (ins->src << 16) | (lhs << 5); // EOR W16,Wlhs,Wsrc
         out[n++] = base | ins->wide | (ins->src << 16) | (lhs << 5) | dst;
         if (ins->op == 0x89)
             continue;
@@ -430,6 +448,8 @@ Layout translate_block(const uint8_t *p, unsigned len, unsigned pc, unsigned pre
         if (vectors & (1u << v))
             out[n++] = 0x3d802000 | (v << 10) | v; // STR Qv
     if (prefix) {
+        if (fault_pc)
+            out[n++] = 0xd53b4211; // MRS X17,NZCV before any bounds checks
         // A local conditional hop selects one of two full-range B slots.
         // This also works when a TBZ cannot reach the destination directly.
         if (layout.conditional) {
@@ -445,6 +465,48 @@ Layout translate_block(const uint8_t *p, unsigned len, unsigned pc, unsigned pre
     layout.words = n;
     return layout;
 }
+
+Layout translate_block(const uint8_t *p, unsigned len, unsigned pc, unsigned prefix,
+                       uint32_t *out) {
+    return translate_block_impl(p, len, pc, prefix, out, NULL);
+}
+
+#ifdef PT_HVF_TEST
+size_t translate_hvf(const uint8_t *p, size_t len, uint32_t *out, HVFFault *fault_pc) {
+    if (len > MAX_CODE || !fault_pc)
+        return 0;
+    for (unsigned i = 0; i < MAX_WORDS; ++i)
+        fault_pc[i] = (HVFFault){0};
+    return translate_block_impl(p, (unsigned)len, 0, 0, out, fault_pc).words;
+}
+
+size_t translate_hvf_pair(const uint8_t *p, size_t len, unsigned split,
+                          uint32_t *out, HVFFault *fault_pc) {
+    if (!p || !out || !fault_pc || len > MAX_CODE || !split || split >= len ||
+        len - split < 8 || leaf_exit(p + split, len - split))
+        return 0;
+    // Compile independently. Publish the branch only after validating
+    // both blocks and the terminal loop's back edge.
+    uint32_t head[MAX_WORDS], tail[MAX_WORDS];
+    HVFFault sites[MAX_WORDS] = {0};
+    Layout a = translate_block_impl(p, (unsigned)len, 0, split, head, sites);
+    if (!a.words || a.advance != split || a.conditional || !a.defines_flags)
+        return 0;
+    Layout b = translate_block_impl(p + split, (unsigned)len - split, split, 0, tail, sites);
+    if (b.words <= ENTRY_LOADS || a.words + b.words > MAX_WORDS)
+        return 0;
+    for (unsigned i = 0; i < MAX_WORDS; ++i)
+        fault_pc[i] = (HVFFault){0};
+    head[a.words-1] = 0x14000000 | (ENTRY_LOADS + 1); // B past four LDPs
+    for (unsigned i = 0; i < a.words; ++i)
+        out[i] = head[i];
+    for (unsigned i = 0; i < b.words; ++i) {
+        out[a.words+i] = tail[i];
+        fault_pc[a.words+i] = sites[i];
+    }
+    return a.words + b.words;
+}
+#endif
 
 size_t translate(const uint8_t *p, size_t len, uint32_t *out, size_t capacity) {
     if (len > MAX_CODE || capacity < 7 * len + 24)

@@ -65,7 +65,7 @@ enum {
     ME_POW01_FF = 15,
     ME_SIN = 16,
     ME_COS = 17,
-    OUTS = 22
+    OUTS = 23
 };
 static bool near(float a, float b) {
     uint32_t x, y;
@@ -75,8 +75,8 @@ static bool near(float a, float b) {
 }
 int main(void) {
     @autoreleasepool {
-        const uint32_t w[2 + 4 * 29] = {
-                28u << 20,
+        const uint32_t w[2 + 4 * 30] = {
+                29u << 20,
                 0,
                 /* t0 = i0 || at0.y = RSQ_DX(-i0.x) */ D(VE_ADD, 0, D_T, 0, 1),
                 S(R_IN, 0, XYZW, 0),
@@ -166,10 +166,15 @@ int main(void) {
                 S(R_IN, 0, ALL(2), 0),
                 S(R_IN, 29, ALL(2), 0),
                 S(R_IN, 29, ALL(2), 0),
-                /* A0.x = floor(i0.y) */ D(VE_ARL, 0, D_A0, 0, 0) & ~(14u << 20),
+                /* A0.xy = floor(i0.yy) || at1.w = i0.y * i0.z */
+                D(VE_ARL, 0, D_A0, 0, 1) & ~(12u << 20),
                 S(R_IN, 0, ALL(1), 0),
                 S(R_IN, 0, ALL(1), 0),
-                S(R_IN, 0, ALL(1), 0),
+                M(R_IN, 0, 1, 2, 1, ME_MUL, 0, 3),
+                /* o22 = at1.wwww */ D(VE_ADD, 0, D_OUT, 22, 0),
+                S(R_A, 1, ALL(3), 0),
+                S(R_K, 1, XYZW, 0),
+                S(R_K, 1, XYZW, 0),
                 /* A0.y = floor(i0.z + 0.5) */ D(VE_ARR, 0, D_A0, 0, 0) & ~(13u << 20),
                 S(R_IN, 0, ALL(2), 0),
                 S(R_IN, 0, ALL(2), 0),
@@ -273,6 +278,7 @@ int main(void) {
                 const float b = ws[v] < 0.0f   ? 0.0f
                                 : ws[v] > 1.0f ? 1.0f
                                                : ws[v]; /* base and result clamped to [0,1] */
+                assert(o[22][c] == in[1] * in[2]);
                 assert(o[21][c] == fminf(exp2f(2.0f * log2f(b)), 1.0f));
             }
             {

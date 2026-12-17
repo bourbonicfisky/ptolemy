@@ -1,0 +1,382 @@
+--- a/target/i386/cpu.h
++++ b/target/i386/cpu.h
+@@ -2173,6 +2173,7 @@
+     bool check_cpuid;
+     bool enforce_cpuid;
+     bool pt_snow_idle;
++    bool pt_snow_jit;
+     /*
+      * Force features to be enabled even if the host doesn't support them.
+      * This is dangerous and should be done only for testing CPUID
+--- a/target/i386/cpu.c
++++ b/target/i386/cpu.c
+@@ -8843,6 +8843,7 @@
+ 
+     DEFINE_PROP_BOOL("check", X86CPU, check_cpuid, true),
+     DEFINE_PROP_BOOL("enforce", X86CPU, enforce_cpuid, false),
++    DEFINE_PROP_BOOL("pt-snow-jit", X86CPU, pt_snow_jit, false),
+     DEFINE_PROP_BOOL("pt-snow-idle", X86CPU, pt_snow_idle, false),
+     DEFINE_PROP_BOOL("x-force-features", X86CPU, force_features, false),
+     DEFINE_PROP_BOOL("kvm", X86CPU, expose_kvm, true),
+--- a/target/i386/tcg/translate.c
++++ b/target/i386/tcg/translate.c
+@@ -83,6 +83,7 @@
+ 
+ typedef struct DisasContext {
+     DisasContextBase base;
++    bool pt_snow_jit;
+ 
+     target_ulong pc;       /* pc = eip + cs_base */
+     target_ulong cs_base;  /* base of CS segment */
+@@ -3715,6 +3716,7 @@
+     int cpl = (flags >> HF_CPL_SHIFT) & 3;
+     int iopl = (flags >> IOPL_SHIFT) & 3;
+ 
++    dc->pt_snow_jit = env_archcpu(env)->pt_snow_jit;
+     dc->cs_base = dc->base.tb->cs_base;
+     dc->pc_save = dc->base.pc_next;
+     dc->flags = flags;
+--- a/tcg/aarch64/tcg-target-opc.h.inc
++++ b/tcg/aarch64/tcg-target-opc.h.inc
+@@ -12,4 +12,6 @@
+  */
+ 
+ DEF(aa64_sshl_vec, 1, 2, 0, TCG_OPF_VECTOR)
++DEF(aa64_pt_xmm_vec, 1, 2, 1, TCG_OPF_VECTOR)
++DEF(aa64_pt_mask_vec, 1, 1, 1, TCG_OPF_VECTOR)
+ DEF(aa64_sli_vec, 1, 2, 1, TCG_OPF_VECTOR)
+--- a/tcg/aarch64/tcg-target-con-set.h
++++ b/tcg/aarch64/tcg-target-con-set.h
+@@ -14,6 +14,7 @@
+ C_O0_I2(rz, r)
+ C_O0_I2(w, r)
+ C_O0_I3(rz, rz, r)
++C_O1_I1(r, w)
+ C_O1_I1(r, r)
+ C_O1_I1(w, r)
+ C_O1_I1(w, w)
+--- a/include/tcg/tcg-op-common.h
++++ b/include/tcg/tcg-op-common.h
+@@ -461,6 +461,8 @@
+ void tcg_gen_cmpsel_vec(TCGCond cond, unsigned vece, TCGv_vec r,
+                         TCGv_vec a, TCGv_vec b, TCGv_vec c, TCGv_vec d);
+ 
++void tcg_gen_pt_mask(TCGv_i32 dst, TCGArg offset, unsigned bits);
++void tcg_gen_pt_xmm(unsigned op, TCGArg dst, TCGArg lhs, TCGArg rhs);
+ void tcg_gen_ld_vec(TCGv_vec r, TCGv_ptr base, TCGArg offset);
+ void tcg_gen_st_vec(TCGv_vec r, TCGv_ptr base, TCGArg offset);
+ void tcg_gen_stl_vec(TCGv_vec r, TCGv_ptr base, TCGArg offset, TCGType t);
+--- a/tcg/tcg-op-vec.c
++++ b/tcg/tcg-op-vec.c
+@@ -212,6 +212,30 @@
+     vec_gen_3(opc, type, vece, temp_arg(rt), temp_arg(at), temp_arg(bt));
+ }
+ 
++void tcg_gen_pt_mask(TCGv_i32 dst, TCGArg offset, unsigned bits)
++{
++    TCGv_vec a = tcg_temp_new_vec(TCG_TYPE_V128);
++
++    tcg_gen_ld_vec(a, tcg_env, offset);
++    vec_gen_3(INDEX_op_aa64_pt_mask_vec, TCG_TYPE_V128, MO_8,
++              tcgv_i32_arg(dst), tcgv_vec_arg(a), bits);
++    tcg_temp_free_vec(a);
++}
++
++void tcg_gen_pt_xmm(unsigned op, TCGArg dst, TCGArg lhs, TCGArg rhs)
++{
++    TCGv_vec a = tcg_temp_new_vec(TCG_TYPE_V128);
++    TCGv_vec b = tcg_temp_new_vec(TCG_TYPE_V128);
++
++    tcg_gen_ld_vec(a, tcg_env, lhs);
++    tcg_gen_ld_vec(b, tcg_env, rhs);
++    vec_gen_4(INDEX_op_aa64_pt_xmm_vec, TCG_TYPE_V128, MO_8,
++              tcgv_vec_arg(a), tcgv_vec_arg(a), tcgv_vec_arg(b), op);
++    tcg_gen_st_vec(a, tcg_env, dst);
++    tcg_temp_free_vec(b);
++    tcg_temp_free_vec(a);
++}
++
+ void tcg_gen_mov_vec(TCGv_vec r, TCGv_vec a)
+ {
+     if (r != a) {
+--- a/tcg/aarch64/tcg-target.c.inc
++++ b/tcg/aarch64/tcg-target.c.inc
+@@ -11,6 +11,7 @@
+  */
+ 
+ #include "qemu/bitops.h"
++#include "tcg/pt-neon.h"
+ 
+ /* Used for function call generation. */
+ #define TCG_REG_CALL_STACK              TCG_REG_SP
+@@ -2725,6 +2726,27 @@
+             tcg_out_insn(s, 3616, USHL, is_q, vece, a0, a1, a2);
+         }
+         break;
++    case INDEX_op_aa64_pt_mask_vec: {
++        uint32_t words[6];
++        unsigned n = pt_neon_movmask(words, a2, a0, a1 & 31, TCG_VEC_TMP0 & 31);
++
++        g_assert(type == TCG_TYPE_V128 && n);
++        for (unsigned i = 0; i < n; i++) {
++            tcg_out32(s, words[i]);
++        }
++        break;
++    }
++    case INDEX_op_aa64_pt_xmm_vec: {
++        uint32_t words[6];
++        unsigned op = args[3], tmp = TCG_VEC_TMP0 & 31;
++        unsigned n = pt_neon_xmm(words, op, a0 & 31, a1 & 31, a2 & 31, tmp);
++
++        g_assert(type == TCG_TYPE_V128 && n);
++        for (unsigned i = 0; i < n; i++) {
++            tcg_out32(s, words[i]);
++        }
++        break;
++    }
+     case INDEX_op_aa64_sshl_vec:
+         if (is_scalar) {
+             tcg_out_insn(s, 3611, SSHL, vece, a0, a1, a2);
+@@ -3112,8 +3134,11 @@
+     case INDEX_op_shlv_vec:
+     case INDEX_op_shrv_vec:
+     case INDEX_op_sarv_vec:
++    case INDEX_op_aa64_pt_xmm_vec:
+     case INDEX_op_aa64_sshl_vec:
+         return C_O1_I2(w, w, w);
++    case INDEX_op_aa64_pt_mask_vec:
++        return C_O1_I1(r, w);
+     case INDEX_op_not_vec:
+     case INDEX_op_neg_vec:
+     case INDEX_op_abs_vec:
+--- a/target/i386/tcg/emit.c.inc
++++ b/target/i386/tcg/emit.c.inc
+@@ -909,21 +909,53 @@
+                           gen_helper_##lname##_xmm,                                \
+                           gen_helper_##lname##_ymm);                               \
+ }
+-BINARY_INT_MMX(PUNPCKLBW,  punpcklbw)
+-BINARY_INT_MMX(PUNPCKLWD,  punpcklwd)
+-BINARY_INT_MMX(PUNPCKLDQ,  punpckldq)
++#include "tcg/pt-neon.h"
++/* Legacy 128-bit operations only. QEMU still decodes operands, checks
++ * exceptions and loads memory into xmm_t0 before this point. */
++#define PT_XMM(name, opcode) \
++static void gen_##name(DisasContext *s, X86DecodedInsn *decode) \
++{ \
++    if (s->pt_snow_jit && (s->prefix & PREFIX_DATA) && \
++        !(s->prefix & PREFIX_VEX) && !s->vex_l) { \
++        static int reported; \
++        if (!qatomic_read(&reported) && !qatomic_xchg(&reported, 1)) { \
++            fprintf(stderr, "pt-jit translated " #name "\n"); \
++        } \
++        tcg_gen_pt_xmm(opcode, decode->op[0].offset, decode->op[1].offset, \
++                       decode->op[2].offset); \
++    } else { \
++        gen_fallback_##name(s, decode); \
++    } \
++}
++
++BINARY_INT_MMX(fallback_PUNPCKLBW,  punpcklbw)
++PT_XMM(PUNPCKLBW, 0x60)
++BINARY_INT_MMX(fallback_PUNPCKLWD,  punpcklwd)
++PT_XMM(PUNPCKLWD, 0x61)
++BINARY_INT_MMX(fallback_PUNPCKLDQ,  punpckldq)
++PT_XMM(PUNPCKLDQ, 0x62)
+ BINARY_INT_MMX(PACKSSWB,   packsswb)
+-BINARY_INT_MMX(PACKUSWB,   packuswb)
+-BINARY_INT_MMX(PUNPCKHBW,  punpckhbw)
+-BINARY_INT_MMX(PUNPCKHWD,  punpckhwd)
+-BINARY_INT_MMX(PUNPCKHDQ,  punpckhdq)
+-BINARY_INT_MMX(PACKSSDW,   packssdw)
+-
+-BINARY_INT_MMX(PAVGB,   pavgb)
+-BINARY_INT_MMX(PAVGW,   pavgw)
+-BINARY_INT_MMX(PMADDWD, pmaddwd)
+-BINARY_INT_MMX(PMULHUW, pmulhuw)
+-BINARY_INT_MMX(PMULHW,  pmulhw)
++BINARY_INT_MMX(fallback_PACKUSWB,   packuswb)
++PT_XMM(PACKUSWB, PT_PACKUSWB << 16)
++BINARY_INT_MMX(fallback_PUNPCKHBW,  punpckhbw)
++PT_XMM(PUNPCKHBW, 0x68)
++BINARY_INT_MMX(fallback_PUNPCKHWD,  punpckhwd)
++PT_XMM(PUNPCKHWD, 0x69)
++BINARY_INT_MMX(fallback_PUNPCKHDQ,  punpckhdq)
++PT_XMM(PUNPCKHDQ, 0x6a)
++BINARY_INT_MMX(fallback_PACKSSDW,   packssdw)
++PT_XMM(PACKSSDW, PT_PACKSSDW << 16)
++
++BINARY_INT_MMX(fallback_PAVGB,   pavgb)
++PT_XMM(PAVGB, 0xe0)
++BINARY_INT_MMX(fallback_PAVGW,   pavgw)
++PT_XMM(PAVGW, 0xe3)
++BINARY_INT_MMX(fallback_PMADDWD, pmaddwd)
++PT_XMM(PMADDWD, PT_PMADDWD << 16)
++BINARY_INT_MMX(fallback_PMULHUW, pmulhuw)
++PT_XMM(PMULHUW, PT_PMULHUW << 16)
++BINARY_INT_MMX(fallback_PMULHW,  pmulhw)
++PT_XMM(PMULHW, PT_PMULHW << 16)
+ BINARY_INT_MMX(PMULUDQ, pmuludq)
+ BINARY_INT_MMX(PSADBW,  psadbw)
+ 
+@@ -943,7 +975,8 @@
+ BINARY_INT_MMX(PHSUBSW,   phsubsw)
+ BINARY_INT_MMX(PHSUBD,    phsubd)
+ BINARY_INT_MMX(PMADDUBSW, pmaddubsw)
+-BINARY_INT_MMX(PSHUFB,    pshufb)
++BINARY_INT_MMX(fallback_PSHUFB,    pshufb)
++PT_XMM(PSHUFB, 0x3800)
+ BINARY_INT_MMX(PSIGNB,    psignb)
+ BINARY_INT_MMX(PSIGNW,    psignw)
+ BINARY_INT_MMX(PSIGND,    psignd)
+@@ -960,8 +993,21 @@
+ }
+ 
+ /* Instructions with no MMX equivalent.  */
+-BINARY_INT_SSE(PUNPCKLQDQ, punpcklqdq)
+-BINARY_INT_SSE(PUNPCKHQDQ, punpckhqdq)
++BINARY_INT_SSE(fallback_PUNPCKLQDQ, punpcklqdq)
++PT_XMM(PUNPCKLQDQ, 0x6c)
++BINARY_INT_SSE(fallback_PUNPCKHQDQ, punpckhqdq)
++PT_XMM(PUNPCKHQDQ, 0x6d)
++#undef PT_XMM
++
++#define PT_IMM(name, rhs) do { \
++    static int reported; \
++    if (!qatomic_read(&reported) && !qatomic_xchg(&reported, 1)) { \
++        fprintf(stderr, "pt-jit translated " #name "\n"); \
++    } \
++    tcg_gen_pt_xmm((PT_##name << 16) | (uint8_t)decode->immediate, \
++                   decode->op[0].offset, decode->op[1].offset, \
++                   decode->op[rhs].offset); \
++} while (0)
+ BINARY_INT_SSE(VPACKUSDW,  packusdw)
+ BINARY_INT_SSE(VPERMILPS,  vpermilps)
+ BINARY_INT_SSE(VPERMILPD,  vpermilpd)
+@@ -1053,9 +1099,33 @@
+                       gen_helper_##lname##_ymm);                                   \
+ }
+ 
+-UNARY_IMM_SSE(PSHUFD,     pshufd)
+-UNARY_IMM_SSE(PSHUFHW,    pshufhw)
+-UNARY_IMM_SSE(PSHUFLW,    pshuflw)
++UNARY_IMM_SSE(fallback_PSHUFD,     pshufd)
++static void gen_PSHUFD(DisasContext *s, X86DecodedInsn *decode)
++{
++    if (s->pt_snow_jit && !(s->prefix & PREFIX_VEX) && !s->vex_l) {
++        PT_IMM(PSHUFD, 1);
++        return;
++    }
++    gen_fallback_PSHUFD(s, decode);
++}
++UNARY_IMM_SSE(fallback_PSHUFHW,    pshufhw)
++static void gen_PSHUFHW(DisasContext *s, X86DecodedInsn *decode)
++{
++    if (s->pt_snow_jit && !(s->prefix & PREFIX_VEX) && !s->vex_l) {
++        PT_IMM(PSHUFHW, 1);
++        return;
++    }
++    gen_fallback_PSHUFHW(s, decode);
++}
++UNARY_IMM_SSE(fallback_PSHUFLW,    pshuflw)
++static void gen_PSHUFLW(DisasContext *s, X86DecodedInsn *decode)
++{
++    if (s->pt_snow_jit && !(s->prefix & PREFIX_VEX) && !s->vex_l) {
++        PT_IMM(PSHUFLW, 1);
++        return;
++    }
++    gen_fallback_PSHUFLW(s, decode);
++}
+ #define gen_helper_vpermq_xmm NULL
+ UNARY_IMM_SSE(VPERMQ,      vpermq)
+ UNARY_IMM_SSE(VPERMILPS_i, vpermilps_imm)
+@@ -2572,6 +2642,20 @@
+ 
+ static void gen_MOVMSK(DisasContext *s, X86DecodedInsn *decode)
+ {
++    if (s->pt_snow_jit && !(s->prefix & PREFIX_VEX) && !s->vex_l) {
++        unsigned bits = (s->prefix & PREFIX_DATA) ? 64 : 32;
++        static unsigned reported;
++        unsigned flag = bits == 8 ? 1 : bits == 32 ? 2 : 4;
++        if (!(qatomic_read(&reported) & flag) &&
++            !(qatomic_fetch_or(&reported, flag) & flag)) {
++            fprintf(stderr, "pt-jit translated %s\n",
++                    bits == 8 ? "PMOVMSKB" : bits == 32 ? "MOVMSKPS" : "MOVMSKPD");
++        }
++        tcg_gen_pt_mask(s->tmp2_i32, decode->op[2].offset, bits);
++        tcg_gen_extu_i32_tl(s->T0, s->tmp2_i32);
++        return;
++    }
++
+     typeof(gen_helper_movmskps_ymm) *ps, *pd, *fn;
+     ps = s->vex_l ? gen_helper_movmskps_ymm : gen_helper_movmskps_xmm;
+     pd = s->vex_l ? gen_helper_movmskpd_ymm : gen_helper_movmskpd_xmm;
+@@ -2779,6 +2863,11 @@
+ 
+ static void gen_PALIGNR(DisasContext *s, X86DecodedInsn *decode)
+ {
++    if (s->pt_snow_jit && !(s->prefix & PREFIX_VEX) && !s->vex_l && (s->prefix & PREFIX_DATA)) {
++        PT_IMM(PALIGNR, 2);
++        return;
++    }
++
+     TCGv_i32 imm = tcg_constant8u_i32(decode->immediate);
+     if (!(s->prefix & PREFIX_DATA)) {
+         gen_helper_palignr_mmx(tcg_env, OP_PTR0, OP_PTR1, OP_PTR2, imm);
+@@ -2980,6 +3069,20 @@
+ 
+ static void gen_PMOVMSKB(DisasContext *s, X86DecodedInsn *decode)
+ {
++    if (s->pt_snow_jit && !(s->prefix & PREFIX_VEX) && !s->vex_l && (s->prefix & PREFIX_DATA)) {
++        unsigned bits = 8;
++        static unsigned reported;
++        unsigned flag = bits == 8 ? 1 : bits == 32 ? 2 : 4;
++        if (!(qatomic_read(&reported) & flag) &&
++            !(qatomic_fetch_or(&reported, flag) & flag)) {
++            fprintf(stderr, "pt-jit translated %s\n",
++                    bits == 8 ? "PMOVMSKB" : bits == 32 ? "MOVMSKPS" : "MOVMSKPD");
++        }
++        tcg_gen_pt_mask(s->tmp2_i32, decode->op[2].offset, bits);
++        tcg_gen_extu_i32_tl(s->T0, s->tmp2_i32);
++        return;
++    }
++
+     static const TCGOpcode vecop_list[] = { INDEX_op_shli_vec, 0 };
+     static const GVecGen2 g = {
+         .fni8 = gen_pmovmskb_i64,
+@@ -3197,6 +3300,11 @@
+ 
+ static void gen_PSRLDQ_i(DisasContext *s, X86DecodedInsn *decode)
+ {
++    if (s->pt_snow_jit && !(s->prefix & PREFIX_VEX) && !s->vex_l && (s->prefix & PREFIX_DATA)) {
++        PT_IMM(PSRLDQ, 1);
++        return;
++    }
++
+     int vec_len = vector_len(s, decode);
+     TCGv_ptr imm_vec = make_imm8u_xmm_vec(decode->immediate, vec_len);
+ 
+@@ -3209,6 +3317,11 @@
+ 
+ static void gen_PSLLDQ_i(DisasContext *s, X86DecodedInsn *decode)
+ {
++    if (s->pt_snow_jit && !(s->prefix & PREFIX_VEX) && !s->vex_l && (s->prefix & PREFIX_DATA)) {
++        PT_IMM(PSLLDQ, 1);
++        return;
++    }
++
+     int vec_len = vector_len(s, decode);
+     TCGv_ptr imm_vec = make_imm8u_xmm_vec(decode->immediate, vec_len);
+ 
+@@ -4589,6 +4702,11 @@
+ 
+ static void gen_VSHUF(DisasContext *s, X86DecodedInsn *decode)
+ {
++    if (s->pt_snow_jit && !(s->prefix & PREFIX_VEX) && !s->vex_l && (s->prefix & PREFIX_DATA)) {
++        PT_IMM(SHUFPD, 2);
++        return;
++    }
++
+     TCGv_i32 imm = tcg_constant_i32(decode->immediate);
+     SSEFunc_0_pppi ps, pd, fn;
+     ps = s->vex_l ? gen_helper_shufps_ymm : gen_helper_shufps_xmm;

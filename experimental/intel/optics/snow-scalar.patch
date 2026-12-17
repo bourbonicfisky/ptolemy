@@ -1,0 +1,16 @@
+--- a/target/i386/tcg/pt-sse-fp.h
++++ b/target/i386/tcg/pt-sse-fp.h
+@@ -49,7 +49,12 @@
+ 
+ static inline bool pt_scalar32(float x)
+ {
+-    return fabsf(x) >= 0x1p-61f && fabsf(x) < 0x1p62f;
++    /* Signed zeros are safe under the same exponent and sticky-flag
++     * conditions as packed single precision. Classify raw bits so that
++     * signaling NaNs reach softfloat without a host FP comparison. */
++    uint32_t bits;
++    memcpy(&bits, &x, sizeof(bits));
++    return pt_fp32_bounded(bits);
+ }
+ 
+ static inline bool pt_scalar64(double x)

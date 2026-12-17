@@ -56,10 +56,15 @@ static void operand(const PtR2ShaderOperand *r, const PtR2ShaderIO *io, float te
     for (unsigned k = 0; k < r->type; ++k) {
         unsigned sw = r->swizzle[k];
         float x;
-        if (!base)
+        if (r->bank == PT_R2_R500_INLINE) {
+            uint32_t bits = pt_r2_r500_inline_bits(r->index);
+            memcpy(&x, &bits, sizeof(x));
+        } else if (sw == 7)
+            x = 0.5f;
+        else if (!base)
             x = r->bank == PT_R2_ONE ? 1.0f : r->bank == PT_R2_HALF ? 0.5f : 0.0f;
         else if (sw == 6)
-            x = as[r->index][3];
+            x = r->bank == PT_R2_PRESUB_RGB ? pa[3] : as[r->index][3];
         else
             x = sw < 4 ? base[sw] : sw == 5 ? 1.0f : 0.0f;
         result[k] = sign_mod(x, r->absolute != 0, (r->negate & (1u << k)) != 0);
@@ -103,6 +108,9 @@ static void arithmetic(unsigned op, unsigned lanes, const float a[4], const floa
             break;
         case PT_R2_OP_MAX:
             r = x > y ? x : y;
+            break;
+        case PT_R2_OP_MUX_EQ:
+            r = x == 0.0f ? y : z;
             break;
         case PT_R2_OP_CND:
             r = z > 0.5f ? x : y;
@@ -219,6 +227,14 @@ PtR2ShaderStatus pt_r2_shader_execute(const PtR2ShaderIR *p, const PtR2ShaderInt
             snprintf(e->reason, sizeof(e->reason), "missing IO or texture sampler");
         }
         return PT_R2_SHADER_ARGUMENT;
+    }
+    if (pt_r2_shader_needs_quad(p)) {
+        if (e) {
+            memset(e, 0, sizeof(*e));
+            e->status = PT_R2_SHADER_UNSUPPORTED;
+            snprintf(e->reason, sizeof(e->reason), "derivatives require a fragment quad");
+        }
+        return PT_R2_SHADER_UNSUPPORTED;
     }
     float t[128 + 20][4] = {{0}}, cs[3][4] = {{0}}, as[3][4] = {{0}};
     float ps[4] = {0}, pa[4] = {0};

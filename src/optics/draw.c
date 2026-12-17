@@ -376,11 +376,11 @@ static unsigned bank_used(const PtR2ShaderIR *ir, unsigned bank) {
 /* The decoded vertex (PVS) or fragment (US) program in the registers now: the last one again while its state is
  * unchanged, else one of the 16 kept for its stage, else decoded now. Its id, constants and inputs come back too. */
 static const PtR2ShaderIR *program(const struct OpticsR300State *st, PtR2ShaderStage stage, uint64_t *id,
-                                   unsigned *constants, unsigned *inputs, const char **reason) {
+                                   unsigned *constants, unsigned *inputs, uint32_t *slots, const char **reason) {
     unsigned k = stage == PT_R2_SHADER_PVS;
     uint64_t g = optics_r300_generation(st, stage);
     const Program *hit = NULL;
-    if (last[k] && last_state[k] == st && last_generation[k] == g)
+    if (!slots && last[k] && last_state[k] == st && last_generation[k] == g)
         hit = last[k];
     else {
         static OpticsR300Program p;
@@ -389,6 +389,10 @@ static const PtR2ShaderIR *program(const struct OpticsR300State *st, PtR2ShaderS
             refuse(reason, k ? "PVS program state incomplete" :
                    state == OPTICS_STATE_UNSUPPORTED ? "unsupported US instruction or code range" :
                    "US program state incomplete");
+            return NULL;
+        }
+        if (slots && !optics_r500_pack_inputs(&p, slots)) {
+            refuse(reason, "RV530 vertex stream and shader need more than sixteen inputs");
             return NULL;
         }
         /* US_CODE_OFFSET's ALU_OFFSET (5:0) and TEX_OFFSET (17:13) only place the program in the US instruction
@@ -440,7 +444,7 @@ static const PtR2ShaderIR *program(const struct OpticsR300State *st, PtR2ShaderS
             c->inputs = c->fail ? 0 : bank_used(&c->ir, PT_R2_INPUT);
             hit = c;
         }
-        last[k] = hit;
+        last[k] = slots ? NULL : hit;
         last_state[k] = st;
         last_generation[k] = g;
     }
@@ -841,6 +845,17 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
      * pass-through PVS program (output k = input k), so every executor runs one program form. */
     int bypass = R(VAP_CNTL_STATUS) >> 8 & 1;
     unsigned pvs_constants = 0, us_constants, pvs_inputs = 16, us_inputs;
+    uint32_t slots = 0;
+    if (r500 && !bypass) {
+        for (unsigned i = 0; i < 16; i++) {
+            unsigned desc = R(VAP_PROG_STREAM_CNTL_0 + 4 * (i / 2)) >> (16 * (i & 1));
+            slots |= 1u << (desc >> 8 & 31);
+            if (desc & 0x2000)
+                break;
+        }
+        if (!(slots >> 16))
+            slots = 0;
+    }
     if (bypass) {
         static PtR2ShaderIR *pass16;
         if (!pass16 && (pass16 = malloc(sizeof *pass16)) && !optics_draw_passthrough(16, pass16)) {
@@ -851,9 +866,9 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
             return refuse(reason, "PVS bypass program");
         d->pvs = pass16;
         d->pvs_id = 1;
-    } else if (!(d->pvs = program(st, PT_R2_SHADER_PVS, &d->pvs_id, &pvs_constants, &pvs_inputs, reason)))
+    } else if (!(d->pvs = program(st, PT_R2_SHADER_PVS, &d->pvs_id, &pvs_constants, &pvs_inputs, slots ? &slots : NULL, reason)))
         return 0;
-    if (!(d->us = program(st, PT_R2_SHADER_US, &d->us_id, &us_constants, &us_inputs, reason)))
+    if (!(d->us = program(st, PT_R2_SHADER_US, &d->us_id, &us_constants, &us_inputs, NULL, reason)))
         return 0;
     d->pvs_constants = pvs_constants;
     d->pvs_inputs = pvs_inputs;
@@ -877,6 +892,8 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
             by_dst = v && atoi(v) != 0;
         }
         unsigned dst = s >> 8 & 31;
+        if (slots)
+            dst = __builtin_popcount(slots & ((1u << dst) - 1));
         if (bypass && !by_dst) {
             unsigned k = 0;
             while (k < ns && field[k] != dst)
@@ -1464,15 +1481,13 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
         }
         uint32_t f0t = R(TX_FORMAT0_0 + 4 * u), f1t = R(TX_FORMAT1_0 + 4 * u), f2t = R(TX_FORMAT2_0 + 4 * u),
                  off = R(TX_OFFSET_0 + 4 * u), flt = R(TX_FILTER0_0 + 4 * u);
-        t->width = (f0t & 0x7ff) + 1;
-        t->height = (f0t >> 11 & 0x7ff) + 1;
-        if (r500) {
-            /* r500_program lowers one unscaled 2D lookup on unit zero. */
-            d->us_constant[31][0] = 1.0f / t->width;
-            d->us_constant[31][1] = 1.0f / t->height;
-            d->us_constant[31][2] = d->us_constant[31][3] = 1.0f;
+        optics_texture_dimensions(t, f0t, f2t, r500);
+        if (r500 && (!u || (d->us->words[0] == PT_R2_R500_US && u < 3))) {
+            /* RV530 pixel coordinates are local to the sampled texture. */
+            d->us_constant[31 - u][0] = 1.0f / t->width;
+            d->us_constant[31 - u][1] = 1.0f / t->height;
+            d->us_constant[31 - u][2] = d->us_constant[31 - u][3] = 1.0f;
         }
-        t->pitch = f0t >> 31 ? (f2t & 0x3fff) + 1 : t->width;
         t->format = f1t & 31;
         t->offset = off & ~31u;
         t->tile = (uint8_t)(off >> 2 & 7);

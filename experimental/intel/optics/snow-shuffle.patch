@@ -1,0 +1,162 @@
+--- a/target/i386/tcg/translate.c
++++ b/target/i386/tcg/translate.c
+@@ -85,6 +85,7 @@
+     DisasContextBase base;
+     bool pt_snow_div;
+     bool pt_snow_jit;
++    TCGv_vec pt_xmm[18]; /* 16 legacy registers plus two scratch operands */
+ 
+     target_ulong pc;       /* pc = eip + cs_base */
+     target_ulong cs_base;  /* base of CS segment */
+@@ -3736,6 +3737,9 @@
+ 
+     dc->pt_snow_div = env_archcpu(env)->pt_snow_div;
+     dc->pt_snow_jit = env_archcpu(env)->pt_snow_jit;
++    if (dc->pt_snow_jit) {
++        memset(dc->pt_xmm, 0, sizeof(dc->pt_xmm));
++    }
+     dc->cs_base = dc->base.tb->cs_base;
+     dc->pc_save = dc->base.pc_next;
+     dc->flags = flags;
+--- a/target/i386/tcg/emit.c.inc
++++ b/target/i386/tcg/emit.c.inc
+@@ -538,6 +538,34 @@
+     }
+ }
+ 
++/* Give each XMM register a stable temporary within this translation
++ * block. Keep every architectural load/store in the IR. TCG can then
++ * forward only proven copies, respecting helper calls, overlapping
++ * writes, memory faults and control flow. No cached value is trusted
++ * at translation time or carried into a different block. */
++static TCGv_vec pt_xmm_input(DisasContext *s, TCGArg offset, unsigned scratch)
++{
++    TCGArg delta = offset - offsetof(CPUX86State, xmm_regs);
++    unsigned slot = delta < 16 * sizeof(ZMMReg) && delta % sizeof(ZMMReg) == 0
++                    ? delta / sizeof(ZMMReg) : scratch;
++
++    if (!s->pt_xmm[slot]) {
++        s->pt_xmm[slot] = tcg_temp_new_vec(TCG_TYPE_V128);
++    }
++    tcg_gen_ld_vec(s->pt_xmm[slot], tcg_env, offset);
++    return s->pt_xmm[slot];
++}
++
++static void pt_xmm_op(DisasContext *s, unsigned op, TCGArg dst,
++                      TCGArg lhs, TCGArg rhs)
++{
++    TCGv_vec a = pt_xmm_input(s, lhs, 16);
++    TCGv_vec b = lhs == rhs ? a : pt_xmm_input(s, rhs, 17);
++
++    tcg_gen_pt_xmm(op, a, b);
++    tcg_gen_st_vec(a, tcg_env, dst);
++}
++
+ /*
+  * 00 = v*ps Vps, Hps, Wpd
+  * 66 = v*pd Vpd, Hpd, Wps
+@@ -599,6 +627,26 @@
+         ps = s->vex_l ? ps_ymm : ps_xmm;
+         pd = s->vex_l ? pd_ymm : pd_xmm;
+         fn = s->prefix & PREFIX_DATA ? pd : ps;
++    }
++    /* Legacy unpack is a bit permutation, including NaNs and denormals.
++     * Use the integer NEON ZIP ops on the already decoded operands. */
++    if (s->pt_snow_jit && !(s->prefix & PREFIX_VEX) && !s->vex_l) {
++#define PT_UNPACK(helper, label, opcode) do {                            \
++        if (fn == gen_helper_##helper##_xmm) {                          \
++            static int reported;                                        \
++            if (!qatomic_read(&reported) && !qatomic_xchg(&reported, 1)) { \
++                fprintf(stderr, "pt-jit translated " #label "\n");       \
++            }                                                           \
++            pt_xmm_op(s, opcode, decode->op[0].offset,                \
++                           decode->op[1].offset, decode->op[2].offset); \
++            return;                                                     \
++        }                                                               \
++    } while (0)
++        PT_UNPACK(punpckldq, unpcklps, 0x62);
++        PT_UNPACK(punpckhdq, unpckhps, 0x6a);
++        PT_UNPACK(punpcklqdq, unpcklpd, 0x6c);
++        PT_UNPACK(punpckhqdq, unpckhpd, 0x6d);
++#undef PT_UNPACK
+     }
+ #if defined(__aarch64__) && !defined(__FAST_MATH__)
+     if (s->pt_snow_jit && !(s->prefix & PREFIX_VEX) && !s->vex_l) {
+@@ -945,7 +993,7 @@
+         if (!qatomic_read(&reported) && !qatomic_xchg(&reported, 1)) { \
+             fprintf(stderr, "pt-jit translated " #name "\n"); \
+         } \
+-        tcg_gen_pt_xmm(opcode, decode->op[0].offset, decode->op[1].offset, \
++        pt_xmm_op(s, opcode, decode->op[0].offset, decode->op[1].offset, \
+                        decode->op[2].offset); \
+     } else { \
+         gen_fallback_##name(s, decode); \
+@@ -1028,7 +1076,7 @@
+     if (!qatomic_read(&reported) && !qatomic_xchg(&reported, 1)) { \
+         fprintf(stderr, "pt-jit translated " #name "\n"); \
+     } \
+-    tcg_gen_pt_xmm((PT_##name << 16) | (uint8_t)decode->immediate, \
++    pt_xmm_op(s, (PT_##name << 16) | (uint8_t)decode->immediate, \
+                    decode->op[0].offset, decode->op[1].offset, \
+                    decode->op[rhs].offset); \
+ } while (0)
+@@ -4761,8 +4809,12 @@
+ 
+ static void gen_VSHUF(DisasContext *s, X86DecodedInsn *decode)
+ {
+-    if (s->pt_snow_jit && !(s->prefix & PREFIX_VEX) && !s->vex_l && (s->prefix & PREFIX_DATA)) {
+-        PT_IMM(SHUFPD, 2);
++    if (s->pt_snow_jit && !(s->prefix & PREFIX_VEX) && !s->vex_l) {
++        if (s->prefix & PREFIX_DATA) {
++            PT_IMM(SHUFPD, 2);
++        } else {
++            PT_IMM(SHUFPS, 2);
++        }
+         return;
+     }
+ 
+--- a/include/tcg/tcg-op-common.h
++++ b/include/tcg/tcg-op-common.h
+@@ -462,7 +462,7 @@
+                         TCGv_vec a, TCGv_vec b, TCGv_vec c, TCGv_vec d);
+ 
+ void tcg_gen_pt_mask(TCGv_i32 dst, TCGArg offset, unsigned bits);
+-void tcg_gen_pt_xmm(unsigned op, TCGArg dst, TCGArg lhs, TCGArg rhs);
++void tcg_gen_pt_xmm(unsigned op, TCGv_vec a, TCGv_vec b);
+ void tcg_gen_ld_vec(TCGv_vec r, TCGv_ptr base, TCGArg offset);
+ void tcg_gen_st_vec(TCGv_vec r, TCGv_ptr base, TCGArg offset);
+ void tcg_gen_stl_vec(TCGv_vec r, TCGv_ptr base, TCGArg offset, TCGType t);
+--- a/tcg/tcg-op-vec.c
++++ b/tcg/tcg-op-vec.c
+@@ -18,6 +18,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "tcg/pt-neon.h"
+ #include "tcg/tcg.h"
+ #include "tcg/tcg-temp-internal.h"
+ #include "tcg/tcg-op-common.h"
+@@ -222,18 +223,13 @@
+     tcg_temp_free_vec(a);
+ }
+ 
+-void tcg_gen_pt_xmm(unsigned op, TCGArg dst, TCGArg lhs, TCGArg rhs)
+-{
+-    TCGv_vec a = tcg_temp_new_vec(TCG_TYPE_V128);
+-    TCGv_vec b = tcg_temp_new_vec(TCG_TYPE_V128);
+-
+-    tcg_gen_ld_vec(a, tcg_env, lhs);
+-    tcg_gen_ld_vec(b, tcg_env, rhs);
++void tcg_gen_pt_xmm(unsigned op, TCGv_vec a, TCGv_vec b)
++{
++    if (a == b && (op >> 16) == PT_SHUFPS) {
++        op = (PT_PSHUFD << 16) | (op & 255);
++    }
+     vec_gen_4(INDEX_op_aa64_pt_xmm_vec, TCG_TYPE_V128, MO_8,
+               tcgv_vec_arg(a), tcgv_vec_arg(a), tcgv_vec_arg(b), op);
+-    tcg_gen_st_vec(a, tcg_env, dst);
+-    tcg_temp_free_vec(b);
+-    tcg_temp_free_vec(a);
+ }
+ 
+ void tcg_gen_mov_vec(TCGv_vec r, TCGv_vec a)

@@ -1,0 +1,43 @@
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -40,6 +40,13 @@
+ {
+     unsigned group = h / PT_JMP_GROUP;
+     jc->filled[group / 64] |= UINT64_C(1) << (group % 64);
++    /* Both ways are in the same local flush group and page bucket.
++     * Fill an empty buddy on collision. Never copy a potentially
++     * invalidated pointer out of the primary slot. */
++    if (qatomic_read(&jc->array[h].tb) &&
++        !qatomic_read(&jc->array[h ^ 1].tb)) {
++        h ^= 1;
++    }
+     jc->array[h].pc = pc;
+     qatomic_set(&jc->array[h].tb, tb);
+ }
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -238,6 +238,12 @@
+                tb_cflags(tb) == cflags)) {
+         return tb;
+     }
++    hash ^= 1;
++    tb = qatomic_read(&jc->array[hash].tb);
++    if (tb && jc->array[hash].pc == pc && tb->cs_base == cs_base &&
++        tb->flags == flags && tb_cflags(tb) == cflags) {
++        return tb;
++    }
+     return NULL;
+ }
+ 
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -897,6 +897,9 @@
+             if (qatomic_read(&jc->array[h].tb) == tb) {
+                 qatomic_set(&jc->array[h].tb, NULL);
+             }
++            if (qatomic_read(&jc->array[h ^ 1].tb) == tb) {
++                qatomic_set(&jc->array[h ^ 1].tb, NULL);
++            }
+         }
+     }
+ }

@@ -38,11 +38,19 @@ static void finish() {
 }
 static Bytes pixels(PtR2Target *t) {
     NSError *e = nil;
-    PtR2Readback *rb = [r readback:t resolveControl:1 error:&e];
+    __attribute__((objc_precise_lifetime)) PtR2Readback *rb = [r readback:t resolveControl:1 error:&e];
     assert(rb && rb.width == t.width && rb.height == t.height);
+    size_t stride = 0;
+    assert(![r readbackBytes:rb stride:&stride error:&e] && e);
+    e = nil;
     finish();
+    const uint8_t *view = [r readbackBytes:rb stride:&stride error:&e];
+    size_t row = (size_t)t.width * 4;
+    assert(view && stride >= row);
     NSData *data = [r copyReadback:rb error:&e];
-    assert(data && data.length == (size_t)t.width * t.height * 4);
+    assert(data && data.length == row * t.height);
+    for (unsigned y = 0; y < t.height; y++)
+        assert(!memcmp(view + stride * y, (const uint8_t *)data.bytes + row * y, row));
     return Bytes((const uint8_t *)data.bytes, (const uint8_t *)data.bytes + data.length);
 }
 static PtR2Target *target(const Bytes *rgba) { /* a new target, imported from rgba or cleared to opaque black */

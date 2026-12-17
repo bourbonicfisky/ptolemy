@@ -28,6 +28,19 @@ typedef struct {
     uint8_t absent; /* a disabled unit the fragment program samples: (0, 0, 0, 1), no guest memory */
     uint8_t tile; /* TX_OFFSET [4:2]: macro tile (bit 0), micro tile (2:1) */
 } OpticsTexture;
+
+/* TX_FORMAT0 stores each size minus one. R500 supplies bit 11 of
+ * each dimension separately in TX_FORMAT2, above the explicit pitch. */
+static inline void optics_texture_dimensions(OpticsTexture *t, uint32_t f0, uint32_t f2, int r500) {
+    uint32_t width = f0 & 0x7ff, height = (f0 >> 11) & 0x7ff;
+    if (r500) {
+        if (f2 & (1u << 15)) width |= 0x800;
+        if (f2 & (1u << 16)) height |= 0x800;
+    }
+    t->width = width + 1;
+    t->height = height + 1;
+    t->pitch = f0 >> 31 ? (f2 & 0x3fff) + 1 : t->width;
+}
 typedef struct {
     uint16_t offset;
     uint8_t components, format;

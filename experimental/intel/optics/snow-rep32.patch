@@ -1,0 +1,45 @@
+--- a/target/i386/tcg/translate.c
++++ b/target/i386/tcg/translate.c
+@@ -1410,11 +1410,15 @@
+ 
+     /* Leave non-flat, instrumented and single-step strings to QEMU. */
+ #if defined(TARGET_X86_64) && !defined(CONFIG_PLUGIN)
+-    if (s->pt_snow_jit && can_loop && CODE64(s) && s->aflag == MO_64 &&
++    if (s->pt_snow_jit && can_loop &&
++        ((CODE64(s) && s->aflag == MO_64) ||
++         (CODE32(s) && s->aflag == MO_32 && !ADDSEG(s))) &&
+         s->override < 0 && (fn == gen_movs || fn == gen_stos)) {
+         TCGLabel *small = gen_new_label();
+         tcg_gen_brcondi_tl(TCG_COND_LTU, cpu_regs[R_ECX], 17, small);
+-        gen_helper_pt_rep(tcg_env, tcg_constant_i32(ot | (fn == gen_movs ? 4 : 0)),
++        unsigned mode = ot | (fn == gen_movs ? 4 : 0) |
++                        (s->aflag == MO_32 ? 8 : 0);
++        gen_helper_pt_rep(tcg_env, tcg_constant_i32(mode),
+                           tcg_constant_i32(s->mem_index));
+         tcg_gen_mov_tl(cx_next, cpu_regs[R_ECX]);
+         gen_set_label(small);
+--- a/target/i386/tcg/system/misc_helper.c
++++ b/target/i386/tcg/system/misc_helper.c
+@@ -36,6 +36,9 @@
+     unsigned shift = mode & 3;
+     unsigned width = 1u << shift;
+     bool copy = mode & 4;
++    /* The first TCG iteration already narrowed both active indices and
++     * the count. Wrap each subsequent chunk before the next TLB lookup. */
++    target_ulong mask = (mode & 8) ? UINT32_MAX : ~(target_ulong)0;
+     target_ulong *r = env->regs;
+     /* Keep the final iteration and REP_MAX interrupt boundary in TCG. */
+     unsigned left = (r[R_ECX] - 1) & 65535;
+@@ -78,9 +81,9 @@
+         }
+ #undef PT_ELEMENTS
+         if (copy) {
+-            r[R_ESI] += count << shift;
+-        }
+-        r[R_EDI] += count << shift;
++            r[R_ESI] = (r[R_ESI] + (count << shift)) & mask;
++        }
++        r[R_EDI] = (r[R_EDI] + (count << shift)) & mask;
+         r[R_ECX] -= count;
+         left -= count;
+     }

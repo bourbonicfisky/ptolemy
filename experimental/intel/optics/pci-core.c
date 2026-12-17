@@ -18,27 +18,44 @@ int pt_optics_has_metal(void)
 
 int pt_optics_drain(PtRadeon *card)
 {
-    // Keep submission synchronous for this single-CPU probe, including
-    // Metal materialization and deferred scratch register writes.
-    for (unsigned i = 0; i < 5000; i++) {
+    return pt_optics_drain_at(card, UINT64_MAX);
+}
+
+int pt_optics_drain_at(PtRadeon *card, uint64_t guest_ns)
+{
+    // Wait for CP ring and Metal materialization to retire.
+    for (unsigned i = 0; i < 50000; i++) {
         if (optics_frontend_idle(card)) return 1;
-        pt_radeon_service(card, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
-        usleep(1000);
+        pt_radeon_service(card, guest_ns == UINT64_MAX ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : guest_ns);
+        usleep(100);
     }
     return 0;
 }
 
-PtRadeon *pt_optics_new(int metal, uint8_t *ram, size_t bytes, PtPage page, void *opaque, void (*irq)(void *, int),
-                        void (*written)(void *, uint64_t, size_t))
+static PtRadeon *optics_create(int metal, int async_cp, uint8_t *ram, size_t bytes, PtPage page, void *opaque,
+                               void (*irq)(void *, int), void (*written)(void *, uint64_t, size_t))
 {
     PtRadeonConfig config = {
         .pcie_page = page, .ram = {ram, bytes, NULL}, .width = PT_WIDTH, .height = PT_HEIGHT, .vram_mb = 64,
-        .irq = irq, .irq_opaque = opaque, .ram_written = written, .map_opaque = opaque
+        .irq = irq, .irq_opaque = opaque, .ram_written = written, .map_opaque = opaque,
+        .cp_thread = async_cp
     };
     static const OpticsExecutor reference = {.draw = optics_draw_reference};
     optics_frontend_set_executor(metal ? optics_metal_executor() : &reference);
     PtRadeon *card = NULL;
     return pt_radeon_create(&card, &config) ? NULL : card;
+}
+
+PtRadeon *pt_optics_new(int metal, uint8_t *ram, size_t bytes, PtPage page, void *opaque, void (*irq)(void *, int),
+                        void (*written)(void *, uint64_t, size_t))
+{
+    return optics_create(metal, 0, ram, bytes, page, opaque, irq, written);
+}
+
+PtRadeon *pt_optics_new_async(int metal, uint8_t *ram, size_t bytes, PtPage page, void *opaque, void (*irq)(void *, int),
+                              void (*written)(void *, uint64_t, size_t))
+{
+    return optics_create(metal, 1, ram, bytes, page, opaque, irq, written);
 }
 
 void pt_optics_config(PtRadeon *card, const uint8_t *pci)
@@ -50,8 +67,9 @@ int pt_optics_scan(PtRadeon *card, uint8_t *out, unsigned width, unsigned height
 {
     uint32_t w, h, bpp, line;
     size_t size = width * height * 4;
+    // The frontend copies only visible bytes from each padded VRAM row.
     return optics_frontend_scanout(card, out, size, &w, &h, &bpp, &line) == size &&
-           w == width && h == height && bpp == 32 && line == width * 4;
+           w == width && h == height && bpp == 32 && line >= width * 4;
 }
 
 void pt_optics_report(PtRadeon *card, uint64_t *reported_draws, int force)

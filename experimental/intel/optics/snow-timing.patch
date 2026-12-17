@@ -1,0 +1,92 @@
+--- a/system/cpus.c
++++ b/system/cpus.c
+@@ -23,6 +23,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "qemu/pt-snow-timing.h"
+ #include "monitor/monitor.h"
+ #include "qemu/coroutine-tls.h"
+ #include "qapi/error.h"
+@@ -576,6 +577,30 @@
+     qemu_cond_timedwait(cond, &bql, ms);
+ }
+ 
++/* One guest per process. The display publishes a bounded host-time
++ * deadline. The vCPU threads only read it, including during MWAIT. */
++static int64_t pt_responsive_until;
++
++void pt_snow_responsive_for(int64_t duration_us)
++{
++    int64_t until = g_get_monotonic_time() + duration_us;
++
++    /* Single writer. A click during startup must not shorten its window. */
++    if (until > qatomic_read(&pt_responsive_until)) {
++        qatomic_set(&pt_responsive_until, until);
++    }
++}
++
++void pt_snow_wait_bql(QemuCond *cond)
++{
++    int64_t until = qatomic_read(&pt_responsive_until);
++    if (until && g_get_monotonic_time() < until) {
++        pt_snow_wait_short(cond, &bql);
++    } else {
++        qemu_cond_timedwait_bql(cond, 1);
++    }
++}
++
+ /* signal CPU creation */
+ void cpu_thread_signal_created(CPUState *cpu)
+ {
+--- a/util/qemu-thread-posix.c
++++ b/util/qemu-thread-posix.c
+@@ -11,6 +11,7 @@
+  *
+  */
+ #include "qemu/osdep.h"
++#include "qemu/pt-snow-timing.h"
+ #include "qemu/thread.h"
+ #include "qemu/atomic.h"
+ #include "qemu/notify.h"
+@@ -251,6 +252,21 @@
+ 
+     compute_abs_deadline(&ts, ms);
+     return qemu_cond_timedwait_ts(cond, mutex, &ts, file, line);
++}
++
++/* Preserve wakeups on vCPU kicks, including the atomic release and
++ * reacquisition of the big lock. The normal QEMU timeout uses whole ms. */
++void pt_snow_wait_short(QemuCond *cond, QemuMutex *mutex)
++{
++    struct timespec ts;
++
++    clock_gettime(qemu_timedwait_clockid(), &ts);
++    ts.tv_nsec += PT_SNOW_WAIT_US * 1000;
++    if (ts.tv_nsec >= 1000000000) {
++        ts.tv_sec++;
++        ts.tv_nsec -= 1000000000;
++    }
++    qemu_cond_timedwait_ts(cond, mutex, &ts, __FILE__, __LINE__);
+ }
+ 
+ void qemu_sem_init(QemuSemaphore *sem, int init)
+--- a/target/i386/tcg/system/misc_helper.c
++++ b/target/i386/tcg/system/misc_helper.c
+@@ -18,6 +18,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "qemu/pt-snow-timing.h"
+ #include "qemu/main-loop.h"
+ #include "cpu.h"
+ #include "exec/helper-proto.h"
+@@ -602,7 +603,7 @@
+     if (snow && extensions == 1) {
+         bql_lock();
+         if (!cs->interrupt_request && !qatomic_read(&cs->exit_request)) {
+-            qemu_cond_timedwait_bql(cs->halt_cond, 1);
++            pt_snow_wait_bql(cs->halt_cond);
+         }
+         bql_unlock();
+         helper_pause(env);

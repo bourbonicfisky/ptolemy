@@ -152,6 +152,12 @@ void pt_ohci_write(PtOhci *o, unsigned at, uint32_t v) {
             o->reg[16] = v & 0x3fff;
             break;
         case 20:
+            /* HcRhStatus. DRWE is write-one-to-set. CRWE clears it.
+             * AppleUSBOHCI checks the latch before starting the frame list. */
+            if (v & 0x8000)
+                o->reg[20] |= 0x8000;
+            if (v & 0x80000000u)
+                o->reg[20] &= ~0x8000u;
             if (v & 1)
                 for (unsigned k = 0; k < o->nports; k++)
                     o->ports[k] &= ~0x100u;
@@ -188,6 +194,58 @@ static int nd_ohci_fault(PtOhci *o) {
     o->reg[3] |= 16;
     return -1;
 }
+#ifdef PT_XNU_AUDIO
+/* Periodic full-speed OUT. ITDs describe up to eight frames across two
+ * independently mapped pages. Only the current frame may reach the sink. */
+static int nd_ohci_iso_out(PtOhci *o, uint8_t *ed, uint32_t info, uint32_t at, unsigned *budget) {
+    int busy = 0;
+    if (!at || (at & 31) || ((info >> 11) & 3) != 1 || (info & 0x2000))
+        return nd_ohci_fault(o);
+    uint8_t *td = pt_ram_use(o->ram, at, 32, 1, &busy);
+    if (!td) return busy ? 0 : nd_ohci_fault(o);
+    uint32_t flags = pt_read_le(td, 4), next = pt_read_le(td + 8, 4);
+    unsigned last = flags >> 24 & 7, i = (uint16_t)(o->reg[15] - flags);
+    if (i >= 0x8000) return 0;
+    (*budget)--;
+    unsigned cc = 14;
+    if (i <= last) {
+        uint8_t *psw = td + 16 + i * 2;
+        uint32_t first = pt_read_le(td + 4, 4) & ~4095u, be = pt_read_le(td + 12, 4);
+        uint32_t second = be & ~4095u;
+        unsigned start = pt_read_le(psw, 2);
+        if ((start & 0xe000) != 0xe000) return 0;
+        start &= 8191;
+        unsigned end = (be & 4095) + 1 + (second != first ? 4096 : 0);
+        unsigned stop = i == last ? end : pt_read_le(psw + 2, 2) & 8191;
+        unsigned n = stop - start;
+        if (stop > end || n > (info >> 16 & 0x7ff) || n > 1023)
+            return nd_ohci_fault(o);
+        uint8_t packet[1024];
+        for (unsigned pos = start; pos < stop;) {
+            unsigned count = stop - pos;
+            if (pos < 4096 && stop > 4096) count = 4096 - pos;
+            uint32_t addr = (pos < 4096 ? first : second) + (pos & 4095);
+            uint8_t *src = pt_ram_use(o->ram, addr, count, 0, &busy);
+            if (!src) return busy ? 0 : nd_ohci_fault(o);
+            memcpy(packet + pos - start, src, count);
+            pos += count;
+        }
+        PtUsbDevice *dev = nd_ohci_device(o, info & 127);
+        int got = dev == &o->device[3] && dev->packet ?
+            dev->packet(dev->opaque, info >> 7 & 15, PT_USB_OUT, packet, n, o->reg[15]) : -1;
+        pt_write_le(psw, 2, got == (int)n ? 0 : 5u << 12);
+        if (i != last) return 0;
+        cc = 0;
+    }
+    unsigned delay = flags >> 21 & 7;
+    if (delay < o->done_delay) o->done_delay = delay;
+    pt_write_le(td, 4, (flags & 0x0fffffff) | cc << 28);
+    pt_write_le(td + 8, 4, o->done);
+    o->reg[12] = o->done = at;
+    pt_write_le(ed + 8, 4, next & ~31u);
+    return i > last;
+}
+#endif
 /* Processes the transfer descriptors of one endpoint: one packet each to the attached device, results and data
  * written back to guest memory. */
 static int nd_ohci_td(PtOhci *o, uint8_t *ed, unsigned *budget) {
@@ -196,7 +254,11 @@ static int nd_ohci_td(PtOhci *o, uint8_t *ed, unsigned *budget) {
     if ((info & 0x4000) || (head & 1) || (head & ~15u) == tail)
         return 0;
     if (info & 0x8000)
-        return nd_ohci_fault(o); /* Isochronous TDs are not part of the attached devices. */
+#ifdef PT_XNU_AUDIO
+        return nd_ohci_iso_out(o, ed, info, head & ~15u, budget);
+#else
+        return nd_ohci_fault(o);
+#endif
     uint32_t address = head & ~15u;
     int busy = 0;
     uint8_t *td = address ? pt_ram_use(o->ram, address, 16, 1, &busy) : NULL;

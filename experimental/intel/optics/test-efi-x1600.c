@@ -39,11 +39,14 @@ int main(void) {
         sum += panel[i];
     assert(!(sum & 255) && panel[126] == 0);
     const B *timing = panel + 54;
-    assert((timing[0] | timing[1] << 8) == 6500);
-    assert((timing[2] | (timing[4] & 0xf0) << 4) == 1024);
-    assert((timing[3] | (timing[4] & 0x0f) << 8) == 320);
-    assert((timing[5] | (timing[7] & 0xf0) << 4) == 768);
-    assert((timing[6] | (timing[7] & 0x0f) << 8) == 38);
+    const PtPanelMode *m = pt_panel(PT_WIDTH);
+    assert(m && m->height == PT_HEIGHT);
+    assert(timing[8] == m->hfront && timing[9] == m->hsync && timing[17] == m->flags);
+    assert((timing[0] | timing[1] << 8) == (int)m->khz / 10);
+    assert((timing[2] | (timing[4] & 0xf0) << 4) == PT_WIDTH);
+    assert((timing[3] | (timing[4] & 0x0f) << 8) == (int)m->htotal - PT_WIDTH);
+    assert((timing[5] | (timing[7] & 0xf0) << 4) == PT_HEIGHT);
+    assert((timing[6] | (timing[7] & 0x0f) << 8) == (int)m->vtotal - PT_HEIGHT);
     I pos = 42, found = 0, panels = 0;
     for (I i = 0; i < word(data+16); i++) {
         assert(pos + 4 <= size);

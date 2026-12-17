@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#pragma once
+#include "../optics/pci-core.h"
+#include "xnu-image.h"
+#include <os/lock.h>
+#include <string.h>
+
+// The opt-in primary board gives slot 03.0 the boot display. Otherwise
+// keep the independent firmware display for secondary endpoint tests.
+typedef struct {
+    PtRadeon *card;
+    uint32_t pci[64], mc[256], tx[256], mc_index, tx_index;
+    size_t ram_size;
+    X86Bus *bus;
+    void (*ram_written)(void *, uint64_t, size_t);
+    void *ram_written_ctx;
+    uint64_t guest_ns;
+    os_unfair_lock irq_lock;
+    bool asserted, async_cp;
+#ifdef PT_XNU_PRIMARY
+    bool enabled, blank, mask;
+    uint32_t scan_width, scan_height, scan_pitch;
+#endif
+    unsigned probes, registers, pixels, kicks, errors;
+} SnowGPU;
+
+static inline int snow_page(void *opaque, const uint8_t *vram, size_t size,
+                            uint64_t gpu, int write, uint64_t *offset)
+{
+    SnowGPU *g=opaque;
+    uint32_t r10=__atomic_load_n(&g->tx[0x10],__ATOMIC_ACQUIRE);
+    if (!(r10&1)) return 0;
+    uint64_t start=((uint64_t)__atomic_load_n(&g->tx[0x15],__ATOMIC_RELAXED)<<32)|
+                   __atomic_load_n(&g->tx[0x14],__ATOMIC_RELAXED);
+    uint64_t end=((uint64_t)__atomic_load_n(&g->tx[0x17],__ATOMIC_RELAXED)<<32)|
+                 __atomic_load_n(&g->tx[0x16],__ATOMIC_RELAXED);
+    if (gpu<start || gpu>=end) return 0;
+    uint32_t base=__atomic_load_n(&g->mc[4],__ATOMIC_RELAXED)<<16;
+    uint32_t r13=__atomic_load_n(&g->tx[0x13],__ATOMIC_RELAXED);
+    uint32_t pci1=__atomic_load_n(&g->pci[1],__ATOMIC_RELAXED);
+    uint64_t page=(gpu-start)>>12;
+    if (!(pci1&4) || ((start|end)&4095) || r13<base ||
+        (r13&3) || page>=131072 || size<4) return -1;
+    uint64_t at=r13-base+page*4;
+    if (at>size-4) return -1;
+    uint32_t entry;
+    memcpy(&entry,vram+at,4);
+    uint64_t pa=(uint64_t)(entry&~15u)<<8;
+    if ((!pa && !(entry&12)) || pa+4096>g->ram_size ||
+        ((r10&32) && !(entry&(write ? 4 : 8)))) return -1;
+    *offset=pa;
+    return 1;
+}
+
+static inline void snow_gpu_irq_sync(SnowGPU *g)
+{
+    os_unfair_lock_lock(&g->irq_lock);
+    int high=g->asserted;
+#ifdef PT_XNU_PRIMARY
+    high|=g->blank && g->mask;
+#endif
+    uint32_t pci1=__atomic_load_n(&g->pci[1],__ATOMIC_RELAXED);
+    if (high && !(pci1&1024)) __atomic_fetch_or(&g->bus->levels,1u<<17,__ATOMIC_RELEASE);
+    else __atomic_fetch_and(&g->bus->levels,~(1u<<17),__ATOMIC_RELEASE);
+    os_unfair_lock_unlock(&g->irq_lock);
+}
+
+static inline void snow_gpu_irq(void *opaque, int high)
+{
+    SnowGPU *g=opaque;
+    os_unfair_lock_lock(&g->irq_lock);
+    g->asserted=high!=0;
+#ifdef PT_XNU_PRIMARY
+    high|=g->blank && g->mask;
+#endif
+    uint32_t pci1=__atomic_load_n(&g->pci[1],__ATOMIC_RELAXED);
+    if (high && !(pci1&1024)) __atomic_fetch_or(&g->bus->levels,1u<<17,__ATOMIC_RELEASE);
+    else __atomic_fetch_and(&g->bus->levels,~(1u<<17),__ATOMIC_RELEASE);
+    os_unfair_lock_unlock(&g->irq_lock);
+}
+
+static inline void snow_gpu_ram_written(void *opaque, uint64_t pa, size_t len)
+{
+    SnowGPU *g=opaque;
+    if (g->ram_written) g->ram_written(g->ram_written_ctx,pa,len);
+}
+
+static inline bool snow_gpu_open_ex(SnowGPU *g, X86Memory *mem, X86Bus *bus, bool async_cp)
+{
+    *g=(SnowGPU){.pci={0x71c51002,0x100002,0x03800000,[4]=0x80000008,
+        [6]=0xf8200000,[13]=0x80,[15]=0x111,[32]=0x10010},
+        .bus=bus,.ram_size=mem->size<X86_VIDEO_BASE ? mem->size : X86_VIDEO_BASE,
+        .irq_lock=OS_UNFAIR_LOCK_INIT,.async_cp=async_cp};
+    if (!pt_optics_has_metal()) return false;
+    g->card=async_cp
+        ? pt_optics_new_async(1,mem->ram,g->ram_size,snow_page,g,snow_gpu_irq,snow_gpu_ram_written)
+        : pt_optics_new(1,mem->ram,g->ram_size,snow_page,g,snow_gpu_irq,snow_gpu_ram_written);
+    if (!g->card) return false;
+    pt_optics_config(g->card,(uint8_t *)g->pci);
+    // The shared PPC frontend resets aperture zero to big-endian lanes.
+    uint32_t surface=0;
+    if (pt_radeon_mmio(g->card,0xb00,(uint8_t *)&surface,4,1)) return false;
+    g->mc[4]=0x83ff8000;
+#ifdef PT_XNU_PRIMARY
+    g->enabled=true;
+    const PtPanelMode *m=xnu_panel;
+    unsigned h=m->htotal-m->hfront, v=m->vtotal-m->vfront;
+    unsigned w=m->width, y=m->height;
+    uint32_t initial[][2]={
+        {8,0x80},{12,35u<<5},{8,0x84},{12,29u<<5},{8,0},
+        {0x6000,m->htotal-1},{0x6004,((h-w)<<16)|h},{0x6008,m->hsync<<16},
+        {0x6020,m->vtotal-1},{0x6024,((v-y)<<16)|v},{0x6028,m->vsync<<16},
+        {0x6584,(w<<16)|y},{0x6104,2},{0x6110,0x80008000},
+        {0x6120,w},{0x6134,w},{0x6138,y},{0x6100,1},{0x6080,1},
+        {0x200,(w/8-1)<<16},{0x208,(y-1)<<16},{0x22c,w/8},{0x224,0x8000}
+    };
+    for (unsigned i=0;i<sizeof initial/sizeof *initial;i++)
+        if (pt_radeon_mmio(g->card,initial[i][0],(uint8_t *)&initial[i][1],4,1)) return false;
+#endif
+    return !pt_radeon_mmio(g->card,0x148,(uint8_t *)&g->mc[4],4,1);
+}
+
+static inline bool snow_gpu_open(SnowGPU *g, X86Memory *mem, X86Bus *bus)
+{
+    return snow_gpu_open_ex(g,mem,bus,false);
+}
+
+static inline bool snow_gpu_config(SnowGPU *g, unsigned a, unsigned n, uint64_t *v, bool store)
+{
+    if ((n!=1 && n!=2 && n!=4) || (a&(n-1))) return false;
+    unsigned i=(a&255)/4, shift=(a&3)*8;
+    uint32_t mask=UINT32_MAX>>(32-8*n);
+    g->probes++;
+    if (store) {
+        uint32_t bits=(i==1 ? 0x406 : i==4 ? 0xf8000000 : i==6 ? 0xffff0000 :
+                       i==3 ? 65535 : i==15 ? 255 : 0)&(mask<<shift);
+        __atomic_store_n(&g->pci[i],(g->pci[i]&~bits)|((*v<<shift)&bits),__ATOMIC_RELEASE);
+        snow_gpu_irq_sync(g);
+        pt_optics_config(g->card,(uint8_t *)g->pci);
+    } else *v=(g->pci[i]>>shift)&mask;
+    return true;
+}
+
+static inline bool snow_gpu_access(SnowGPU *g, uint64_t pa, unsigned n, uint64_t *v, bool store)
+{
+    if (!(g->pci[1]&2) || (n!=1 && n!=2 && n!=4 && n!=8) || (pa&(n-1))) return false;
+    uint64_t bar=g->pci[6], fb=g->pci[4]&~15u;
+    if (!store) *v=0;
+    if (bar && bar<0xfec00000 && pa-bar<65536 && n<=4) {
+        unsigned a=pa-bar;
+        g->registers++;
+#ifdef PT_XNU_PRIMARY
+        if (store && n==4) {
+            if (a==0x6080) g->enabled=*v&1;
+            if (a==0x6540) g->mask=*v&1;
+            if (a==0x6534 && (*v&16)) g->blank=false;
+            snow_gpu_irq_sync(g);
+            if (a==0x6534) return true;
+        }
+        if (!store && n==4) {
+            const PtPanelMode *m=xnu_panel;
+            uint64_t clocks=(__uint128_t)g->guest_ns*m->khz/1000000;
+            unsigned line=clocks/m->htotal%m->vtotal;
+            unsigned end=m->vtotal-m->vfront;
+            switch (a) {
+            case 0x609c: *v=line>=end || line<end-m->height; return true;
+            case 0x60a0: case 0x60ac: *v=((clocks%m->htotal)<<16)|line; return true;
+            case 0x60a4: *v=clocks/(m->htotal*m->vtotal); return true;
+            case 0x7af4: {
+                uint32_t ctl=0;
+                if (pt_radeon_mmio(g->card,0x7af0,(uint8_t *)&ctl,4,0)) return false;
+                *v=(ctl&17)==17 ? 31 : 16;
+                return true;
+            }
+            }
+        }
+#endif
+        uint32_t *reg=NULL;
+        switch (a&~3u) {
+        case 0x30: reg=&g->tx_index; break;
+        case 0x34: reg=&g->tx[g->tx_index&255]; break;
+        case 0x70: reg=&g->mc_index; break;
+        case 0x74: reg=&g->mc[g->mc_index&255]; break;
+        }
+        if (reg) {
+            uint8_t *part=(uint8_t *)reg+(a&3);
+            if (!store) memcpy(v,part,n);
+            else {
+                uint32_t tmp=*reg;
+                memcpy((uint8_t *)&tmp+(a&3),v,n);
+                __atomic_store_n(reg,tmp,__ATOMIC_RELEASE);
+                if (reg==g->mc+4 || reg==g->mc+5)
+                    return !pt_radeon_mmio(g->card,reg==g->mc+4 ? 0x148 : 0x14c,(uint8_t *)&tmp,4,1);
+            }
+            return true;
+        }
+        bool kick=store && (a&~3u)==0x714;
+        if (kick && !(g->pci[1]&4)) return false;
+        if (pt_radeon_mmio(g->card,a,(uint8_t *)v,n,store)) return false;
+#ifdef PT_XNU_PRIMARY
+        if (!store && g->blank) {
+            if (a==0x7edc) *v|=16;
+            if (a==0x6534 || a==0x44) *v|=1;
+        }
+#endif
+        if (kick) {
+            g->kicks++;
+            if (!g->async_cp && !pt_optics_drain_at(g->card,g->guest_ns)) { g->errors++; return false; }
+        }
+        return true;
+    }
+    if (fb && fb<0xf8000000 && pa-fb<(128u<<20)) {
+        g->pixels++;
+        return !pt_radeon_vram(g->card,pa-fb,(uint8_t *)v,n,store);
+    }
+    return false;
+}
+
+#ifdef PT_XNU_PRIMARY
+// Premultiplied BGRA, 64 pixels per row, with the hot spot in display
+// coordinates. Composite into the host copy only, never into guest VRAM.
+static inline void snow_cursor(SnowGPU *g,uint8_t *frame,uint32_t base)
+{
+    uint32_t mode=0;
+    if (pt_radeon_mmio(g->card,0x6400,(uint8_t *)&mode,4,0) || (mode&0x301)!=0x301) return;
+    uint32_t addr=0,size=0,pos=0,hot=0;
+    if (pt_radeon_mmio(g->card,0x6408,(uint8_t *)&addr,4,0) ||
+        pt_radeon_mmio(g->card,0x6410,(uint8_t *)&size,4,0) ||
+        pt_radeon_mmio(g->card,0x6414,(uint8_t *)&pos,4,0) ||
+        pt_radeon_mmio(g->card,0x6418,(uint8_t *)&hot,4,0)) return;
+    unsigned width=(size>>16)+1,height=(size&65535)+1;
+    if (width>64 || height>64 || addr<base || addr-base>(64<<20)-16384) return;
+    int left=(int)((pos>>16)&8191)-(int)((hot>>16)&63);
+    int top=(int)(pos&8191)-(int)(hot&63);
+    uint8_t pixels[64*64*4];
+    if (pt_radeon_vram(g->card,addr-base,pixels,256*height,0)) return;
+    for (unsigned y=0;y<height;y++) for (unsigned x=0;x<width;x++) {
+        unsigned px=left+x,py=top+y;
+        if (px>=g->scan_width || py>=g->scan_height) continue;
+        const uint8_t *src=pixels+4*(64*y+x);
+        uint8_t *dst=frame+4*(g->scan_width*py+px);
+        for (unsigned c=0;c<3;c++) {
+            unsigned blended=src[c]+(dst[c]*(255-src[3])+127)/255;
+            dst[c]=blended>255 ? 255 : blended;
+        }
+    }
+}
+
+static inline bool snow_scan(SnowGPU *g,uint8_t *frame)
+{
+    uint32_t addr=0,pitch=0,format=0;
+    if (pt_radeon_mmio(g->card,0x6110,(uint8_t *)&addr,4,0) ||
+        pt_radeon_mmio(g->card,0x6120,(uint8_t *)&pitch,4,0) ||
+        pt_radeon_mmio(g->card,0x6104,(uint8_t *)&format,4,0)) return false;
+    uint32_t base=g->mc[4]<<16;
+    uint32_t w=0,h=0;
+    if (pt_radeon_mmio(g->card,0x6134,(uint8_t *)&w,4,0) ||
+        pt_radeon_mmio(g->card,0x6138,(uint8_t *)&h,4,0)) return false;
+    // A game can replace the boot panel with a smaller, padded surface.
+    // The scanout copy is tightly packed. Reject partially programmed modes.
+    if (!w || !h || w>4096 || h>4096 || (w&7) || (pitch&7) ||
+        pitch<w || pitch>0x7ff*8 || addr<base || (format&~0x300000u)!=2 ||
+        (uint64_t)w*h*4>X86_VIDEO_SIZE ||
+        (uint64_t)(addr-base)+(uint64_t)pitch*h*4>(64u<<20)) return false;
+    if (g->scan_width!=w || g->scan_height!=h || g->scan_pitch!=pitch) {
+        uint32_t horizontal=(w/8-1)<<16,vertical=(h-1)<<16,stride=pitch/8;
+        if (pt_radeon_mmio(g->card,0x200,(uint8_t *)&horizontal,4,1) ||
+            pt_radeon_mmio(g->card,0x208,(uint8_t *)&vertical,4,1) ||
+            pt_radeon_mmio(g->card,0x22c,(uint8_t *)&stride,4,1)) return false;
+    }
+    uint32_t offset=addr-base;
+    if (pt_radeon_mmio(g->card,0x224,(uint8_t *)&offset,4,1)) return false;
+    if (g->async_cp) pt_optics_drain_at(g->card,g->guest_ns);
+    if (!pt_optics_scan(g->card,frame,w,h)) return false;
+    g->scan_width=w;
+    g->scan_height=h;
+    g->scan_pitch=pitch;
+    snow_cursor(g,frame,base);
+    return true;
+}
+#endif

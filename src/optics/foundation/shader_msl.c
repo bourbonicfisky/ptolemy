@@ -41,6 +41,9 @@ static void operand(Writer *w, const PtR2ShaderOperand *r) {
         put(w, "pt_sign(");
         unsigned c = r->swizzle[k];
         switch (r->bank) {
+        case PT_R2_R500_INLINE:
+            put(w, "as_type<float>(%uu)", pt_r2_r500_inline_bits(r->index));
+            break;
         case PT_R2_ZERO:
             put(w, "0.0f");
             break;
@@ -51,7 +54,11 @@ static void operand(Writer *w, const PtR2ShaderOperand *r) {
             put(w, "0.5f");
             break;
         default:
-            if (c == 6)
+            if (c == 7)
+                put(w, "0.5f");
+            else if (c == 6 && r->bank == PT_R2_PRESUB_RGB)
+                put(w, "pa");
+            else if (c == 6)
                 put(w, "as%u.w", r->index);
             else if (c >= 4)
                 put(w, "%s", c == 5 ? "1.0f" : "0.0f");
@@ -138,12 +145,19 @@ static void arithmetic(Writer *w, unsigned op, unsigned lanes, const char *a, co
         else
             put(w, "select(pt_in(%s), pt_in(%s), pt_in(%s) %spt_in(%s))", b, a, a, op == PT_R2_OP_MIN ? "<" : ">", b);
         break;
+    case PT_R2_OP_MUX_EQ:
+        put(w, "select(pt_in(%s), pt_in(%s), pt_in(%s) == 0.0f)", c, b, a);
+        break;
     case PT_R2_OP_CND:
     case PT_R2_OP_CMP:
         if (lanes == 1)
             put(w, "pt_in(%s) %s ? pt_in(%s) : pt_in(%s)", c, op == PT_R2_OP_CND ? "> 0.5f" : ">= 0.0f", a, b);
         else
             put(w, "select(pt_in(%s), pt_in(%s), pt_in(%s) %s)", b, a, c, op == PT_R2_OP_CND ? "> 0.5f" : ">= 0.0f");
+        break;
+    case PT_R2_OP_DDX:
+    case PT_R2_OP_DDY:
+        put(w, "%s(%s)", op == PT_R2_OP_DDX ? "dfdx" : "dfdy", a);
         break;
     case PT_R2_OP_FRC:
         put(w, "pt_sub(%s, pt_floor(%s))", a, a);
@@ -307,6 +321,14 @@ static PtR2ShaderStatus emit(const PtR2ShaderIR *p, const PtR2ShaderInterface *i
     PtR2ShaderStatus s = pt_r2_shader_validate(p, i, error);
     if (s != PT_R2_SHADER_OK)
         return s;
+    if (!fragment && pt_r2_shader_needs_quad(p)) {
+        if (error) {
+            memset(error, 0, sizeof(*error));
+            error->status = PT_R2_SHADER_UNSUPPORTED;
+            snprintf(error->reason, sizeof(error->reason), "derivatives require a fragment quad");
+        }
+        return PT_R2_SHADER_UNSUPPORTED;
+    }
     Writer w = {text, text ? capacity : 0, 0, false, fragment};
     put(&w,
         "// Radeon2 P1a precision profile %u\n"

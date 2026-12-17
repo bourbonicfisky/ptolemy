@@ -1,0 +1,73 @@
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -33,6 +33,8 @@
+     /* Written only by the owner vCPU. Remote invalidations and individual
+      * page flushes may leave bits set, never clear them. */
+     uint64_t filled[TB_JMP_CACHE_SIZE / (64 * PT_JMP_GROUP)];
++    /* Owner-only replacement index. Stale after a flush is harmless. */
++    uint8_t victim[TB_JMP_CACHE_SIZE / 4];
+ } CPUJumpCache;
+ 
+ static inline void pt_jmp_cache_put(CPUJumpCache *jc, uint32_t h,
+@@ -40,12 +42,17 @@
+ {
+     unsigned group = h / PT_JMP_GROUP;
+     jc->filled[group / 64] |= UINT64_C(1) << (group % 64);
+-    /* Both ways are in the same local flush group and page bucket.
+-     * Fill an empty buddy on collision. Never copy a potentially
+-     * invalidated pointer out of the primary slot. */
+-    if (qatomic_read(&jc->array[h].tb) &&
+-        !qatomic_read(&jc->array[h ^ 1].tb)) {
+-        h ^= 1;
++    /* Prefer the fast pair. All four slots stay in the same page
++     * bucket and local flush group. On saturation rotate eviction so
++     * that a cold neighbor cannot pin a slot indefinitely. */
++    if (qatomic_read(&jc->array[h].tb)) {
++        unsigned way;
++        for (way = 1; way < 4; way++) {
++            if (!qatomic_read(&jc->array[h ^ way].tb)) {
++                break;
++            }
++        }
++        h = way < 4 ? h ^ way : (h & ~3u) | (jc->victim[h / 4]++ & 3);
+     }
+     jc->array[h].pc = pc;
+     qatomic_set(&jc->array[h].tb, tb);
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -276,6 +276,17 @@
+ 
+     hash = tb_jmp_cache_hash_func(pc);
+     jc = cpu->tb_jmp_cache;
++    /* Keep the frequent two probes in tb_lookup_cached. Search
++     * adjacent slots here before walking the guest page tables. */
++    for (unsigned way = 2; way < 4; way++) {
++        unsigned slot = hash ^ way;
++        tb = qatomic_read(&jc->array[slot].tb);
++        if (tb && jc->array[slot].pc == pc && tb->cs_base == cs_base &&
++            tb->flags == flags && tb_cflags(tb) == cflags) {
++            goto hit;
++        }
++    }
++
+     tb = tb_htable_lookup(cpu, pc, cs_base, flags, cflags);
+     if (tb == NULL) {
+         return NULL;
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -894,11 +894,10 @@
+         CPU_FOREACH(cpu) {
+             CPUJumpCache *jc = cpu->tb_jmp_cache;
+ 
+-            if (qatomic_read(&jc->array[h].tb) == tb) {
+-                qatomic_set(&jc->array[h].tb, NULL);
+-            }
+-            if (qatomic_read(&jc->array[h ^ 1].tb) == tb) {
+-                qatomic_set(&jc->array[h ^ 1].tb, NULL);
++            for (unsigned way = 0; way < 4; way++) {
++                if (qatomic_read(&jc->array[h ^ way].tb) == tb) {
++                    qatomic_set(&jc->array[h ^ way].tb, NULL);
++                }
+             }
+         }
+     }

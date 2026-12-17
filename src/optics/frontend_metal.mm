@@ -147,6 +147,36 @@ static void colour_pack(unsigned f, unsigned sel, const uint8_t *p, uint8_t *o) 
     o[0] = (uint8_t)v;
     o[1] = (uint8_t)(v >> 8);
 }
+/* Pick the common byte layouts once per export. Keeping the channel indices
+ * constant lets Clang vectorize the BGRA swap, including partial row exports. */
+static void colour_pack_rows(unsigned f, unsigned sel, unsigned bpp, const uint8_t *p, uint8_t *out, size_t bytes) {
+    if (f == 6 && sel == 0x39) {
+        memcpy(out, p, bytes);
+        return;
+    }
+    if (f == 6 && (!sel || sel == 0x1b)) {
+        for (size_t i = 0; i < bytes; i += 4) {
+            out[i] = p[i + 2];
+            out[i + 1] = p[i + 1];
+            out[i + 2] = p[i];
+            out[i + 3] = p[i + 3];
+        }
+        return;
+    }
+    for (size_t i = 0, o = 0; o < bytes; i += 4, o += bpp)
+        colour_pack(f, sel, p + i, out + o);
+}
+/* Pack directly from the completed blit. Metal aligns rows to 256 bytes,
+ * independently of the guest pitch. Do not export padding as pixels. */
+static void pack_readback(const Surface &s, const uint8_t *pixels, size_t stride, std::vector<uint8_t> &out) {
+    const size_t row = (size_t)s.width * s.bpp;
+    if (stride == (size_t)s.width * 4) {
+        colour_pack_rows(s.fmt, s.sel, s.bpp, pixels, out.data(), out.size());
+        return;
+    }
+    for (size_t pos = 0; pos < out.size(); pos += row, pixels += stride)
+        colour_pack_rows(s.fmt, s.sel, s.bpp, pixels, out.data() + pos, row);
+}
 /* An 8-byte-per-pixel target's guest bytes -> four bytes a pixel, in place: unorm16 keeps each high byte, halves their
  * value (clamped to [0,1], rounded). */
 static void wide_to_bytes(std::vector<uint8_t> &rows, size_t pixels, unsigned f) {
@@ -381,6 +411,7 @@ struct Exec {
     PtR2Renderer *renderer = nil;
     dispatch_semaphore_t completed = nil;
     std::vector<Surface> owned;
+    std::vector<uint8_t> exportRows;
     uint64_t committed = 0, finished = 0, next_version = 1,
              published_version = 0; /* renderer ticket sequences; surface versions */
     bool busy = false; /* re-entry guard: our own write-back reaches VRAM through the frontend */
@@ -700,7 +731,8 @@ struct Exec {
         if (broken)
             return false;
         NSError *e = nil;
-        NSData *rgba = nil;
+        const uint8_t *rgba = nullptr;
+        size_t stride = 0;
         static const int rate = env("OPTICS_RATE", 0) != 0; /* OPTICS_RATE: where a write-back's time goes */
         uint64_t t0 = rate ? now() : 0, t1 = t0, t2 = t0, t3 = t0, pending = committed - finished;
         /* Only the rows the GPU wrote (draws keep to their scissor): a Mac OS 9 QuickDraw accelerator draws a few rows
@@ -709,7 +741,7 @@ struct Exec {
         uint32_t y0 = 0, rows_n = s.height;
         if (s.aa == 1 && !s.clear && s.dy1 > s.dy0 && s.dy1 - s.dy0 < s.height)
             y0 = s.dy0, rows_n = s.dy1 - s.dy0;
-        PtR2Readback *rb = retry(
+        __attribute__((objc_precise_lifetime)) PtR2Readback *rb = retry(
                 [&] {
                     return owner.on([&] {
                         return rows_n == s.height ? [renderer readback:s.target resolveControl:1 error:&e]
@@ -723,7 +755,7 @@ struct Exec {
             if (drain()) {
                 if (rate)
                     t2 = t3 = now();
-                rgba = owner.on([&] { return [renderer copyReadback:rb error:&e]; });
+                rgba = owner.on([&] { return [renderer readbackBytes:rb stride:&stride error:&e]; });
                 if (rate)
                     t3 = now();
             }
@@ -733,14 +765,18 @@ struct Exec {
             broken = true;
             return false;
         }
-        std::vector<uint8_t> rows((size_t)s.width * rows_n * s.bpp);
-        const uint8_t *p = (const uint8_t *)rgba.bytes;
-        for (size_t i = 0, o = 0; o < rows.size(); i += 4, o += s.bpp)
-            colour_pack(s.fmt, s.sel, p + i, &rows[o]);
+        /* Keep one staging allocation for recurring frame sizes. Take it out
+         * of the pool while the I/O callbacks can re-enter this executor. */
+        std::vector<uint8_t> rows;
+        rows.swap(exportRows);
+        rows.resize((size_t)s.width * rows_n * s.bpp);
+        pack_readback(s, rgba, stride, rows);
         /* The GPU-owned pages receive the export through their captured spans, then open; the clean copy is watched. */
         PtR2IoResult r = rows_n == s.height ? pt_r2_io_write_complete(io(), s.own, rows.data(), rows.size())
                                             : pt_r2_io_write_complete_range(io(), s.own, rows.data(),
                                                                             (size_t)y0 * s.width * s.bpp, rows.size());
+        if (rows.capacity() <= 16 * 1024 * 1024)
+            rows.swap(exportRows);
         s.own = PtR2IoToken{};
         if (r != PT_R2_IO_OK) {
             NSLog(@"optics-frontend: surface write-back at %#llx: %s", (unsigned long long)s.gpu, pt_r2_io_result(r));
@@ -1517,11 +1553,12 @@ struct Exec {
      * not trap. */
     bool write_ram(Surface &s, unsigned endian) {
         NSError *e = nil;
-        NSData *rgba = nil;
-        PtR2Readback *rb = retry(
+        const uint8_t *rgba = nullptr;
+        size_t stride = 0;
+        __attribute__((objc_precise_lifetime)) PtR2Readback *rb = retry(
                 [&] { return owner.on([&] { return [renderer readback:s.target resolveControl:1 error:&e]; }); }, &e);
         if (rb && commit(&e) && drain())
-            rgba = owner.on([&] { return [renderer copyReadback:rb error:&e]; });
+            rgba = owner.on([&] { return [renderer readbackBytes:rb stride:&stride error:&e]; });
         if (!rgba) {
             NSLog(@"optics-frontend: write-back to guest RAM failed: %@",
                   e ? e.localizedDescription : @"GPU batch failed");
@@ -1529,9 +1566,7 @@ struct Exec {
             return false;
         }
         std::vector<uint8_t> rows((size_t)s.width * s.height * s.bpp);
-        const uint8_t *p = (const uint8_t *)rgba.bytes;
-        for (size_t i = 0, o = 0; o < rows.size(); i += 4, o += s.bpp)
-            colour_pack(s.fmt, s.sel, p + i, &rows[o]);
+        pack_readback(s, rgba, stride, rows);
         swap_target(rows.data(), rows.size(), endian);
         busy = true;
         int ok = optics_frontend_gpu_write(dev, s.gpu, rows.data(), rows.size());
@@ -2321,8 +2356,10 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
                     (uint32_t)t->select[0] | t->select[1] << 8 | t->select[2] << 16 | (uint32_t)t->select[3] << 24,
                     (uint32_t)t->linear | (uint32_t)t->levels << 8 | t->depth << 16,
                     (uint32_t)t->layout | (uint32_t)t->swap << 8 | (uint32_t)t->cube << 16 | (uint32_t)t->tile << 24};
-            uint64_t vram_off;
-            int in_vram = optics_frontend_vram_offset(dev, t->offset, &vram_off);
+            // One classification for lookup, byte order and insertion. Offset
+            // zero is valid VRAM, and GART reads have no VRAM offset.
+            uint64_t vram_off = 0;
+            const bool in_vram = optics_frontend_vram_offset(dev, t->offset, &vram_off);
             PtR2Texture *x = nil;
             TexKey tk;
             memcpy(tk.k, key, sizeof key);
@@ -2384,8 +2421,7 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
                  * reads its own native bytes - Leopard reads one FBO with swap 1 (glReadPixels, u200 #19, #24) and with
                  * swap 0 (sampled, copied: #3, #8, #11, #32); both work only if VRAM is not swapped. [Inferred from the
                  * drivers' register writes; Leopard uploads textures by 2D blits that swap at the bus.] */
-                uint64_t in_vram;
-                if (!optics_frontend_vram_offset(dev, t->offset, &in_vram))
+                if (!in_vram)
                     optics_texture_unswap(t, texels.data(), n);
                 { /* development, OPTICS_DXT_DUMP=1: raw DXT block bytes (to check a decode against the guest's data) */
                     static const int on = env("OPTICS_DXT_DUMP", 0) != 0;

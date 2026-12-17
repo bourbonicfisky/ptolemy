@@ -293,6 +293,21 @@ mapped:
     out dx, ax
     mov bl, 'F'
     mov dword [esi+0x714], (end_packet-packet)/4
+%ifdef POSTED
+    ; A write to the doorbell can return before the device writes RAM.
+    ; Poll ordinary guest memory only. No register access can force progress.
+    mov ecx, 0x1000000
+.posted:
+    cmp dword [fence_pa], 0x1234abcd
+    je .ready
+    pause
+    loop .posted
+    jmp fail
+.ready:
+%endif
+%ifdef POSTED_DENY
+    mov eax, [esi+0x710]    ; order the denied submission before the diagnostic
+%endif
     check [fence_pa], 0x1234abcd
     check [esi+0x710], (end_packet-packet)/4
     mov bl, 'C'
@@ -308,6 +323,9 @@ mapped:
     mov dword [ring_pa + end_packet-packet], 0x15e0>>2
     mov dword [ring_pa + end_packet-packet+4], 0x5678dcba
     mov dword [esi+0x714], (end_packet-packet)/4+2
+%ifdef POSTED
+    mov eax, [esi+0x710]    ; exercise the synchronous read barrier too
+%endif
     check [fence_pa], 0x5678dcba
     check [esi+0x710], (end_packet-packet)/4+2
 %endif
@@ -328,8 +346,22 @@ mapped:
     ; Flip away from the drawn surface, then composite a clipped cursor.
     lea eax, [edi+0x500000]
     mov [esi+0x6110], eax
+%ifdef FULLSCREEN
+    mov dword [esi+0x6104], 0x300002
+%else
     mov dword [esi+0x6104], 0x100002
+%endif
+%ifdef PADDED
+    ; Full-screen switch with padding at the end of each VRAM row.
+    mov dword [esi+0x6134], 800
+    mov dword [esi+0x6138], 600
+    mov dword [esi+0x6120], 832
+    mov dword [esi+0x6080], 1
+    mov dword [edi+0x500000+4*800], 0xffff00ff
+    mov dword [edi+0x500000+4*(832*599+799)], 0xff192aff
+%else
     mov dword [edi+0x500000+4*(1024*767+1023)], 0xff192aff
+%endif
     lea eax, [edi+0x400000]
     mov dword [eax], 0xffff0000
     mov dword [eax+4*(64+1)], 0x80008000

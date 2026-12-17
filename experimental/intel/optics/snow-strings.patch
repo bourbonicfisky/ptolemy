@@ -1,0 +1,57 @@
+--- a/target/i386/tcg/translate.c
++++ b/target/i386/tcg/translate.c
+@@ -1445,4 +1445,17 @@
+         unsigned mode = ot | (fn == gen_movs ? 4 : 0) |
+                         (s->aflag == MO_32 ? 8 : 0);
++        if (s->pt_paths & 4) {
++            /* Each stride is +/- width. An unaligned stream will never
++             * align, so skip the helper and retain TCG's faultable loop. */
++            if (ot != MO_8) {
++                TCGv addr = cpu_regs[R_EDI];
++                if (fn == gen_movs) {
++                    addr = tcg_temp_new();
++                    tcg_gen_or_tl(addr, cpu_regs[R_EDI], cpu_regs[R_ESI]);
++                }
++                tcg_gen_brcondi_tl(TCG_COND_TSTNE, addr, (1u << ot) - 1, small);
++            }
++            mode |= 16;
++        }
+         gen_helper_pt_rep(tcg_env, tcg_constant_i32(mode),
+                           tcg_constant_i32(s->mem_index));
+@@ -3768,5 +3781,5 @@
+         static gsize paths;
+         if (g_once_init_enter(&paths)) {
+-            unsigned enabled = 4;
++            unsigned enabled = 8;
+             if (!g_strcmp0(g_getenv("PT_SNOW_NEON"), "1")) {
+                 enabled |= 1;
+@@ -3775,7 +3788,10 @@
+                 enabled |= 2;
+             }
++            if (!g_strcmp0(g_getenv("PT_SNOW_STRINGS"), "1")) {
++                enabled |= 4;
++            }
+             g_once_init_leave(&paths, enabled);
+         }
+-        dc->pt_paths = paths & 3;
++        dc->pt_paths = paths & 7;
+         memset(dc->pt_values, 0, sizeof(dc->pt_values));
+     }
+--- a/target/i386/tcg/system/misc_helper.c
++++ b/target/i386/tcg/system/misc_helper.c
+@@ -29,4 +29,6 @@
+ #include "hw/i386/apic.h"
+ 
++#include "pt-strings.h"
++
+ /* Operate only on ordinary writable RAM. A failed non-faulting lookup
+  * leaves the next element for the regular translator, including MMIO,
+@@ -46,4 +48,8 @@
+     if (env->df != 1 || !r[R_ECX] ||
+         ((r[R_EDI] | (copy ? r[R_ESI] : 0)) & (width - 1))) {
++        if ((mode & 16) && env->df == -1 && r[R_ECX] &&
++            !((r[R_EDI] | (copy ? r[R_ESI] : 0)) & (width - 1))) {
++            pt_string_reverse(env, mode, mmu);
++        }
+         return;
+     }

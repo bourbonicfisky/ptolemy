@@ -54,23 +54,25 @@ def native(state, code):
 oracle_runs = 0
 
 
-def oracle(state):
+def oracle(state, **options):
     global oracle_runs
     Path('initial.bin').write_bytes(state)
     subprocess.run(['nasm', '-f', 'bin', HERE / 'guest.asm', '-o', 'boot.img'], check=True)
     with open('boot.img', 'ab') as image:
         image.truncate(1024 * 1024)
     oracle_runs += 1
-    return debug_samples(OUTPUT)
+    return debug_samples(OUTPUT, **options)
 
 
-def debug_samples(size):
-    args = ['./qemu', '-L', os.environ['QEMU_DATA'], '-machine', 'q35,accel=tcg',
-            '-cpu', 'core2duo', '-m', '64', '-smp', '1', '-nodefaults',
+def debug_samples(size, *, qemu="./qemu", cpu="core2duo", stderr=None, trace_pc=None):
+    args = [qemu, '-L', os.environ['QEMU_DATA'], '-machine', 'q35,accel=tcg',
+            '-cpu', cpu, '-m', '64', '-smp', '1', '-nodefaults',
             '-display', 'none', '-nic', 'none', '-no-reboot',
             '-drive', 'if=ide,format=raw,file=boot.img,readonly=off,snapshot=on',
             '-device', 'isa-debug-exit,iobase=0xf4,iosize=1', '-debugcon', 'stdio']
-    with subprocess.Popen(args, stdout=subprocess.PIPE, bufsize=0) as guest:
+    if trace_pc is not None:
+        args += ['-d', 'exec', '-dfilter', f'{trace_pc:#x}+1']
+    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=stderr, bufsize=0) as guest:
         try:
             stamps = []
             for _ in range(7):
@@ -206,7 +208,9 @@ def check_branches():
 def check_vectors():
     rng = random.Random(1062)
     ops = ['paddb', 'paddw', 'paddd', 'paddq', 'psubb', 'psubw', 'psubd', 'psubq',
-           'pxor', 'por', 'pand', 'pshufb']
+           'pxor', 'por', 'pand', 'pshufb', 'pavgb', 'pavgw', 'punpcklbw',
+           'punpcklwd', 'punpckldq', 'punpcklqdq', 'punpckhbw', 'punpckhwd',
+           'punpckhdq', 'punpckhqdq']
     for op in ops:
         code = assemble([f'{op} xmm2, xmm1'])
         state = struct.pack('<6Q', *SEED) + rng.randbytes(48)
@@ -233,7 +237,7 @@ def check_vectors():
         code = assemble([op])
         if subprocess.run(['./jit'], input=pack(SEED) + code, timeout=2).returncode != 2:
             raise RuntimeError(f'unsupported vector operand accepted: {op}')
-    print('PASS: 31 vector comparisons against QEMU and 3 rejections', flush=True)
+    print('PASS: 41 vector comparisons against QEMU and 3 rejections', flush=True)
 
 
 def check_memory():

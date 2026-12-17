@@ -55,6 +55,10 @@ int optics_frontend_cpu_grant(PtRadeon *, uint64_t offset, int write);
 /* Test hook: every device write-back into guest RAM (physical address, LE dword value), in program order. */
 typedef void (*OpticsWritebackHook)(void *, uint64_t pa, uint32_t value);
 void optics_frontend_set_writeback_hook(OpticsWritebackHook, void *);
+/* Export a completed native snapshot without transferring VRAM ownership.
+ * 1 written, 2 unchanged, -1 pending, 0 use the ordinary pixel path. */
+int optics_frontend_export(PtRadeon *, unsigned, unsigned, void *,
+                           int (*)(void *, void *, unsigned, unsigned));
 /* Test hook: copy of the scanout active rows (the bytes a FRAME record hashes). Returns bytes written. */
 size_t optics_frontend_scanout(PtRadeon *, uint8_t *out, size_t capacity, uint32_t *width, uint32_t *height,
                                uint32_t *bpp, uint32_t *line);

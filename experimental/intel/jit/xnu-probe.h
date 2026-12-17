@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#pragma once
+#include "xnu-pointer.h"
+#ifdef PT_XNU_PROFILE
+#include "../../../src/optics/frontend.h"
+#endif
+
+static bool xnu_check_audio;
+
+// A disposable FAT16 disk on port 1. No host files are writable by the guest.
+// 16,384 sectors, 1 reserved, two 64-sector FATs, 512 directory entries.
+static uint8_t *probe_volume(const char *path)
+{
+    uint8_t *d=calloc(16384,512);
+    if (!d) return NULL;
+    FILE *file=fopen(path,"rb");
+    if (!file) { free(d); return NULL; }
+    uint32_t size=fread(d+161*512,1,1<<20,file);
+    bool ok=size && !ferror(file) && feof(file);
+    fclose(file);
+    if (!ok) { free(d); return NULL; }
+    static const uint8_t boot[]={
+        0xeb,0x3c,0x90,'P','T','O','L','E','M','Y',' ',
+        0,2,1,1,0,2,0,2,0,64,0xf8,64,0,32,0,64,0,
+        0,0,0,0,0,0,0,0,128,0,41,0x50,0x54,0x47,0x50
+    };
+    memcpy(d,boot,sizeof boot);
+    memcpy(d+43,"PTGPU      FAT16   ",19);
+    d[510]=85; d[511]=170;
+    uint16_t *fat=(uint16_t *)(d+512);
+    fat[0]=0xfff8; fat[1]=0xffff;
+    unsigned clusters=(size+511)/512;
+    for (unsigned i=0;i<clusters;i++) fat[2+i]=i+1==clusters ? 0xffff : 3+i;
+    memcpy(d+65*512,fat,64*512);
+    uint8_t *dir=d+129*512;
+    memcpy(dir,d+43,11);
+    dir[11]=8;
+    memcpy(dir+32,"TEST       ",11);
+    dir[43]=32;
+    dir[58]=2;
+    memcpy(dir+60,&size,4);
+    return d;
+}
+
+// Drive only the emulated keyboard. Finder Go > Utilities, select Terminal,
+// then launch the disposable guest probe. Space actions by guest time.
+typedef struct {
+    uint64_t next;
+    unsigned at, stage, click, baseline;
+    bool shutdown, submitted, halo, timedemo;
+    uint32_t pid;
+    uint64_t deadline;
+#ifdef PT_XNU_PROFILE
+    unsigned measure_seconds;
+    uint64_t start_ns, next_ns, frames, draws, steps, blocks;
+    uint64_t start_ticks, flips, copies, targets, vblank_reads, vblank_acks, waits;
+#endif
+} Probe;
+
+// With stock wallpaper, the Apple menu covers this dark patch in the
+// upper left. Wait for a visible transition in each direction.
+static int probe_menu(Probe *p,SnowBoard *b,uint64_t ticks,uint8_t *frame)
+{
+    if (!snow_scan(&b->gpu,frame)) return 2;
+    unsigned light=0;
+    for (unsigned y=40;y<200;y+=4) for (unsigned x=32;x<192;x+=4) {
+        uint8_t *pixel=frame+4*(y*XNU_FB_WIDTH+x);
+        light+=pixel[0]>160 && pixel[1]>160 && pixel[2]>160;
+    }
+    p->next=ticks+100000000;
+    bool open=p->click==2;
+    if (open ? light<950 : light>350) {
+        if (ticks<p->deadline) return 0;
+        printf("FAIL Apple menu transition %u bright samples=%u\n",p->click,light);
+        return 2;
+    }
+    printf("Apple menu %s bright samples=%u\n",open ? "open" : "closed",light);
+    if (p->click==3) {
+        puts("PASS guest tablet Apple menu open and close");
+        p->click=0;
+        return 0;
+    }
+    PtHid *tablet=b->hid+PT_HID_TABLET;
+    int x=xnu_tablet_axis(27.0/XNU_FB_WIDTH), y=xnu_tablet_axis(10.0/XNU_FB_HEIGHT);
+    pt_hid_pointer(tablet,0,x,y,0);
+    pt_hid_pointer(tablet,1,x,y,0);
+    pt_hid_pointer(tablet,0,x,y,0);
+    p->click++;
+    p->deadline=ticks+20000000000ull;
+    return 0;
+}
+
+// The installed Universal build opens a centered settings sheet. Require
+// the 1600x900 fixture and visible controls before sending guest clicks.
+static int probe_timedemo(Probe *p, SnowBoard *b, uint64_t ticks, const uint8_t *frame)
+{
+    if (p->stage==2) {
+        printf("Halo observation complete, audio frames=%u nonzero=%u\n",
+               b->audio.samples,b->audio.audible);
+        return 1;
+    }
+    if (XNU_FB_WIDTH!=1600 || XNU_FB_HEIGHT!=900) return 2;
+    const uint8_t *ok=frame+4*(615*1600+955);
+    const uint8_t *box=frame+4*(411*1600+610);
+    if (ok[0]<205 || ok[0]<ok[2]+35 || (!p->stage && box[2]<215) ||
+        (p->stage && box[2]>=215)) {
+        puts("Timedemo settings controls not confirmed");
+        return 2;
+    }
+    PtHid *tablet=b->hid+PT_HID_TABLET;
+    int x=xnu_tablet_axis((p->stage ? 974.0 : 611.0)/1600);
+    int y=xnu_tablet_axis((p->stage ? 615.0 : 408.0)/900);
+    pt_hid_pointer(tablet,0,x,y,0);
+    pt_hid_pointer(tablet,1,x,y,0);
+    pt_hid_pointer(tablet,0,x,y,0);
+    puts(p->stage ? "Confirmed Run Time Demo, clicking OK" : "Selecting Run Time Demo");
+    p->baseline=b->audio.audible;
+    p->deadline=ticks+(p->stage ? 30000000000ull : 4000000000ull);
+    p->stage++;
+    return 0;
+}
+
+#ifdef PT_XNU_PROFILE
+// Measure all frontend publications, including intervals that the streaming
+// heuristic omits. The synchronous board owns the counters on this thread.
+static int probe_window(Probe *p, SnowBoard *b, uint64_t ticks, uint8_t *frame,
+                        uint64_t steps, X86DBT *dbt)
+{
+    if (b->gpu.scan_width!=800 || b->gpu.scan_height!=600 ||
+        b->audio.audible-p->baseline<44100 || halo_pid!=p->pid) {
+        puts("FAIL Halo measurement requires fullscreen and audio");
+        return 2;
+    }
+    uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (now<p->next_ns) return 0;
+    OpticsFrontendStats gpu={0};
+    optics_frontend_stats(b->gpu.card,&gpu);
+    X86DBTStats cpu=x86_dbt_stats(dbt);
+    if (!p->next_ns) {
+        p->frames=gpu.frames;
+        p->draws=gpu.draws;
+        p->steps=steps;
+        p->blocks=cpu.blocks;
+        p->start_ns=now;
+        p->start_ticks=ticks;
+        p->flips=gpu.flips;
+        p->copies=gpu.screen_copies;
+        p->targets=gpu.target_changes;
+        p->vblank_reads=gpu.vblank_reads;
+        p->vblank_acks=gpu.vblank_acks;
+        p->waits=gpu.wait_untils;
+    }
+    uint64_t elapsed=now-p->start_ns;
+    printf("halo-window us=%" PRIu64 " frames=%" PRIu64 " draws=%" PRIu64
+           " steps=%" PRIu64 " blocks=%" PRIu64 "\n",
+           elapsed/1000,gpu.frames-p->frames,gpu.draws-p->draws,
+           steps-p->steps,cpu.blocks-p->blocks);
+    // Guest ticks can jump ahead during idle. Keep host time independent.
+    printf("halo-clock us=%" PRIu64 " ticks=%" PRIu64 " flips=%" PRIu64
+           " copies=%" PRIu64 " targets=%" PRIu64 " reads=%" PRIu64
+           " acks=%" PRIu64 " waits=%" PRIu64 "\n",
+           elapsed/1000,ticks-p->start_ticks,gpu.flips-p->flips,gpu.screen_copies-p->copies,
+           gpu.target_changes-p->targets,gpu.vblank_reads-p->vblank_reads,
+           gpu.vblank_acks-p->vblank_acks,gpu.wait_untils-p->waits);
+    p->next_ns=p->start_ns+(elapsed/1000000000ull+1)*1000000000ull;
+    if (elapsed<p->measure_seconds*1000000000ull) return 0;
+    if (gpu.frames==p->frames || gpu.draws==p->draws) {
+        puts("FAIL Halo window has no rendering activity");
+        return 2;
+    }
+    return probe_timedemo(p,b,ticks,frame);
+}
+#endif
+
+static int probe_tick(Probe *p,SnowBoard *b,uint64_t ticks,uint8_t *frame,
+                      uint64_t steps,X86DBT *dbt)
+{
+#ifndef PT_XNU_PROFILE
+    (void)steps;
+    (void)dbt;
+#endif
+    static const char start[]="U..terminalO....../volumes/ptgpu/test\n";
+    // Only the emulated keyboard receives this sequence. Replace the shell
+    // so Terminal has no running child to prompt about during logout.
+    static const char stop[]="..exec osascript -e 'tell application \"finder\" to shut down'\n";
+    // Finder Go > Applications, type-select the installed game, then Open.
+    static const char launch[]="A....halo..O";
+    unsigned seen=p->halo ? 0 : b->sata.bus.gpu_stage;
+    if (xnu_check_audio) {
+        if (seen&128) { puts("FAIL guest afplay"); return 2; }
+        if ((seen&2) && !p->stage) {
+            p->stage=1;
+            p->baseline=b->audio.audible;
+        }
+        if (seen&4) {
+            if (p->stage!=1 || b->audio.audible-p->baseline<100) {
+                puts("FAIL missing nonzero PCM during playback");
+                return 2;
+            }
+            puts("PASS guest afplay and nonzero USB PCM");
+            return 1;
+        }
+        seen=0;
+    }
+    for (unsigned stage=p->stage+1; stage<=8; ++stage) {
+        if (!(seen & (1u<<stage))) continue;
+        static const char *const names[]={"idle","started","Quartz Extreme","accelerated CGL",
+            "OpenGL red readback","Core Image cyan readback","guest GPU complete","failure","Quartz Extreme off"};
+        printf("Guest GPU %u %s\n",stage,names[stage]);
+        if (stage!=p->stage+1 || stage>6) return 2;
+        p->stage=stage;
+        if (stage==6) {
+            if (!p->shutdown) return 1;
+            p->at=0;
+        }
+    }
+    const char *sequence=p->stage==6 ? stop : start;
+    if (p->halo) {
+        sequence=launch;
+        if (!sequence[p->at]) {
+            if (!p->pid && halo_pid) {
+                p->pid=halo_pid;
+                p->deadline=ticks+20000000000ull;
+                printf("Guest process Halo pid=%u\n",p->pid);
+            }
+            if (p->pid && halo_pid!=p->pid) {
+                puts("Halo exited during startup");
+                return 2;
+            }
+            if (p->timedemo && p->stage==2) {
+                bool ready=b->audio.audible-p->baseline>=44100 &&
+                           b->gpu.scan_width==800 && b->gpu.scan_height==600;
+#ifdef PT_XNU_PROFILE
+                if (p->measure_seconds && (ready || p->next_ns || ticks>=p->deadline))
+                    return probe_window(p,b,ticks,frame,steps,dbt);
+#endif
+                if (ready) return probe_timedemo(p,b,ticks,frame);
+            }
+            if (p->pid && ticks>=p->deadline) {
+                if (p->timedemo) return probe_timedemo(p,b,ticks,frame);
+                puts("PASS Halo process remained present during launch observation");
+                return 1;
+            }
+            return 0;
+        }
+    }
+    if (ticks<p->next || !sequence[p->at]) return 0;
+    if (p->click) return probe_menu(p,b,ticks,frame);
+    char c=sequence[p->at++];
+    p->next=ticks+(c=='.' ? 2000000000ull : 150000000ull);
+    if (c=='.') return 0;
+    PtHid *keyboard=b->hid;
+    bool command=c=='A' || c=='U' || c=='O';
+    if (command) pt_hid_key(keyboard,227,1);
+    bool shift=c=='A' || c=='U' || c=='"';
+    if (shift) pt_hid_key(keyboard,225,1);
+    unsigned key=c=='/' ? 56 : c=='\n' ? 40 : (command ? c-'A' : c-'a')+4;
+    if (c==' ') key=44;
+    if (c=='-') key=45;
+    if (c=='\'' || c=='"') key=52;
+    if (c=='\n' && p->stage==6) p->submitted=true;
+    pt_hid_key(keyboard,key,1);
+    pt_hid_key(keyboard,key,0);
+    if (shift) pt_hid_key(keyboard,225,0);
+    if (command) pt_hid_key(keyboard,227,0);
+    return 0;
+}

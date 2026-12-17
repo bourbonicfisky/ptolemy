@@ -17,7 +17,7 @@ static unsigned function_vector(const uint8_t *p, unsigned i, unsigned len,
         i = address(&load, rex, m, p, i, len);
         if (!i)
             return 0;
-        n += memory(&load, pc, out + n);
+        n += memory(&load, pc, out + n, NULL);
     } else if (!rex && op == 0xc6 && (m & 0xc7) == 5) {
         // SHUFPD xmm,[rip+disp32],2 selects the high lane of a trailing
         // aligned literal. Include the literal in the cache identity.
@@ -55,8 +55,8 @@ static unsigned function_vector(const uint8_t *p, unsigned i, unsigned len,
         out[n++] = 0x6ea08c00 | (s << 16) | (d << 5) | d; // PCMPEQD
     } else if (op == 0x54) {
         out[n++] = 0x4e201c00 | (s << 16) | (d << 5) | d; // ANDPD
-    } else if (vector_opcode(op)) {
-        out[n++] = vector_opcode(op) | (s << 16) | (d << 5) | d;
+    } else if (pt_neon_opcode(op)) {
+        out[n++] = pt_neon_opcode(op) | (s << 16) | (d << 5) | d;
     } else {
         return 0;
     }
@@ -305,7 +305,7 @@ static unsigned function_scalar(const uint8_t *p, unsigned i, unsigned len,
             op != 0x33 && op != 0x23 && op != 0x0b)
             return 0;
         if (!local && !frame)
-            n += memory(&load, pc, out+n);
+            n += memory(&load, pc, out+n, NULL);
         if (op == 0x1af) {
             // Only accept IMUL in a chain ending in a flag producer.
             // No branches can observe undefined flags after the multiply.
@@ -427,7 +427,7 @@ static unsigned indirect_operand(const uint8_t *p, unsigned pc, unsigned end,
         i = address(&load, rex, m, p, i, end);
         if (!i)
             return 0;
-        n += memory(&load, pc, out+n);
+        n += memory(&load, pc, out+n, NULL);
     }
     *words = n;
     return i;

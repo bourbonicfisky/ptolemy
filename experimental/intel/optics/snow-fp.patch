@@ -1,0 +1,74 @@
+--- a/target/i386/tcg/emit.c.inc
++++ b/target/i386/tcg/emit.c.inc
+@@ -600,6 +600,30 @@
+         pd = s->vex_l ? pd_ymm : pd_xmm;
+         fn = s->prefix & PREFIX_DATA ? pd : ps;
+     }
++#if defined(__aarch64__) && !defined(__FAST_MATH__)
++    if (s->pt_snow_jit && !(s->prefix & PREFIX_VEX) && !s->vex_l) {
++#define PT_ROUTE(name, label) do {                                      \
++        if (fn == gen_helper_##name) {                                  \
++            static int reported;                                        \
++            if (!qatomic_read(&reported) && !qatomic_xchg(&reported, 1)) { \
++                fprintf(stderr, "pt-jit translated " #label "\n");        \
++            }                                                           \
++            gen_helper_pt_##name(tcg_env, OP_PTR0, OP_PTR1, OP_PTR2);    \
++            return;                                                     \
++        }                                                               \
++    } while (0)
++#define PT_ROUTE_FP(op)             \
++        PT_ROUTE(op##sd, op##sd);   \
++        PT_ROUTE(op##ss, op##ss);   \
++        PT_ROUTE(op##pd_xmm, op##pd); \
++        PT_ROUTE(op##ps_xmm, op##ps)
++        PT_ROUTE_FP(add);
++        PT_ROUTE_FP(sub);
++        PT_ROUTE_FP(mul);
++#undef PT_ROUTE_FP
++#undef PT_ROUTE
++    }
++#endif
+     if (fn) {
+         fn(tcg_env, OP_PTR0, OP_PTR1, OP_PTR2);
+     } else {
+@@ -4754,6 +4778,15 @@
+ {
+     SSEFunc_0_epp fn;
+     fn = s->prefix & PREFIX_DATA ? gen_helper_ucomisd : gen_helper_ucomiss;
++#if defined(__aarch64__) && !defined(__FAST_MATH__)
++    if (s->pt_snow_jit && !(s->prefix & PREFIX_VEX) && fn == gen_helper_ucomisd) {
++        static int reported;
++        if (!qatomic_read(&reported) && !qatomic_xchg(&reported, 1)) {
++            fprintf(stderr, "pt-jit translated ucomisd\n");
++        }
++        fn = gen_helper_pt_ucomisd;
++    }
++#endif
+     fn(tcg_env, OP_PTR1, OP_PTR2);
+     assume_cc_op(s, CC_OP_EFLAGS);
+ }
+--- a/target/i386/tcg/fpu_helper.c
++++ b/target/i386/tcg/fpu_helper.c
+@@ -3318,3 +3318,7 @@
+ 
+ #define SHIFT 2
+ #include "ops_sse.h"
++
++#if defined(__aarch64__) && !defined(__FAST_MATH__)
++#include "pt-sse-fp.h"
++#endif
+--- a/target/i386/tcg/ops_sse_header.h.inc
++++ b/target/i386/tcg/ops_sse_header.h.inc
+@@ -118,6 +118,12 @@
+ DEF_HELPER_4(glue(shufps, SUFFIX), void, Reg, Reg, Reg, int)
+ DEF_HELPER_4(glue(shufpd, SUFFIX), void, Reg, Reg, Reg, int)
+ 
++#if defined(__aarch64__) && !defined(__FAST_MATH__) && SHIFT == 1
++DEF_HELPER_3(pt_ucomisd, void, env, Reg, Reg)
++SSE_HELPER_S4(pt_add)
++SSE_HELPER_S4(pt_sub)
++SSE_HELPER_S4(pt_mul)
++#endif
+ SSE_HELPER_S4(add)
+ SSE_HELPER_S4(sub)
+ SSE_HELPER_S4(mul)

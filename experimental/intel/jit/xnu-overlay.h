@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#pragma once
+// One SQLite transaction per ATA write, including every scatter/gather part.
+// The guest controls page numbers and data only. Never open the base for writing.
+#include <sqlite3.h>
+
+typedef struct {
+    sqlite3 *db;
+    sqlite3_stmt *get, *put;
+    bool active;
+} SnowOverlay;
+
+static bool overlay_sql(SnowOverlay *o,const char *sql)
+{
+    return sqlite3_exec(o->db,sql,NULL,NULL,NULL)==SQLITE_OK;
+}
+
+static bool overlay_checkpoint(SnowOverlay *o)
+{
+    sqlite3_stmt *mode=NULL;
+    bool ok=sqlite3_prepare_v2(o->db,"PRAGMA journal_mode=DELETE",-1,&mode,NULL)==SQLITE_OK &&
+            sqlite3_step(mode)==SQLITE_ROW;
+    const unsigned char *value=ok ? sqlite3_column_text(mode,0) : NULL;
+    ok=value && !sqlite3_stricmp((const char *)value,"delete");
+    return sqlite3_finalize(mode)==SQLITE_OK && ok;
+}
+
+static bool overlay_close(SnowOverlay *o)
+{
+    sqlite3_finalize(o->get);
+    sqlite3_finalize(o->put);
+    // Return to the portable single-file format on an orderly stop.
+    // SQLite alone coordinates recovery and removal of journal files.
+    bool ok=!o->active || overlay_checkpoint(o);
+    if (!ok)
+        fputs("Saved disk checkpoint failed. Keep the SQLite sidecars with the disk.\n",stderr);
+    if (o->db && sqlite3_close(o->db)!=SQLITE_OK) ok=false;
+    *o=(SnowOverlay){0};
+    return ok;
+}
+
+static bool overlay_open(SnowOverlay *o,const char *path,int base)
+{
+    struct stat st, file;
+    if (!path || !*path || o->db || fstat(base,&st)) return false;
+    int fd=open(path,O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK,0600);
+    if (fd<0) return false;
+    bool valid=!fstat(fd,&file) && S_ISREG(file.st_mode) && file.st_nlink==1 &&
+        file.st_uid==geteuid() && !(file.st_mode&077) &&
+        (file.st_dev!=st.st_dev || file.st_ino!=st.st_ino);
+    close(fd);
+    if (!valid) return false;
+    // Preserve the original file length, timestamp and exact QCOW2 header.
+    uint8_t key[104+24];
+    if (pread(base,key,104,0)!=104) return false;
+    uint64_t meta[]={st.st_size,st.st_mtimespec.tv_sec,st.st_mtimespec.tv_nsec};
+    memcpy(key+104,meta,sizeof meta);
+    sqlite3_stmt *identity=NULL;
+    bool fresh=file.st_size==0;
+    bool ok=sqlite3_open_v2(path,&o->db,SQLITE_OPEN_READWRITE|SQLITE_OPEN_NOFOLLOW,NULL)==SQLITE_OK &&
+        sqlite3_db_readonly(o->db,"main")==0 &&
+        overlay_sql(o,"PRAGMA trusted_schema=OFF; PRAGMA locking_mode=EXCLUSIVE;"
+                      "PRAGMA synchronous=FULL; BEGIN EXCLUSIVE") &&
+        (!fresh || overlay_sql(o,"CREATE TABLE base_v1(id INTEGER PRIMARY KEY, fingerprint BLOB NOT NULL);"
+                                "CREATE TABLE pages(id INTEGER PRIMARY KEY, data BLOB NOT NULL)")) &&
+        sqlite3_prepare_v2(o->db,fresh ? "INSERT INTO base_v1 VALUES(1,?)" :
+                    "SELECT 1 FROM base_v1 WHERE id=1 AND fingerprint=?", -1,&identity,NULL)==SQLITE_OK &&
+        sqlite3_bind_blob(identity,1,key,sizeof key,SQLITE_STATIC)==SQLITE_OK &&
+        sqlite3_step(identity)==(fresh ? SQLITE_DONE : SQLITE_ROW);
+    sqlite3_finalize(identity);
+    // Change journal mode only after checking the base fingerprint under
+    // the exclusive lock. Keep FULL sync and one commit per ATA write.
+    // SQLite checkpoints the WAL when the last connection closes. A
+    // crashed session must reopen with its sidecar in the same directory.
+    ok=ok && overlay_sql(o,"COMMIT") &&
+        overlay_sql(o,"PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL") &&
+        sqlite3_prepare_v2(o->db,"SELECT data FROM pages WHERE id=?",-1,&o->get,NULL)==SQLITE_OK &&
+        sqlite3_prepare_v2(o->db,"INSERT OR REPLACE INTO pages VALUES(?,?)",-1,&o->put,NULL)==SQLITE_OK;
+    o->active=ok;
+    if (!ok) overlay_close(o);
+    return ok;
+}

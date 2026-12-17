@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Colour formats other than ARGB8888 in the product Metal executor (COLORFORMAT 3 ARGB1555, 4 RGB565, 9 I8, 13 UV88,
- * 15 ARGB4444), and ARGB8888 with the output selects R, G, B, A (US_OUT_FMT_0 0x39xx, an observed value). A 16x16 target
+ * 15 ARGB4444), and ARGB8888 with RGBA and both explicit and default BGRA output selects. A 16x16 target
  * filled with a byte pattern is imported, its left half drawn with one colour: after the write-back the left half holds
  * that colour packed in the format (I8 from C2, UV88 from C0 and C1 of the default output selects B, G, R, A) and the
  * right half every original byte (decode and encode round-trip). */
@@ -54,10 +54,12 @@ int main(void) {
     assert(x);
     uint8_t rgba[4] = {0x80, 0x40, 0xc0, 0xff};
     assert(!pt_radeon_vram(d, TEX, rgba, 4, 1));
-    static const uint8_t formats[6] = {3, 4, 9, 13, 15, 6};
+    static const struct {
+        uint8_t format, select;
+    } formats[] = {{3, 0}, {4, 0}, {9, 0}, {13, 0}, {15, 0}, {6, 0x39}, {6, 0x1b}, {6, 0}};
     int bad = 0;
-    for (unsigned k = 0; k < 6; k++) {
-        unsigned f = formats[k], bpp = f == 9 ? 1 : f == 6 ? 4 : 2, v = 0;
+    for (unsigned k = 0; k < sizeof formats / sizeof *formats; k++) {
+        unsigned f = formats[k].format, bpp = f == 9 ? 1 : f == 6 ? 4 : 2, v = 0;
         uint8_t want[4];
         if (f == 3)
             v = 1u << 15 | q(0x80, 31) << 10 | q(0x40, 31) << 5 | q(0xc0, 31);
@@ -74,18 +76,19 @@ int main(void) {
             want[1] = 0x40;
         } /* C0 = B, C1 = G */
         if (f == 6) {
-            want[0] = 0x80;
+            int bgra = formats[k].select != 0x39;
+            want[0] = bgra ? 0xc0 : 0x80;
             want[1] = 0x40;
-            want[2] = 0xc0;
+            want[2] = bgra ? 0x80 : 0xc0;
             want[3] = 0xff;
-        } /* selects 0x39: R, G, B, A */
+        }
         static uint8_t before[N * N * 4], after[N * N * 4];
         for (unsigned i = 0; i < sizeof before; i++)
             before[i] = (uint8_t)(i * 37 + k * 11 + 5);
         dr.cb_offset = C0 + 0x10000 * k;
         dr.cb_format = (uint8_t)f;
         dr.cb_bpp = (uint8_t)bpp;
-        dr.cb_select = f == 6 ? 0x39 : 0;
+        dr.cb_select = formats[k].select;
         assert(!pt_radeon_vram(d, dr.cb_offset, before, N * N * bpp, 1));
         const char *why = NULL;
         int rc = m->draw(x, d, &dr, &why);
@@ -108,6 +111,6 @@ int main(void) {
     assert(!bad);
     m->destroy(x, d);
     pt_radeon_close(d);
-    puts("PASS: colour formats ARGB1555, RGB565, I8, UV88, ARGB4444, ARGB8888 with selects R,G,B,A: drawn half packed, other half's bytes kept");
+    puts("PASS: colour formats ARGB1555, RGB565, I8, UV88, ARGB4444, ARGB8888 with RGBA and BGRA selects: drawn half packed, other half's bytes kept");
     return 0;
 }

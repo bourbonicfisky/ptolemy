@@ -1,5 +1,29 @@
 # Intel EFI smoke test
 
+## Installed Snow Leopard platform identity
+
+With the build 87 private emulator and the bundled EFI sources, both
+experimental CPU modes use PTLMY and MacPro as the ACPI OEM identifiers.
+The matching QEMU patch encodes revision 0x00030001 for that pair.
+The loader publishes FSBFrequency, system-id and Model via the Data Hub.
+A synthetic UUID and PT-prefixed serial derive from the resolved disk
+path. A rename or move changes them. No sidecar or guest disk write is
+required. The installed EFI override skips this setup. Installer media
+and the default UTM path keep the original firmware settings.
+
+The legacy entry point on the test firmware fell inside a runtime data
+range reclassified as conventional memory at handoff. The driver checks
+the SMBIOS 2 entry and DMI checksums, copies both the entry and table to
+reserved pages below 4 GiB and recalculates both checksums. Missing or
+invalid firmware entries are left alone.
+
+Use `python3 optics/check-boot.py --desktop --metal --platform LOG` on
+a traced desktop run. The optional platform check requires the Data Hub
+records, AppleSMBIOS registration and no sampled ReportCrash process.
+Confirm in the guest with `sysctl hw.model`, `pmset -g ps` and
+`ioreg -rd1 -c IOPlatformExpertDevice`. Inspect /Library/Logs/CrashReporter
+for new reports because short-lived processes may escape sampling.
+
 Run from experimental/intel on Apple silicon with UTM 10.0.2 QEMU frameworks,
 Clang, lld-link and Python 3.9 or later. UTM_APP can override /Applications/UTM.app.
 
@@ -66,7 +90,14 @@ default remains 1024x768. The other choices are 1280x720, 1280x800,
 the exact requested mode and checks the bottom-right pixel. The boot
 driver falls back to 1024x768 if possible and reports the actual Darwin
 framebuffer. Unset `PT_INSTALLED_EFI` when requesting a resolution so
-the driver is rebuilt. The framebuffer uses software rendering.
+the driver is rebuilt. These are the standard video modes.
+The bundled Metal desktop supports 1024x768, 1280x800, 1600x900 and 1920x1080.
+Intel-98 uses the PPC screen profile to select the largest tested mode
+that fits the available Mac window or full-screen area. **Custom** starts
+full screen at the selected resolution. The launcher saves the display
+profile and custom mode per disk. Control-Command-F toggles full screen.
+Resizing scales the current guest image. Changing the guest mode still
+requires a restart.
 
 ```sh
 PT_RESOLUTION=1920x1080 sh test-efi.sh "/path/to/installer.dmg"
@@ -98,6 +129,12 @@ unless you specifically need outbound access. See the NAT test below for the sco
 PT_NETWORK=isolated PT_NET_TEST=1 PT_OBSERVE_SECONDS=180 sh boot-snow.sh "/path/to/installer.dmg"
 ```
 
+In the launcher, **Network** defaults to **Off**. **Isolated (no Internet)**
+gives the guest a private IPv4 lease. **Shared Internet & LAN (NAT)** lets
+the guest make outbound connections, including to the local network.
+A successful connection does not guarantee that 10.6 Safari can load a
+modern HTTPS site.
+
 The optional test requires a finite observation period and isolated mode.
 A local socket pair connects a private Ethernet peer to a QEMU hub. It
 matches DHCP Discover, Offer, Request and ACK by MAC and transaction ID,
@@ -106,6 +143,24 @@ echo request from 10.0.2.99. Passing requires a reply from the guest with
 the same random payload and a valid ICMP checksum. No packet capture is saved.
 This checks the guest IP stack through the emulated 82545EM. It does not
 exercise DNS, TCP, TLS or the public internet.
+
+### Diagnosing DNS in 10.6
+
+On the retail 10A432 test desktop with shared Ethernet, `dig +short
+example.com` returned addresses and an HTTP connection by IP worked,
+but `curl -I http://example.com` failed to resolve the host. The guest
+logged a configd crash early in boot. Reconnecting Ethernet after Finder
+started did not restore system lookups. Restarting the guest resolver
+restored HTTP 200 and Safari loaded the page. The crash's relationship to
+the DNS failure is still under investigation.
+
+If affected, run this in **Snow Leopard Terminal** after login.
+
+```sh
+sudo killall mDNSResponder
+```
+
+Then try `http://example.com` in Safari. This is a per-boot workaround.
 
 ### NAT regression and guest OpenGL
 
@@ -387,9 +442,125 @@ same rectangle for tablet coordinates. Letterbox margins ignore new
 clicks. QMP selects the absolute tablet when the PS/2 mouse is current.
 The preview forwards mouse motion, left and right clicks, vertical
 scrolling, Home, End, Page Up, Page Down, arrow keys and ANSI
-typing keys including Shift and Backspace. Command, Control and Option
-shortcuts stay on the host. Wait for the language chooser before pressing Return. Without a writable
+typing keys including Shift and Backspace. Command-C, Command-X, Command-V and Command-E are handled by the preview.
+Other Command, Control and Option shortcuts stay on the host. Wait for the language chooser before pressing Return. Without a writable
 target the window closes after 600 seconds of observation by default.
+
+### Installer drops and file exchange
+
+Run `sh boot-snow.sh` without an argument to open the Intel installer
+chooser. Drop one trusted DMG, ISO, CDR or Toast image, or click
+**Choose Installer**. This enables PT_WINDOW automatically and keeps
+the same SMC, firmware, storage and graphics options as the command line.
+The separate PowerPC machine library is unchanged.
+
+### Desktop drops and disk images
+
+In Intel-101 leave **Share text and receive files** checked. In Snow Leopard,
+open **Enable Sharing at Login** on PTCLIP once in a saved session. This
+copies **Ptolemy Clipboard** to the guest user’s ~/Applications, starts
+it and adds it to that account’s Login Items. Remove it in the guest
+under **System Preferences → Accounts → Login Items** to stop automatic
+startup. To run it for one boot, open **Ptolemy Clipboard** on PTCLIP
+directly. The launcher waits up to 90 seconds for the helper on a drop
+and shows instructions and progress in the window title.
+
+Drop files on the guest display to copy them to the guest Desktop.
+In Intel-119 you can also copy files in Finder, press Command-V in the
+guest window, review the selection and confirm the Desktop copy.
+A single disk image still offers insertion. A path copied as plain
+text stays text.
+ZIP files stay intact. Each folder becomes a .tar archive, matching PPC.
+Transfers use a private adapter and work offline. Each file must be
+smaller than 4 GiB. The helper checks SHA-256 before publishing the
+completed file and adds a number to duplicate names. The transfer
+copies data only. Use a disk image to retain resource forks.
+
+For one DMG, ISO, CDR, Toast, IMG or RAW file choose **Insert** for
+read-only media. **Copy File** is available for images under 4 GiB.
+Insertion works without the helper. Intel-105 gives installed snapshots
+a SATA DVD tray for ISO, CDR and Toast images with whole 2048-byte
+sectors. Other images and additional volumes use USB storage.
+Eject the DVD in Finder to reuse the tray. To disconnect the most recent
+volume immediately, eject it in Finder and then press Command-E.
+Up to six inserted disks may remain connected.
+
+Keep network shares connected and images unchanged until ejected. If
+the share reports unsupported byte-range locking, insertion retries once
+with file locking disabled for that read-only image. Lock conflicts,
+permission failures and writable VM disks never use this fallback.
+
+### Full-screen games
+
+The bundled accelerated engine in Intel-100 and later accepts the additional
+32-bit framebuffer layout used during a Snow Leopard full-screen
+OpenGL transition. Intel-102 also handles 800×600 with a padded row
+of 832 pixels and restores the desktop size when the game exits.
+
+In an accelerated Intel-102 guest, wait for the game to change
+resolution. Move the pointer over the game and press Control-Command-G
+to capture relative mouse movement. Control-Command-Escape releases
+the pointer. Losing focus or changing guest resolution releases it too.
+In Intel-119, hold Shift while moving with W, then release Shift without
+releasing W. Movement should continue until W comes up. Check that
+switching windows releases both keys. Fast pointer movements now use
+the full signed 16-bit pipe range. The display follows the current
+guest aspect ratio during a window resize.
+With the pointer free, Control-Command-Escape opens the guest Force
+Quit dialog. Closing a disposable VM still discards its changes.
+
+For Halo Universal, use Pixel + Vertex Shaders and let the intro run.
+Navigate the menu with the arrow keys and keypad Enter. Control-Return
+also sends keypad Enter. With USB audio disabled Halo can stop at the
+Audio MIDI Setup warning. An early exit during a QuickTime intro crashed
+one test run. Intel-104 restores surface detail missing in Intel-103.
+The 800×600 timedemo returned to the 1600×900 desktop. A successful
+timedemo does not establish full campaign or texture accuracy.
+
+See [Game benchmarks](GAME-BENCHMARKS.md) for the Halo, Quake III and
+Doom 3 timedemo settings and optional full-screen capture procedure.
+
+### USB sound
+
+Intel-99 enables USB audio playback by default for installed disks with
+the bundled engine. Accelerated graphics and Optimized CPU modes offer
+**Ptolemy USB Audio** in the guest at 44,100 Hz, 2-channel 16-bit.
+Use Applications → Utilities → Audio MIDI Setup in Snow Leopard to
+check the default output. Allow a few seconds for the device list to load.
+The regular command-line launch needs PT_AUDIO=1 to enable sound.
+
+### Text clipboard
+
+For installed disks the bundled Intel-101 build enables **Share text and
+receive files** by default and remembers audio and sharing choices per
+disk. Start the helper as described under [Desktop drops and disk images](#desktop-drops-and-disk-images).
+
+Command-V sends Mac text in one paste.
+Command-C or Command-X shares selected guest text with the Mac. The
+limit is 1 MiB of UTF-8 text per transfer. Only share with trusted guests.
+
+Guest Copy or Cut keeps subsequent Paste inside the guest until you copy
+on the Mac again. Command-Shift-V always uses the guest clipboard.
+With sharing off, Command-C, X and V stay inside the guest. Control-Command-V
+explicitly types one line of up to 256 printable US keyboard characters.
+A click, keypress or loss of focus cancels typing.
+
+For a command-line test use
+
+```sh
+PT_CLIPBOARD=1 PT_WINDOW=1 PT_OSK_FILE="/path/to/local-file" sh boot-snow.sh
+```
+
+In an installer Terminal you can run `/Volumes/PTCLIP/pt-clip` directly.
+Clipboard sharing attaches a helper disc and an extra Intel Ethernet adapter.
+The adapter at 02:50:54:43:4c:02 uses a private socket pair with no external
+network or host listener. It offers DHCP at 192.0.2.2/30 without a
+gateway. The installer Terminal runs as root and the helper can bring
+up this specific interface there. For installed users, enable DHCP on
+that adapter if the helper reports a missing address. PT_NETWORK still
+controls the regular adapter independently.
+
+### Shutting down
 
 When PT_WINDOW=1 and a writable target is attached, there is no observation
 cutoff after RTCLOCK unless PT_OBSERVE_SECONDS is explicitly set. The window
@@ -417,7 +588,41 @@ become disk1s3. Identify devices by capacity and model before formatting.
 Passing an installer path always boots the DVD. Use a window for installation
 work. Headless tests still stop at their deadline.
 
+## Open Snow Leopard in Ptolemy
+
+Choose **Machine → Open Snow Leopard…** and select the original installed
+QCOW2 or a retail installer image. Choose an external workspace and your
+local AppleSMC file if prompted. The installer preview is temporary.
+
+For installed disks Intel-101 defaults to **Keep changes between boots**
+and remembers the choice per disk. The original stays read-only. A folder
+such as `Snow-Desktop-02.ptolemy-save` in the workspace holds changes.
+The launcher normally uses the disk’s parent folder. Hover over the session
+menu to see the save path. Always select the original QCOW2 to resume.
+
+Use **Apple → Shut Down** in Snow Leopard before closing Ptolemy or
+backing up both the original disk and its save together. Powering off
+during writes risks damage. Keep the original in place and unchanged.
+The save depends on it. **Temporary • start from original** leaves the
+save untouched and discards that session’s changes on exit.
+
+USB playback and isolated Ethernet are optional. The experimental X1600
+option uses a private emulator executable selected by the user or supplied
+in PT_OPTICS_QEMU. It enables Metal, MWAIT and the JIT. Build 75 uses strict rendering
+on installed snapshots. Earlier private binaries may stall at the first
+unsupported Setup Assistant draw.
+See [the installed graphics test](optics/README.md#installed-snow-leopard-test)
+for limitations. UTM firmware, Python 3.9+, Swift, Clang and lld-link
+are required locally. The bundle includes no AppleSMC key or guest media.
+
 ## Boot an installed disk
+
+The command below writes directly to the guest disk. Set `PT_SNAPSHOT=1`
+to discard changes at exit. Set both `PT_SNAPSHOT=1 PT_SAVE_CHANGES=1`
+to keep changes separately under the workspace root with a read-only
+original. Use the same workspace root and original path to resume.
+Use `PT_AUDIO=1` for USB playback on a CoreAudio build. Networking
+and playback default off on the command line.
 
 After a clean guest restart, wait for QEMU to exit. Keep a backup of the
 offline image. To boot without the DVD, use an existing target only.

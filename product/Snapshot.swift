@@ -140,6 +140,18 @@ func productSnapshot(_ directory: String) throws {
             ui.stage.show(pane(leopard, running: false))
             ui.setPrimary("Start Leopard", showsWindow: false)
             try write("6-leopard-stopped")
+            let snow = RowModel(guest: nil, name: "Snow Leopard", system: "Snow-Desktop-01.qcow2", state: "Stopped", snow: true)
+            ui.sidebar.set([row(ready, "Stopped"), row(leopard, "Stopped"), snow], selected: 2)
+            #if SNOW_LEGACY
+            let snowDetails = (snow.system, "Changes are discarded at shutdown. Drop another .qcow2 here to switch disks.")
+            #else
+            let snowDetails = (NativeSnow.specs, NativeSnow.note)
+            #endif
+            ui.stage.show(StageModel(guest: .leopard, status: "Ready", name: snow.name, system: "Mac OS X 10.6",
+                                     specs: snowDetails.0, note: snowDetails.1,
+                                     primary: "Start Snow Leopard", snow: true))
+            ui.setPrimary("Start Snow Leopard", showsWindow: false)
+            try write("6-snow-leopard")
             var installing = tiger
             installing.name = "Tiger (new)"
             ui.sidebar.set([row(ready, "Stopped"), row(installing, "Installing: step 1 of 3")], selected: 1)

@@ -1,0 +1,139 @@
+--- a/target/i386/tcg/emit.c.inc
++++ b/target/i386/tcg/emit.c.inc
+@@ -538,6 +538,10 @@
+     }
+ }
+ 
++#if defined(__aarch64__) && !defined(__FAST_MATH__)
++#include "pt-region.h"
++#endif
++
+ /*
+  * 00 = v*ps Vps, Hps, Wpd
+  * 66 = v*pd Vpd, Hpd, Wps
+@@ -602,24 +606,27 @@
+     }
+ #if defined(__aarch64__) && !defined(__FAST_MATH__)
+     if (s->pt_snow_jit && !(s->prefix & PREFIX_VEX) && !s->vex_l) {
+-#define PT_ROUTE(name, label) do {                                      \
++#define PT_ROUTE(name, label, code) do {                                      \
+         if (fn == gen_helper_##name) {                                  \
+             static int reported;                                        \
+             if (!qatomic_read(&reported) && !qatomic_xchg(&reported, 1)) { \
+                 fprintf(stderr, "pt-jit translated " #label "\n");        \
+             }                                                           \
+-            gen_helper_pt_##name(tcg_env, OP_PTR0, OP_PTR1, OP_PTR2);    \
++            if (!(code) || !(s->pt_paths & 8) ||                        \
++                !pt_emit_scalar(s, decode, code, fn)) {                  \
++                gen_helper_pt_##name(tcg_env, OP_PTR0, OP_PTR1, OP_PTR2);\
++            }    \
+             return;                                                     \
+         }                                                               \
+     } while (0)
+-#define PT_ROUTE_FP(op)             \
+-        PT_ROUTE(op##sd, op##sd);   \
+-        PT_ROUTE(op##ss, op##ss);   \
+-        PT_ROUTE(op##pd_xmm, op##pd); \
+-        PT_ROUTE(op##ps_xmm, op##ps)
+-        PT_ROUTE_FP(add);
+-        PT_ROUTE_FP(sub);
+-        PT_ROUTE_FP(mul);
++#define PT_ROUTE_FP(op, byte)                                      \
++        PT_ROUTE(op##sd, op##sd, byte);                            \
++        PT_ROUTE(op##ss, op##ss, 0);                               \
++        PT_ROUTE(op##pd_xmm, op##pd, 0);                            \
++        PT_ROUTE(op##ps_xmm, op##ps, 0)
++        PT_ROUTE_FP(add, 0x58);
++        PT_ROUTE_FP(sub, 0x5c);
++        PT_ROUTE_FP(mul, 0x59);
+ #undef PT_ROUTE_FP
+ #undef PT_ROUTE
+     }
+--- a/target/i386/tcg/fpu_helper.c
++++ b/target/i386/tcg/fpu_helper.c
+@@ -3321,4 +3321,5 @@
+ 
+ #if defined(__aarch64__) && !defined(__FAST_MATH__)
+ #include "pt-sse-fp.h"
++#include "pt-region-audit.h"
+ #endif
+--- a/target/i386/tcg/ops_sse_header.h.inc
++++ b/target/i386/tcg/ops_sse_header.h.inc
+@@ -119,6 +119,8 @@
+ DEF_HELPER_4(glue(shufpd, SUFFIX), void, Reg, Reg, Reg, int)
+ 
+ #if defined(__aarch64__) && !defined(__FAST_MATH__) && SHIFT == 1
++DEF_HELPER_4(pt_region_before, void, env, Reg, Reg, i32)
++DEF_HELPER_1(pt_region_after, void, Reg)
+ DEF_HELPER_3(pt_ucomisd, void, env, Reg, Reg)
+ /* The private arithmetic helpers only touch their vector operands and
+  * sse_status, including on softfloat fallback. Neither is a TCG global.
+--- a/target/i386/tcg/translate.c
++++ b/target/i386/tcg/translate.c
+@@ -3780,7 +3780,7 @@
+     if (dc->pt_snow_jit) {
+         static gsize paths;
+         if (g_once_init_enter(&paths)) {
+-            unsigned enabled = 8;
++            unsigned enabled = 32;
+             if (!g_strcmp0(g_getenv("PT_SNOW_NEON"), "1")) {
+                 enabled |= 1;
+             }
+@@ -3790,9 +3790,15 @@
+             if (!g_strcmp0(g_getenv("PT_SNOW_STRINGS"), "1")) {
+                 enabled |= 4;
+             }
++            if (!g_strcmp0(g_getenv("PT_SNOW_INLINE_SD"), "1")) {
++                enabled |= 8;
++                if (!g_strcmp0(g_getenv("PT_SNOW_AUDIT"), "1")) {
++                    enabled |= 16;
++                }
++            }
+             g_once_init_leave(&paths, enabled);
+         }
+-        dc->pt_paths = paths & 7;
++        dc->pt_paths = paths & 31;
+         memset(dc->pt_values, 0, sizeof(dc->pt_values));
+     }
+     dc->cs_base = dc->base.tb->cs_base;
+--- a/tcg/aarch64/tcg-target.c.inc
++++ b/tcg/aarch64/tcg-target.c.inc
+@@ -12,6 +12,7 @@
+ 
+ #include "qemu/bitops.h"
+ #include "tcg/pt-neon.h"
++#include "tcg/pt-scalar.h"
+ 
+ /* Used for function call generation. */
+ #define TCG_REG_CALL_STACK              TCG_REG_SP
+@@ -2734,6 +2735,12 @@
+         for (unsigned i = 0; i < n; i++) {
+             tcg_out32(s, words[i]);
+         }
++        break;
++    }
++    case INDEX_op_aa64_pt_sd_vec: {
++        uint32_t word = pt_scalar_word(args[3], a0 & 31, a1 & 31, a2 & 31);
++        g_assert(type == TCG_TYPE_V64 && word);
++        tcg_out32(s, word);
+         break;
+     }
+     case INDEX_op_aa64_pt_xmm_vec: {
+@@ -3134,6 +3141,7 @@
+     case INDEX_op_shlv_vec:
+     case INDEX_op_shrv_vec:
+     case INDEX_op_sarv_vec:
++    case INDEX_op_aa64_pt_sd_vec:
+     case INDEX_op_aa64_pt_xmm_vec:
+     case INDEX_op_aa64_sshl_vec:
+         return C_O1_I2(w, w, w);
+--- a/tcg/aarch64/tcg-target-opc.h.inc
++++ b/tcg/aarch64/tcg-target-opc.h.inc
+@@ -12,6 +12,7 @@
+  */
+ 
+ DEF(aa64_sshl_vec, 1, 2, 0, TCG_OPF_VECTOR)
++DEF(aa64_pt_sd_vec, 1, 2, 1, TCG_OPF_VECTOR)
+ DEF(aa64_pt_xmm_vec, 1, 2, 1, TCG_OPF_VECTOR)
+ DEF(aa64_pt_mask_vec, 1, 1, 1, TCG_OPF_VECTOR)
+ DEF(aa64_sli_vec, 1, 2, 1, TCG_OPF_VECTOR)

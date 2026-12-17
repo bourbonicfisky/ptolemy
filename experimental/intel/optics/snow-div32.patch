@@ -1,0 +1,37 @@
+--- a/target/i386/tcg/emit.c.inc
++++ b/target/i386/tcg/emit.c.inc
+@@ -2094,24 +2094,28 @@
+     MemOp ot = decode->op[1].ot;
+ 
+ #ifdef TARGET_X86_64
+-    /* A zero high half and nonzero divisor guarantee the quotient fits.
+-     * Preserve QEMU's exception path for all other dividends. */
+-    if (s->pt_snow_div && (ot == MO_32 || ot == MO_64)) {
++    /* DIV r/m32 consumes all of EDX:EAX. Its quotient fits in EAX
++     * exactly when EDX < divisor, which also excludes division by zero.
++     * Snapshot both operands before changing either result register.
++     * Keep the wider DIVQ experiment behind its separate CPU property. */
++    if ((ot == MO_32 && (s->pt_snow_jit || s->pt_snow_div)) ||
++        (ot == MO_64 && s->pt_snow_div)) {
+         TCGLabel *slow = gen_new_label(), *done = gen_new_label();
+         TCGv num = tcg_temp_new(), den = tcg_temp_new();
+         TCGv q = tcg_temp_new(), hi = tcg_temp_new(), prod = tcg_temp_new();
+ 
+         if (ot == MO_32) {
+-            tcg_gen_ext32u_tl(num, cpu_regs[R_EAX]);
+             tcg_gen_ext32u_tl(den, s->T0);
+             tcg_gen_ext32u_tl(hi, cpu_regs[R_EDX]);
++            tcg_gen_brcond_tl(TCG_COND_GEU, hi, den, slow);
++            tcg_gen_concat32_i64(num, cpu_regs[R_EAX], hi);
+         } else {
+             tcg_gen_mov_tl(num, cpu_regs[R_EAX]);
+             tcg_gen_mov_tl(den, s->T0);
+             tcg_gen_mov_tl(hi, cpu_regs[R_EDX]);
++            tcg_gen_brcondi_tl(TCG_COND_NE, hi, 0, slow);
++            tcg_gen_brcondi_tl(TCG_COND_EQ, den, 0, slow);
+         }
+-        tcg_gen_brcondi_tl(TCG_COND_NE, hi, 0, slow);
+-        tcg_gen_brcondi_tl(TCG_COND_EQ, den, 0, slow);
+         tcg_gen_divu_i64(q, num, den);
+         tcg_gen_mul_tl(prod, q, den);
+         tcg_gen_sub_tl(cpu_regs[R_EDX], num, prod);

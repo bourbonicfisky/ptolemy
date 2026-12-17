@@ -1,0 +1,179 @@
+--- a/target/i386/cpu.h
++++ b/target/i386/cpu.h
+@@ -2173,6 +2173,7 @@
+     bool check_cpuid;
+     bool enforce_cpuid;
+     bool pt_snow_idle;
++    bool pt_snow_div;
+     bool pt_snow_jit;
+     /*
+      * Force features to be enabled even if the host doesn't support them.
+--- a/target/i386/cpu.c
++++ b/target/i386/cpu.c
+@@ -8843,6 +8843,7 @@
+ 
+     DEFINE_PROP_BOOL("check", X86CPU, check_cpuid, true),
+     DEFINE_PROP_BOOL("enforce", X86CPU, enforce_cpuid, false),
++    DEFINE_PROP_BOOL("pt-snow-div", X86CPU, pt_snow_div, false),
+     DEFINE_PROP_BOOL("pt-snow-jit", X86CPU, pt_snow_jit, false),
+     DEFINE_PROP_BOOL("pt-snow-idle", X86CPU, pt_snow_idle, false),
+     DEFINE_PROP_BOOL("x-force-features", X86CPU, force_features, false),
+--- a/target/i386/helper.h
++++ b/target/i386/helper.h
+@@ -93,6 +93,7 @@
+ DEF_HELPER_FLAGS_2(flush_page, TCG_CALL_NO_RWG, void, env, tl)
+ DEF_HELPER_FLAGS_1(hlt, TCG_CALL_NO_WG, noreturn, env)
+ DEF_HELPER_FLAGS_2(monitor, TCG_CALL_NO_WG, void, env, tl)
++DEF_HELPER_3(pt_rep, void, env, i32, i32)
+ DEF_HELPER_FLAGS_2(mwait, TCG_CALL_NO_WG, noreturn, env, int)
+ DEF_HELPER_1(rdmsr, void, env)
+ DEF_HELPER_1(wrmsr, void, env)
+--- a/target/i386/tcg/system/misc_helper.c
++++ b/target/i386/tcg/system/misc_helper.c
+@@ -27,6 +27,64 @@
+ #include "tcg/helper-tcg.h"
+ #include "hw/i386/apic.h"
+ 
++/* Operate only on ordinary writable RAM. A failed non-faulting lookup
++ * leaves the next element for the regular translator, including MMIO,
++ * watchpoints, clean/code pages and page faults. */
++void helper_pt_rep(CPUX86State *env, uint32_t mode, uint32_t mmu)
++{
++    unsigned shift = mode & 3;
++    unsigned width = 1u << shift;
++    bool copy = mode & 4;
++    target_ulong *r = env->regs;
++    /* Keep the final iteration and REP_MAX interrupt boundary in TCG. */
++    unsigned left = (r[R_ECX] - 1) & 65535;
++
++    if (env->df != 1 || !r[R_ECX] ||
++        ((r[R_EDI] | (copy ? r[R_ESI] : 0)) & (width - 1))) {
++        return;
++    }
++    while (left >= 16) {
++        unsigned count = MIN(left, (4096 - (r[R_EDI] & 4095)) >> shift);
++        void *src = NULL;
++        void *dst;
++
++        if (copy) {
++            count = MIN(count, (4096 - (r[R_ESI] & 4095)) >> shift);
++            src = tlb_vaddr_to_host(env, r[R_ESI], MMU_DATA_LOAD, mmu);
++            if (!src) {
++                return;
++            }
++        }
++        dst = tlb_vaddr_to_host(env, r[R_EDI], MMU_DATA_STORE, mmu);
++        if (!dst) {
++            return;
++        }
++        /* One acquire/release pair per element preserves forward overlap
++         * (including physical aliases) and aligned access atomicity. */
++#define PT_ELEMENTS(T) do { \
++    T *d = dst, *s = src; \
++    T fill = r[R_EAX]; \
++    for (unsigned i = 0; i < count; ++i) { \
++        T v = copy ? qatomic_load_acquire(&s[i]) : fill; \
++        qatomic_store_release(&d[i], v); \
++    } \
++} while (0)
++        switch (width) {
++        case 1: PT_ELEMENTS(uint8_t); break;
++        case 2: PT_ELEMENTS(uint16_t); break;
++        case 4: PT_ELEMENTS(uint32_t); break;
++        case 8: PT_ELEMENTS(uint64_t); break;
++        }
++#undef PT_ELEMENTS
++        if (copy) {
++            r[R_ESI] += count << shift;
++        }
++        r[R_EDI] += count << shift;
++        r[R_ECX] -= count;
++        left -= count;
++    }
++}
++
+ void helper_outb(CPUX86State *env, uint32_t port, uint32_t data)
+ {
+     address_space_stb(&address_space_io, port, data,
+--- a/target/i386/tcg/translate.c
++++ b/target/i386/tcg/translate.c
+@@ -83,6 +83,7 @@
+ 
+ typedef struct DisasContext {
+     DisasContextBase base;
++    bool pt_snow_div;
+     bool pt_snow_jit;
+ 
+     target_ulong pc;       /* pc = eip + cs_base */
+@@ -1406,6 +1407,19 @@
+         /* gen_prepare_eflags_z never changes cc_op.  */
+ 	assert(!s->cc_op_dirty);
+     }
++
++    /* Leave non-flat, instrumented and single-step strings to QEMU. */
++#if defined(TARGET_X86_64) && !defined(CONFIG_PLUGIN)
++    if (s->pt_snow_jit && can_loop && CODE64(s) && s->aflag == MO_64 &&
++        s->override < 0 && (fn == gen_movs || fn == gen_stos)) {
++        TCGLabel *small = gen_new_label();
++        tcg_gen_brcondi_tl(TCG_COND_LTU, cpu_regs[R_ECX], 17, small);
++        gen_helper_pt_rep(tcg_env, tcg_constant_i32(ot | (fn == gen_movs ? 4 : 0)),
++                          tcg_constant_i32(s->mem_index));
++        tcg_gen_mov_tl(cx_next, cpu_regs[R_ECX]);
++        gen_set_label(small);
++    }
++#endif
+ 
+     if (can_loop) {
+         tcg_gen_subi_tl(cx_next, cx_next, 1);
+@@ -3716,6 +3730,7 @@
+     int cpl = (flags >> HF_CPL_SHIFT) & 3;
+     int iopl = (flags >> IOPL_SHIFT) & 3;
+ 
++    dc->pt_snow_div = env_archcpu(env)->pt_snow_div;
+     dc->pt_snow_jit = env_archcpu(env)->pt_snow_jit;
+     dc->cs_base = dc->base.tb->cs_base;
+     dc->pc_save = dc->base.pc_next;
+--- a/target/i386/tcg/emit.c.inc
++++ b/target/i386/tcg/emit.c.inc
+@@ -2043,6 +2043,41 @@
+ {
+     MemOp ot = decode->op[1].ot;
+ 
++#ifdef TARGET_X86_64
++    /* A zero high half and nonzero divisor guarantee the quotient fits.
++     * Preserve QEMU's exception path for all other dividends. */
++    if (s->pt_snow_div && (ot == MO_32 || ot == MO_64)) {
++        TCGLabel *slow = gen_new_label(), *done = gen_new_label();
++        TCGv num = tcg_temp_new(), den = tcg_temp_new();
++        TCGv q = tcg_temp_new(), hi = tcg_temp_new(), prod = tcg_temp_new();
++
++        if (ot == MO_32) {
++            tcg_gen_ext32u_tl(num, cpu_regs[R_EAX]);
++            tcg_gen_ext32u_tl(den, s->T0);
++            tcg_gen_ext32u_tl(hi, cpu_regs[R_EDX]);
++        } else {
++            tcg_gen_mov_tl(num, cpu_regs[R_EAX]);
++            tcg_gen_mov_tl(den, s->T0);
++            tcg_gen_mov_tl(hi, cpu_regs[R_EDX]);
++        }
++        tcg_gen_brcondi_tl(TCG_COND_NE, hi, 0, slow);
++        tcg_gen_brcondi_tl(TCG_COND_EQ, den, 0, slow);
++        tcg_gen_divu_i64(q, num, den);
++        tcg_gen_mul_tl(prod, q, den);
++        tcg_gen_sub_tl(cpu_regs[R_EDX], num, prod);
++        tcg_gen_mov_tl(cpu_regs[R_EAX], q);
++        tcg_gen_br(done);
++        gen_set_label(slow);
++        if (ot == MO_32) {
++            gen_helper_divl_EAX(tcg_env, s->T0);
++        } else {
++            gen_helper_divq_EAX(tcg_env, s->T0);
++        }
++        gen_set_label(done);
++        return;
++    }
++#endif
++
+     switch(ot) {
+     case MO_8:
+         gen_helper_divb_AL(tcg_env, s->T0);

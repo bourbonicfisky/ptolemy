@@ -106,7 +106,9 @@ initial: incbin "initial.bin"
 times 510-($-$$) db 0
 dw 0xaa55
 %ifdef HANDOFF
-%ifdef DYNAMIC
+%ifdef MANDELBROT
+; No dynamic code required.
+%elifdef DYNAMIC
 ; The caller sees only the resident entry addresses and lengths.
 functions:
 %assign slot 0
@@ -175,11 +177,15 @@ routine_end:
     jmp resume
 %endif
 times 1024-($-$$) db 0
+%ifdef MANDELBROT
+%include "mandelbrot.asm"
+%else
 handoff_entry:
 %ifdef TIMED
 %include "timed.asm"
 %else
 %include "handoff.asm"
+%endif
 %endif
 times 1536-($-$$) db 0
 %ifdef DISPATCH

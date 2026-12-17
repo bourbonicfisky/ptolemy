@@ -9,9 +9,18 @@ mode=$2
 obj="$out.objects"
 mkdir "$obj"
 flags="-O2 -Wall -Wextra -Werror -Iinclude -I$p -I$p/foundation"
+frontend="$p/frontend.c"
+state="$p/r300_state.c"
+main=experimental/intel/optics/host.c
+if [ "$mode" = packets ]; then
+    # This white-box test includes the frontend and shader state directly.
+    frontend=
+    state=
+    main=experimental/intel/optics/test-r500-packets.c
+fi
 set -- src/platform.c \
-    "$p"/frontend.c "$p"/io.c "$p"/guard.c "$p"/address.c "$p"/timeline.c "$p"/diagnostics.c \
-    "$p"/draw.c "$p"/r200.c "$p"/r100.c "$p"/ring.c "$p"/command_stream.c "$p"/r300_state.c \
+    $frontend "$p"/io.c "$p"/guard.c "$p"/address.c "$p"/timeline.c "$p"/diagnostics.c \
+    "$p"/draw.c "$p"/r200.c "$p"/r100.c "$p"/ring.c "$p"/command_stream.c $state \
     "$p"/pixel.c "$p"/foundation/pm4.c "$p"/foundation/shader_decode.c "$p"/foundation/shader_eval.c \
     "$p"/gui2d.c
 if [ "$mode" = metal ] || [ "$mode" = pci ]; then
@@ -24,6 +33,7 @@ if [ "$mode" = metal ] || [ "$mode" = pci ]; then
     set -- "$@" "$p"/foundation/msaa.c "$p"/foundation/resolve.c \
         "$p"/foundation/shader_msl.c
     if [ "$mode" = pci ]; then
+        clang -fobjc-arc $flags -c experimental/intel/optics/scan-metal.m -o "$obj/scan-metal.o"
         for unit in "$@" experimental/intel/optics/pci-core.c tests/optics-draw-reference.c; do
             clang -std=c11 -D_DARWIN_C_SOURCE $flags -c "$unit" -o "$obj/$(basename "$unit").o"
         done
@@ -34,4 +44,4 @@ if [ "$mode" = metal ] || [ "$mode" = pci ]; then
 else
     set -- "$@" tests/optics-draw-reference.c
 fi
-clang -std=c11 -D_DARWIN_C_SOURCE $flags experimental/intel/optics/host.c "$@" -o "$out"
+clang -std=c11 -D_DARWIN_C_SOURCE $flags "$main" "$@" -o "$out"

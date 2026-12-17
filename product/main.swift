@@ -1,6 +1,21 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import Foundation
 
+#if !SNOW_LEGACY
+if CommandLine.arguments.dropFirst().first == "--check-native-desktop" {
+    do {
+        guard let disk = NativeSnow.disk else { throw InstallError("Choose a native Snow Leopard disk first.") }
+        let viewer = try NativeSnow.process(disk: disk, folder: NativeSnow.media, key: NativeSnow.smc, check: true)
+        try viewer.run()
+        viewer.waitUntilExit()
+        exit(viewer.terminationStatus)
+    } catch {
+        fputs("Native boot failed: \(error)\n", stderr)
+        exit(1)
+    }
+}
+#endif
+
 if CommandLine.arguments.contains("--self-test") {
     do { try productSelfTest() } catch {
         fputs("Product check failed: \(error)\n", stderr)

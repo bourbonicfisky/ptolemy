@@ -9,7 +9,11 @@ import select
 import subprocess
 import sys
 import time
+import tempfile
 import scanout
+import base64
+from snow_clip import Clipboard
+from snow_drop import Drops
 from guest_web import vm_proxy
 from network import NetworkTest, network_args
 from vm_storage import require_nonboot, target_args
@@ -23,7 +27,7 @@ ROOTVNODE = 0xffffff8000687910
 PE_STATE = 0xffffff8000698b80
 ALLPROC = 0xffffff80006955b0
 PROC_NAME = 0x2bc  # _proc_name in the same x86_64 kernel
-STARTUP_TASKS = {b'WindowServer', b'LCA', b'fontd', b'ReportCrash', b'Mac OS X Install'}
+STARTUP_TASKS = {b'Finder', b'Dock', b'Terminal', b'WindowServer', b'LCA', b'fontd', b'ReportCrash', b'Mac OS X Install'}
 
 
 def sample_cpu(pid, elapsed):
@@ -33,6 +37,40 @@ def sample_cpu(pid, elapsed):
                             capture_output=True, text=True)
     if result.returncode == 0 and result.stdout.strip():
         print('CPU_SAMPLE', round(elapsed, 2), result.stdout.strip(), flush=True)
+
+
+class GameDiskProbe:
+    """Developer capture only. Keep aggregate counters, never disk paths."""
+    fields = ('rd_bytes', 'rd_operations', 'rd_total_time_ns',
+              'wr_bytes', 'wr_operations', 'wr_total_time_ns',
+              'flush_operations', 'flush_total_time_ns')
+
+    def __init__(self, folder):
+        self.folder = folder
+        self.next_poll = 0
+        self.start = None
+
+    def poll(self, monitor, now):
+        if now < self.next_poll:
+            return
+        self.next_poll = now + .25
+        try:
+            if (self.folder / 'end.log').exists():
+                self.next_poll = float('inf')
+                return
+            if self.start is None:
+                tab = self.folder / 'scanout.tsv'
+                if not tab.exists() or not tab.stat().st_size:
+                    return
+                self.start = now
+            blocks = monitor.command('query-blockstats')
+            totals = [sum(d['stats'][key] for d in blocks) for key in self.fields]
+            with (self.folder / 'disk.tsv').open('a') as out:
+                print(round((now - self.start) * 1000), *totals, sep='\t', file=out)
+        except (OSError, ValueError, KeyError, TypeError):
+            # Optional diagnostics should never abort an interactive boot.
+            self.next_poll = float('inf')
+            print('Game disk counters unavailable', file=sys.stderr)
 
 
 def start_guest(args, descriptors=()):
@@ -110,10 +148,13 @@ class Monitor:
         return sorted(names)
 
 
-KEYS = set(b"""ret tab spc esc left right up down home end pgup pgdn backspace delete
+KEYS = set(b"""ret kp_enter tab spc esc left right up down home end pgup pgdn backspace delete
     equal minus bracket_right bracket_left apostrophe semicolon backslash
     comma slash dot grave_accent""".split())
 KEYS.update(bytes([c]) for c in b'abcdefghijklmnopqrstuvwxyz0123456789')
+
+
+PRINTABLE = KEYS - set(b'ret kp_enter tab esc left right up down home end pgup pgdn backspace delete'.split())
 
 
 def select_tablet(monitor):
@@ -129,8 +170,21 @@ def select_tablet(monitor):
 
 def send_input(monitor, line):
     fields = line.split()
-    if fields[:1] == [b'key']:
-        if (len(fields) == 2 or (len(fields) == 3 and fields[1] == b'shift')) and fields[-1] in KEYS:
+    if fields == [b'force-quit-dialog']:
+        monitor.command('send-key', keys=[dict(type='qcode', data=k) for k in ('meta_l', 'alt', 'esc')])
+    elif len(fields) == 2 and fields[0] in (b'press', b'release') and (fields[1] in KEYS or fields[1] == b'shift'):
+        key = dict(type='qcode', data=fields[1].decode())
+        monitor.command('input-send-event', events=[
+            dict(type='key', data=dict(key=key, down=fields[0] == b'press'))])
+    elif fields[:1] == [b'type']:
+        # Timed paste messages carry one printable physical key at a time.
+        if (len(fields) == 2 or (len(fields) == 3 and fields[1] == b'shift')) and fields[-1] in PRINTABLE:
+            monitor.command('send-key', keys=[dict(type='qcode', data=k.decode()) for k in fields[1:]],
+                            **{'hold-time': 40})
+    elif fields[:1] == [b'key']:
+        modified = len(fields) == 3 and (fields[1] == b'shift' or
+            (fields[1] == b'meta_l' and fields[2] in (b'c', b'v', b'x')))
+        if (len(fields) == 2 or modified) and fields[-1] in KEYS:
             monitor.command('send-key', keys=[dict(type='qcode', data=k.decode()) for k in fields[1:]])
     elif len(fields) == 3 and fields[0] in (b'move', b'down', b'up', b'rightdown', b'rightup', b'wheelup', b'wheeldown'):
         if not all(v.isdigit() and len(v) <= 5 and int(v) <= 32767 for v in fields[1:]):
@@ -152,26 +206,102 @@ def screen_options():
     return {'device': 'rv530'} if os.environ.get('PT_RV_BOOT') == '1' else {}
 
 
+def notification_pipe(stack):
+    # Pixel ownership stays in the shared slot. The pipe only signals that
+    # the guest has published it, and neither process may wait on the other.
+    r, w = os.pipe()
+    ready = stack.enter_context(os.fdopen(r, 'rb', buffering=0))
+    notify = stack.enter_context(os.fdopen(w, 'wb', buffering=0))
+    os.set_blocking(r, False)
+    os.set_blocking(w, False)
+    return ready, notify
+
+
+def attach_scanout(args, stream, cursor=False):
+    # Only bundled X1600 builds implement this private transport.
+    slot = next(i for i, arg in enumerate(args) if arg.startswith('pt-optics-x1600-trace,'))
+    resolution = os.environ.get('PT_RESOLUTION') or '1024x768'
+    if resolution not in ('1024x768', '1280x800', '1600x900', '1920x1080'):
+        raise ValueError('Unsupported Optics panel size')
+    width, height = map(int, resolution.split('x'))
+    stream.truncate(4096 + width * height * 4 + (64 * 64 * 4 if cursor else 0))
+    args[slot] += f',frame-fd={stream.fileno()}'
+
+
+def coalesced(lines):
+    # Never coalesce across a button, wheel, key or clipboard operation.
+    for i, line in enumerate(lines):
+        if line.startswith(b'move ') and i + 1 < len(lines) and lines[i + 1].startswith(b'move '):
+            continue
+        yield line
+
+
 class Display:
-    def __init__(self, work):
+    def __init__(self, work, clip, scan=None, pointer=None, ready=None):
+        self.clip = clip
+        self.drops = Drops(work, self.notify, clip)
         self.stage = work / 'update.ppm'
         self.frame = work / 'preview.ppm'
         self.pending = b''
-        self.proc = subprocess.Popen([work / 'display', self.frame], stdout=subprocess.PIPE)
+        self.scan = scan
+        self.next_tablet_check = 0
+        self.next_frame = 0
+        command = [work / 'display', self.frame]
+        if scan:
+            command.append(str(scan.fileno()))
+        if pointer:
+            command.append(str(pointer.fileno()))
+        if ready:
+            command.append(str(ready.fileno()))
+        self.proc = subprocess.Popen(command, stdout=subprocess.PIPE,
+                                     pass_fds=tuple(f.fileno() for f in (scan, pointer, ready) if f))
         os.set_blocking(self.proc.stdout.fileno(), False)
 
+    def notify(self, op, data):
+        if isinstance(data, bytes):
+            data = data.decode('utf-8', errors='replace')
+        path = self.frame.parent / 'exchange.json'
+        tmp = path.with_suffix('.tmp')
+        tmp.write_text(json.dumps([op, data]))
+        tmp.replace(path)
+
     def update(self, monitor):
-        if self.proc.poll() is not None:
+        self.drops.poll(monitor)
+        status = self.proc.poll()
+        if status is not None:
+            if status == 0 and os.environ.get('PT_LAUNCHER') == '1':
+                raise SystemExit(0)
             raise SystemExit('Preview closed before observation finished')
-        self.pending += self.proc.stdout.read(65536) or b''
+        # Drain large base64 paste events without waiting one frame per read.
+        while len(self.pending) < 2*1024*1024:
+            chunk = self.proc.stdout.read(65536)
+            if not chunk:
+                break
+            self.pending += chunk
         *lines, self.pending = self.pending.split(b'\n')
-        if any(not line.startswith(b'key ') for line in lines):
-            select_tablet(monitor)
-        for i, line in enumerate(lines):
-            # Coalesce motion, but preserve the order of button and key events.
-            if line.startswith(b'move ') and i + 1 < len(lines) and lines[i+1].startswith(b'move '):
-                continue
-            send_input(monitor, line)
+        if len(self.pending) >= 2*1024*1024:
+            self.pending = b''
+            self.notify('error', 'Display message too large')
+        now = time.monotonic()
+        if now >= self.next_tablet_check and any(
+                line.startswith((b'move ', b'down ', b'up ', b'right', b'wheel')) for line in lines):
+            self.next_tablet_check = now + (2 if select_tablet(monitor) else 0.1)
+        for line in coalesced(lines):
+            if line.startswith((b'drop ', b'insert ')):
+                op, payload = line.split(b' ', 1)
+                self.drops.submit([Path(p) for p in json.loads(payload)], insert=op == b'insert')
+            elif line == b'disconnect':
+                self.drops.disconnect(monitor)
+            elif self.clip and line.startswith(b'paste '):
+                token, data = line[6:].split(b' ', 1)
+                self.clip.request('paste', base64.b64decode(data), token)
+            elif self.clip and line in (b'copy', b'cut'):
+                self.clip.request(line.decode())
+            else:
+                send_input(monitor, line)
+        if self.scan or (self.clip and self.clip.pending_op) or now < self.next_frame:
+            return
+        self.next_frame = now + 1 / 20
         if not (self.frame.parent / 'offset').exists() and not self.frame.exists():
             monitor.command('screendump', filename=str(self.stage.absolute()), **screen_options())
             self.stage.replace(self.frame)
@@ -184,6 +314,7 @@ class Display:
             self.proc.kill()
             self.proc.wait()
         self.proc.stdout.close()
+        self.drops.close()
 
 
 def hardware_report(log, framebuffer):
@@ -209,7 +340,8 @@ def hardware_report(log, framebuffer):
 def observation_seconds(preview):
     value = os.environ.get('PT_OBSERVE_SECONDS')
     if value is None:
-        if preview and (os.environ.get('PT_TARGET') or os.environ.get('PT_NEW_DISK_GIB')):
+        if preview and (os.environ.get('PT_TARGET') or os.environ.get('PT_NEW_DISK_GIB')
+                        or os.environ.get('PT_LAUNCHER') == '1'):
             return None
         return 600 if preview else 90
     if not value.isdecimal() or not 3 <= int(value) <= 600:
@@ -229,6 +361,29 @@ def monitor_closed(guest, duration):
         raise SystemExit('Guest exited before timed observation finished')
 
 
+def shell_countdown(log):
+    # Only advance the first two ticks of the bundled OVMF shell. A partial
+    # prompt or later output must never cause a keystroke in boot.efi or macOS.
+    if len(log) > 8192 or 'UEFI Interactive Shell' not in log:
+        return False
+    plain = re.sub(r'\x1b\[[0-9;=]*[A-Za-z]', '', log)
+    return re.search(r'Press ESC in [54] seconds to skip startup\.nsh or any other key to continue\.\Z',
+                     plain) is not None
+
+
+def shell_input(stack, args, serial):
+    # Firmware listens to the serial console before macOS activates USB HID.
+    slot = args.index('-serial')
+    if args[slot + 1] != f'file:{serial}':
+        raise ValueError('Expected the private serial log')
+    rx, tx = os.pipe()
+    reader = stack.enter_context(os.fdopen(rx, 'rb', buffering=0))
+    writer = stack.enter_context(os.fdopen(tx, 'wb', buffering=0))
+    args[slot:slot + 2] = ['-chardev', f'file,id=ptboot,path={serial},input-path=/dev/fd/{rx}',
+                           '-serial', 'chardev:ptboot']
+    return reader, writer
+
+
 def main(args):
     work = require_nonboot(Path(args[0]).parent)
     serial = work / 'serial'
@@ -244,6 +399,8 @@ def main(args):
     if screenshot and Path(screenshot).exists():
         raise SystemExit("PT_SCREENSHOT must name a new file")
     preview = os.environ.get('PT_WINDOW') == '1'
+    advance_shell = (preview and os.environ.get('PT_SNOW_QUIET') == '1'
+                     and os.environ.get('PT_SNAPSHOT') == '1' and bool(os.environ.get('PT_TARGET')))
     duration = observation_seconds(preview)
     if duration is None:
         print('Interactive target session. Shut down the guest before closing the window.', flush=True)
@@ -252,6 +409,10 @@ def main(args):
     next_sample = 0
     display = None
     next_probe = 0
+    disk_probe = None
+    if (preview and os.environ.get('PT_GAME_MODE') and os.environ.get('PT_GAME_OUTPUT')
+            and os.environ.get('PT_LAUNCHER', '0') == '0' and os.environ.get('PT_GAME_DISK') == '1'):
+        disk_probe = GameDiskProbe(Path(os.environ['PT_GAME_OUTPUT']))
     direct = scanout.configure(args, work)
     verified = False
     net_test = os.environ.get('PT_NET_TEST') == '1'
@@ -264,12 +425,54 @@ def main(args):
         devices = network_args(peer.child if peer else None)
         stack.enter_context(vm_proxy())
         descriptors = (peer.child.fileno(),) if peer else ()
-        guest = stack.enter_context(start_guest(args + devices + target_args(work), descriptors))
+        clip = None
+        if preview and os.environ.get('PT_CLIPBOARD') == '1':
+            def deliver(op, data):
+                if op == 'marked':
+                    send_input(monitor, b'key meta_l c' if data == 'copy' else b'key meta_l x')
+                else:
+                    display.notify(op, data)
+            clip = Clipboard(deliver)
+            stack.callback(clip.close)
+            devices += clip.args()
+            descriptors += (clip.child.fileno(),)
+        scan = pointer = reader = ready = notify = None
+        if preview and os.environ.get('PT_SHARED_SCANOUT') == '1' and screen_options():
+            scan = stack.enter_context(tempfile.TemporaryFile(dir=work))
+            attach_scanout(args, scan, cursor=os.environ.get('PT_NATIVE_CURSOR') == '1')
+            descriptors += (scan.fileno(),)
+            if os.environ.get('PT_DIRECT_POINTER') == '1':
+                read_fd, write_fd = os.pipe()
+                reader = stack.enter_context(os.fdopen(read_fd, 'rb', buffering=0))
+                pointer = stack.enter_context(os.fdopen(write_fd, 'wb', buffering=0))
+                os.set_blocking(read_fd, False)
+                slot = next(i for i, arg in enumerate(args) if arg.startswith('pt-optics-x1600-trace,'))
+                args[slot] += f',pointer-fd={read_fd}'
+                descriptors += (read_fd,)
+                if os.environ.get('PT_FRAME_NOTIFY') == '1':
+                    ready, notify = notification_pipe(stack)
+                    args[slot] += f',notify-fd={notify.fileno()}'
+                    descriptors += (notify.fileno(),)
+        if advance_shell:
+            shell_reader, shell_writer = shell_input(stack, args, serial)
+            descriptors += (shell_reader.fileno(),)
+        try:
+            drives = target_args(work, stack)
+        except (SystemExit, OSError, subprocess.CalledProcessError) as exc:
+            if os.environ.get('PT_LAUNCHER') != '1' or os.environ.get('PT_SAVE_CHANGES') != '1':
+                raise
+            print(exc, file=sys.stderr)
+            raise SystemExit(73)
+        guest = stack.enter_context(start_guest(args + devices + drives, descriptors))
+        if advance_shell:
+            shell_reader.close()
         cpu_start = time.monotonic()
         next_cpu = cpu_start if os.environ.get('PT_CPU_SAMPLE') == '1' else None
         try:
             if peer:
                 peer.child.close()
+            if clip:
+                clip.child.close()
             monitor = Monitor(guest)
             if os.environ.get('PT_TRACE_X1600') == '1':
                 cards = [d for bus in monitor.command('query-pci') for d in bus['devices']
@@ -278,14 +481,38 @@ def main(args):
                     raise RuntimeError('Expected one X1600 diagnostic device')
                 print('Diagnostic X1600 at PCI slot', cards[0]['slot'], flush=True)
             if preview:
-                display = Display(work)
+                display = Display(work, clip, scan, pointer, ready)
+                if ready:
+                    ready.close()
+                    notify.close()
+                if pointer:
+                    reader.close()
+                    pointer.close()
+                    next_tablet = 0
             deadline = time.monotonic() + 90
             started = None
             while time.monotonic() < deadline:
                 if display and guest.poll() is None:
+                    if disk_probe is not None:
+                        disk_probe.poll(monitor, time.monotonic())
+                    if clip:
+                        # Wait for successive chunks without capturing a frame per packet.
+                        until = time.monotonic() + 0.025
+                        clip.poll()
+                        while clip.pending_op and time.monotonic() < until:
+                            if not select.select([clip.socket], [], [], 0.005)[0]:
+                                break
+                            clip.poll()
+                    if pointer and time.monotonic() >= next_tablet:
+                        next_tablet = time.monotonic() + (2 if select_tablet(monitor) else 0.25)
                     display.update(monitor)
                     if time.monotonic() < next_probe:
-                        time.sleep(0.03 if verified else 0.2)
+                        if not (clip and clip.pending_op):
+                            # Wake immediately for input, independently of the presentation clock.
+                            wake = [display.proc.stdout]
+                            if clip and clip.transfer:
+                                wake.append(clip.socket)
+                            select.select(wake, [], [], 0.016)
                         continue
                     next_probe = time.monotonic() + (1 if started else 0.25)
                 if peer:
@@ -297,6 +524,21 @@ def main(args):
                 log = read(serial)
                 if guest.poll() is not None or 'echo %lasterror%' in log or 'panic(cpu' in log:
                     break
+                if advance_shell:
+                    if started is not None or time.monotonic() - cpu_start > 10 or BANNER in log:
+                        advance_shell = False
+                    elif shell_countdown(log):
+                        advance_shell = False
+                        with suppress(BrokenPipeError):
+                            shell_writer.write(b' ')
+                            print('Requested immediate EFI startup.', flush=True)
+                    if not advance_shell:
+                        shell_writer.close()
+                if display and duration is None and not direct:
+                    # The diagnostic process walk can issue 256 synchronous QMP requests.
+                    # Interactive sessions need only shutdown/panic detection after boot.
+                    if started is not None:
+                        continue
                 if '[RTCLOCK]' in log and BANNER in log:
                     if started is None:
                         started = time.monotonic()
@@ -359,6 +601,8 @@ def main(args):
             log = read(serial)
             hardware_report(log, framebuffer)
             print(re.sub(r'\x1b\[[0-9;=]*[A-Za-z]', '', log))
+    if os.environ.get('PT_INTERACTION_TEST') == '1' and read(work / 'interaction.ok') != '32':
+        raise SystemExit("Apple menu probe did not finish all 32 transitions")
     if 'panic(cpu' in log or 'echo %lasterror%' in log or guest.returncode not in (0, -15, -9):
         raise SystemExit("Boot failure or guest panic")
     if peer:

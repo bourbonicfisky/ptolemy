@@ -113,6 +113,22 @@ packet:
     dd 50.0, 50.0, 0.0, 1.0, 1.5, 0.5, 0.0, 1.0
     dd 62.0, 50.0, 0.0, 1.0, 2.5, 0.5, 0.0, 1.0
     dd 50.0, 61.0, 0.0, 1.0, 1.5, 0.5, 0.0, 1.0
+%ifdef FINDER_MAD
+    ; The Snow Leopard single-sample fade at half intensity.
+    reg 0x4250, 0x10001
+    reg 0x4254, 0x3f000000
+    reg 0x4254, 0
+    reg 0x4254, 0
+    reg 0x4254, 0
+    reg 0x4250, 0
+    dd (11<<16)|(1<<15)|(0x4254>>2)
+    dd 0x7807, 0x0e400000, 0xe4000400, 0, 0, 0
+    dd 0x78105, 0x10040400, 0x10040000, 0x2a20, 0xac000, 0x18220000
+    dd 0xc0183500, 4|(3<<4)|(3<<16)
+    dd 35.0, 50.0, 0.0, 1.0, 1.5, 0.5, 0.0, 1.0
+    dd 47.0, 50.0, 0.0, 1.0, 2.5, 0.5, 0.0, 1.0
+    dd 35.0, 61.0, 0.0, 1.0, 1.5, 0.5, 0.0, 1.0
+%endif
     ; Projected X8 mask. (3,1,0,2) selects (1.5,0.5) after division.
     ; Two independent interpolators feed colour and texture coordinates.
     reg 0x20b4, 12

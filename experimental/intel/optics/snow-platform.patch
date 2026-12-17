@@ -1,0 +1,14 @@
+--- a/hw/acpi/aml-build.c
++++ b/hw/acpi/aml-build.c
+@@ -1726,7 +1726,10 @@
+     build_append_padded_str(array, desc->oem_id, 6, '\0'); /* OEMID */
+     /* OEM Table ID */
+     build_append_padded_str(array, desc->oem_table_id, 8, '\0');
+-    build_append_int_noprefix(array, 1, 4); /* OEM Revision */
++    /* Snow Leopard derives the model suffix from the OEM revision. */
++    bool snow = g_strcmp0(desc->oem_id, "PTLMY") == 0 &&
++                g_strcmp0(desc->oem_table_id, "MacPro") == 0;
++    build_append_int_noprefix(array, snow ? 0x00030001 : 1, 4);
+     g_array_append_vals(array, ACPI_BUILD_APPNAME8, 4); /* Creator ID */
+     build_append_int_noprefix(array, 1, 4); /* Creator Revision */
+ }

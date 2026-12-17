@@ -23,6 +23,19 @@ static inline unsigned counter_reg(const uint8_t *p, size_t len) {
     return leaf_exit(p, len) && p[len-4] == 0xce ? 6 : 1;
 }
 
+typedef struct {
+    uint8_t offset_plus_one; // zero outside a translated memory instruction
+    uint8_t mov_length;      // zero unless an interpreter exit is safe
+    uint8_t linked_flags;    // first iteration inherits W11/W16/X17
+} HVFFault;
+
+#ifdef PT_HVF_TEST
+// Both output arrays must hold MAX_WORDS entries. Only for hvf-pages.c.
+size_t translate_hvf(const uint8_t *, size_t, uint32_t *, HVFFault *);
+// A register arithmetic prefix followed by a counted loop at split.
+size_t translate_hvf_pair(const uint8_t *, size_t, unsigned split, uint32_t *, HVFFault *);
+#endif
+
 enum { ENTRY_LOADS = 4 };
 size_t translate(const uint8_t *, size_t, uint32_t *, size_t);
 

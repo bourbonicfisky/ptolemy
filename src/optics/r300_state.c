@@ -2,6 +2,7 @@
  * Register facts: AMD R3xx reference, Mesa r300_reg.h and Linux radeon_reg.h.
  * Register shadow and shader upload frontend. Not a complete PCI/2D/VAP/RS device. */
 #include "r300_state.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 enum {
@@ -99,11 +100,13 @@ OpticsStateResult optics_r500_write(OpticsR300State *s, uint32_t a, uint32_t v) 
     if (s->constant_port)
         s->constants[w] = v;
     else {
-        if (!(w % 6))
-            s->written[w / 6] = 0;
-        s->code[w / 6][w % 6] = v;
-        s->written[w / 6]++;
-        s->us_generation = ++generations;
+        unsigned slot = w / 6, lane = w % 6;
+        s->code[slot][lane] = v;
+        s->written[slot] = lane + 1;
+        /* Invalidate when an instruction becomes incomplete and when it
+         * can be decoded again. Intermediate words are never executable. */
+        if (!lane || lane == 5)
+            s->us_generation = ++generations;
     }
     s->vector_word++;
     return OPTICS_STATE_OK;
@@ -223,6 +226,8 @@ static OpticsStateResult r500_filter(const OpticsR300State *s, unsigned first, u
     return OPTICS_STATE_OK;
 }
 
+#include "r500_lower.h"
+
 /* Lower straight-line single-target MAD with a zero addend and an
  * optional 2D LD or projected lookup to the shared shader decoder. */
 static OpticsStateResult r500_program(const OpticsR300State *s, OpticsR300Program *out) {
@@ -230,13 +235,52 @@ static OpticsStateResult r500_program(const OpticsR300State *s, OpticsR300Progra
     unsigned first = addr & 65535, end = addr >> 16;
     if (end >= 512 || first > end || s->reg[0x4638 / 4])
         return OPTICS_STATE_UNSUPPORTED;
-    if (end - first > 1)
-        return r500_filter(s, first, end, out);
+    /* A projected lookup can route sampled alpha to a single channel.
+     * Keep its raw operands even for a single TEX + OUT pair. */
+    int projected = (s->code[first][0] & 3) == 3 &&
+                    (s->code[first][1] & ~0x06030000u) == 0x00c00000u;
+    // A full pixel-coordinate load followed by MAD with a live addend
+    // cannot use the compact multiply-only lowering below.
+    int single_mad = end == first + 1 && (s->code[first][0] & ~4u) == 0x7803 &&
+                     (s->code[first][1] & ~0x06000000u) == 0x08400000 &&
+                     (s->code[end][0] & ~0x180004u) == 0x78101 &&
+                     !(s->code[end][4] & 15) && !(s->code[end][5] & 15) &&
+                     s->code[end][5] != 0x20490000;
+    if (end - first > 1 || (end > first && projected) || single_mad) {
+        OpticsStateResult result = OPTICS_STATE_UNSUPPORTED;
+        if (!projected && !single_mad)
+            result = (s->code[first][0] & 3) == 3 ? r500_multi(s, first, end, out)
+                                                  : r500_filter(s, first, end, out);
+        if (result != OPTICS_STATE_UNSUPPORTED || end - first >= 64)
+            return result;
+        /* Preserve the original operands when the older banks cannot
+         * express a multi-tap program. Validate routing at decode. */
+        unsigned reads = 0;
+        for (unsigned i = first; i <= end; i++) {
+            if (s->written[i] != 6)
+                return OPTICS_STATE_UNKNOWN;
+            if ((s->code[i][0] & 3) == 3) {
+                unsigned mask = (s->code[i][0] >> 11) & 15;
+                unsigned unit = (s->code[i][1] >> 16) & 15;
+                int unscaled = (s->code[i][1] >> 27) & 1;
+                if (!mask || (unscaled && mask != 15 && !((mask == 7 || mask == 8) && unit)))
+                    return result;
+                reads++;
+            }
+        }
+        if (reads < 2 && !projected && !single_mad)
+            return result;
+        out->words[0] = PT_R2_R500_US;
+        out->words[1] = out->words[2] = 0;
+        out->count = 3 + 6 * (end - first + 1);
+        memcpy(out->words + 3, s->code + first, (out->count - 3) * sizeof(uint32_t));
+        return OPTICS_STATE_OK;
+    }
     if (s->written[first] != 6 || s->written[end] != 6)
         return OPTICS_STATE_UNKNOWN;
     const uint32_t *alu = s->code[end];
     /* RGB and alpha each have independent address and selector banks.
-     * Support identity RGB/alpha or literal one per multiplicand. */
+     * Support identity RGB/alpha or literal RGB zero/one per multiplicand. */
     if ((alu[0] & ~0x180004u) != 0x78101 || alu[3] >> 26 || (alu[4] & 0xfc000fff) ||
         alu[5] != 0x20490000)
         return OPTICS_STATE_UNSUPPORTED;
@@ -247,8 +291,8 @@ static OpticsStateResult r500_program(const OpticsR300State *s, OpticsR300Progra
     for (unsigned i = 0; i < 2; i++) {
         unsigned rgb = (alu[3] >> (13 * i)) & 8191;
         unsigned alpha = (alu[4] >> (12 + 7 * i)) & 127;
-        if ((rgb >> 2) == 0x1b6)
-            ri |= 21 << (7 * i);
+        if ((rgb >> 2) == 0x1b6 || (rgb >> 2) == 0x124)
+            ri |= ((rgb >> 2) == 0x124 ? 20 : 21) << (7 * i);
         else {
             int r = r500_source(alu[1] >> (10 * (rgb & 3)));
             if ((rgb >> 2) != 0x88 || (rgb & 3) == 3 || r < 0)
@@ -388,6 +432,32 @@ OpticsStateResult optics_r300_packet(OpticsR300State *s, const PtR2Pm4Packet *p,
     }
     return OPTICS_STATE_OK;
 }
+/* RV530 can bind sixteen sparse streams anywhere in a 32-slot register
+ * file. Pack both the streams and PVS source words with the same rank.
+ * Include unbound inputs so their default values never alias a stream. */
+int optics_r500_pack_inputs(OpticsR300Program *p, uint32_t *slots) {
+    if (!p || !slots || p->count < 2 || p->count > PT_R2_SHADER_WORDS || (p->count - 2) % 4)
+        return 0;
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        for (unsigned i = 2; i < p->count; i += 4) {
+            for (unsigned j = 1; j <= 3; ++j) {
+                uint32_t *word = &p->words[i+j];
+                unsigned src = *word >> 5 & 255;
+                if ((*word & 3) != 1 || src >= 32)
+                    continue;
+                uint32_t bit = 1u << src;
+                if (!pass)
+                    *slots |= bit;
+                else
+                    *word = (*word & ~(255u << 5)) | (__builtin_popcount(*slots & (bit - 1)) << 5);
+            }
+        }
+        if (__builtin_popcount(*slots) > 16)
+            return 0;
+    }
+    return 1;
+}
+
 static OpticsStateResult append_reg(const OpticsR300State *s, OpticsR300Program *out, uint32_t a) {
     if (out->count >= PT_R2_SHADER_WORDS)
         return OPTICS_STATE_RANGE;
@@ -400,8 +470,27 @@ OpticsStateResult optics_r300_program(const OpticsR300State *s, PtR2ShaderStage 
         return OPTICS_STATE_RANGE;
     memset(out, 0, sizeof *out);
     if (stage == PT_R2_SHADER_US) {
-        if (s->r500)
-            return r500_program(s, out);
+        if (s->r500) {
+            OpticsStateResult result = r500_program(s, out);
+            if (result == OPTICS_STATE_UNSUPPORTED && getenv("OPTICS_TRACE_R500_REJECT")) {
+                // Only active code words, never guest data or shader constants.
+                static _Thread_local unsigned shown;
+                if (shown < 8) {
+                    ++shown;
+                    uint32_t addr = s->reg[0x4630 / 4];
+                    unsigned first = addr & 65535, end = addr >> 16;
+                    fprintf(stderr, "R500 rejected range %u..%u offset=%08x\n", first, end, s->reg[0x4638 / 4]);
+                    for (unsigned i = first; i <= end && i < 512 && i - first < 64; i++) {
+                        const uint32_t *w = s->code[i];
+                        fprintf(stderr, "R500 [%u] %u words %08x %08x %08x %08x %08x %08x\n",
+                                i, s->written[i], w[0], w[1], w[2], w[3], w[4], w[5]);
+                    }
+                }
+            }
+            return result;
+        }
+        if (s->reg[0x4600 / 4] == PT_R2_R500_US)
+            return OPTICS_STATE_UNSUPPORTED;
         uint32_t co = s->reg[0x4608 / 4];
         OpticsStateResult r;
         unsigned first = co & 63, count = ((co >> 6) & 63) + 1, tex = (co >> 13) & 31, nt = ((co >> 18) & 31) + 1;
@@ -418,6 +507,12 @@ OpticsStateResult optics_r300_program(const OpticsR300State *s, PtR2ShaderStage 
             for (unsigned i = 0; i < count; i++)
                 if ((r = append_reg(s, out, 0x46c0 + b * 0x100 + 4 * (first + i))) != OPTICS_STATE_OK)
                     return r;
+        /* Do not forward the private derivative tag from native R300 programs. */
+        for (unsigned i = 0; i < count; i++) {
+            uint32_t *ri = &out->words[7 + nt + 2 * count + i];
+            if (((*ri >> 23) & 15) >= 11)
+                *ri &= 0x7fffffffu;
+        }
         return OPTICS_STATE_OK;
     }
     if (stage == PT_R2_SHADER_PVS) {

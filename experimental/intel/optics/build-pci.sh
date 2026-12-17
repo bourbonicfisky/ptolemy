@@ -24,17 +24,22 @@ fi
 tar -xJf "$archive" -C "$tmp"
 src="$tmp/qemu-10.0.2"
 sh optics/install-qemu.sh "$src"
+python3 -B optics/test-snow-audio.py "$src"
 python3.12 -m venv "$tmp/venv"
 "$tmp/venv/bin/python" -m pip install --disable-pip-version-check --no-cache-dir distlib==0.4.5
 mkdir "$tmp/build"
 (
     cd "$tmp/build"
     "$src/configure" --target-list=x86_64-softmmu --without-default-features \
-        --enable-vvfat --enable-dmg --enable-bzip2 --enable-tcg --enable-pixman --disable-debug-info --disable-werror --disable-docs \
+        --enable-coreaudio --enable-slirp --enable-vvfat --enable-dmg --enable-bzip2 --enable-tcg --enable-pixman --disable-debug-info --disable-werror --disable-docs \
         --python="$tmp/venv/bin/python" || exit 1
     ninja -j8 qemu-system-x86_64
 ) > "$out/build.log" 2>&1 || { tail -30 "$out/build.log" >&2; exit 1; }
 cp "$tmp/build/qemu-system-x86_64" "$out/qemu-system-x86_64"
+python3 -B test-snow-jit.py "$out/qemu-system-x86_64"
+if [ "${PT_SNOW_CORE:-0}" = 1 ]; then
+    python3 -B test-snow-core.py "$out/qemu-system-x86_64"
+fi
 python3 -B test-snow-idle.py "$out/qemu-system-x86_64"
 python3 -B test-optics-pci.py "$out/qemu-system-x86_64"
 python3 -B test-optics-pci.py "$out/qemu-system-x86_64" --x1600

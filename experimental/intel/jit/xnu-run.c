@@ -1,0 +1,746 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#define _DARWIN_C_SOURCE
+#include <fcntl.h>
+#include <time.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include "xnu-image.h"
+#include "x86-dbt.h"
+#include "xnu-observe.h"
+#ifdef PT_XNU_WINDOW
+#include "xnu-window.h"
+#endif
+#include "xnu-usb.h"
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef PT_NATIVE_PROBE
+#include "xnu-probe.h"
+#endif
+
+enum { PANIC, OUTPUT, BOOTSTRAP, SCHED, LAPIC, CONTEXT, ARCHIVE, KEXT_START, TRAP, VM_FAULT, TIMER, MOUNT, INIT, SYSCALL, SPAWN, EXEC, ALLPROC, PROC_NAME, PROC_PID };
+static XnuSymbol symbols[] = {
+    {"_panic",0}, {"_conslog_putc",0}, {"_kernel_bootstrap",0}, {"_sched_init",0},
+    {"_lapic_init",0}, {"_Load_context",0},
+    {"__ZN6OSKext17readMkext2ArchiveEP6OSDataPP12OSDictionaryPj",0},
+    {"__ZN6OSKext5startEb",0}, {"_kernel_trap",0}, {"_vm_fault",0},
+    {"_lapic_interrupt",0}, {"_vfs_mountroot",0}, {"_load_init_program",0},
+    {"_unix_syscall64",0}, {"_posix_spawn",0}, {"_execve",0},
+    {"_allproc",0}, {"_proc_name",0}, {"_proc_pid",0}, {"_vstart",0}, {"_i386_init",0},
+    {"_PE_init_platform",0}, {"_i386_vm_init",0}, {"_pmap_bootstrap",0},
+    {"_machine_startup",0}, {"_vm_mem_bootstrap",0}, {"_ipc_bootstrap",0},
+    {"_thread_bootstrap",0}, {"_machine_load_context",0}, {"_thread_continue",0},
+    {"_IOFindBSDRoot",0},
+    {"_bsd_init",0}, {"_Debugger",0}, {"_machine_idle",0},
+    {NULL,0}
+};
+
+static bool banner;
+
+static void console(uint8_t ch)
+{
+    static char line[256];
+    static unsigned len, lines;
+    if (lines >= 64) return;
+    if (ch == '\n' || ch == '\r') {
+        if (len) {
+            line[len] = 0;
+            if (!strncmp(line, "Darwin Kernel Version 10.", sizeof("Darwin Kernel Version 10.")-1))
+                banner = true;
+            printf("guest | %s\n", line);
+            len = 0;
+            ++lines;
+        }
+    } else if (ch >= 32 && ch < 127 && len < sizeof(line)-1) {
+        line[len++] = ch;
+    }
+}
+
+// Observe Darwin 10 x86_64 syscall arguments. These are requests, and
+// do not by themselves demonstrate that an image loaded successfully.
+static void trace_request(X86Memory *mem, uint64_t args, unsigned index, uint64_t step)
+{
+    static unsigned count;
+    uint64_t path;
+    if (count >= 256 || !x86_peek(mem,args+index*8,&path,8,false)) return;
+    char name[192];
+    for (unsigned i=0; i<sizeof(name); i++) {
+        if (!x86_peek(mem,path+i,name+i,1,true)) return;
+        if (!name[i]) {
+            if (i) printf("%9" PRIu64 "  requested %s\n", step, name);
+            count++;
+            return;
+        }
+        if (name[i] < 32 || name[i] > 126) return;
+    }
+}
+
+#ifdef PT_XNU_PROFILE
+// One sample per precise step, including retries and interrupt delivery.
+// Record the final decoded opcode without a second guest memory access.
+enum { NO_OPCODE = 5*256 };
+static uint64_t samples[DBT_REASONS][4][NO_OPCODE+1];
+static uint64_t retries[4][NO_OPCODE+1][RETRY_COUNT];
+static void report_profile(void)
+{
+    static const char *const reasons[]={"guard","fetch","cold","decode","budget","simd","string","exit"};
+    static const char *const prefixes[]={"","0f","660f","f20f","f30f"};
+    _Static_assert(sizeof(reasons)/sizeof(*reasons)==DBT_REASONS,"missing reason");
+    static const char *const why[]={"other","split","empty","root","index","changed"};
+    _Static_assert(sizeof(why)/sizeof(*why)==RETRY_COUNT,"missing retry name");
+    for (unsigned r=0;r<DBT_REASONS;r++)
+        for (unsigned m=0;m<4;m++)
+            for (unsigned op=0;op<=NO_OPCODE;op++)
+                if (samples[r][m][op]) {
+                    printf("precise %s %c%u ",reasons[r],m&2?'u':'k',m&1?64:32);
+                    if (op==NO_OPCODE) printf("event");
+                    else printf("%s%02x",prefixes[op>>8],op&255);
+                    printf(" %" PRIu64 "\n",samples[r][m][op]);
+                    if (r==DBT_EXIT) for (unsigned k=0;k<RETRY_COUNT;k++) {
+                        if (!retries[m][op][k]) continue;
+                        printf("retry %c%u ",m&2?'u':'k',m&1?64:32);
+                        if (op==NO_OPCODE) printf("event");
+                        else printf("%s%02x",prefixes[op>>8],op&255);
+                        printf(" %s %" PRIu64 "\n",why[k],retries[m][op][k]);
+                    }
+                }
+}
+#endif
+
+#if defined(PT_XNU_PROFILE) && defined(PT_NATIVE_PROBE)
+// The diagnostic board drains Optics synchronously on the CPU owner.
+// Keep samples thread-local so an unrelated publishing thread cannot
+// inspect CPU state. No renderer queries or guest memory reads here.
+extern void (*optics_frontend_stall_hook)(uint64_t);
+typedef struct {
+    uint64_t time, ticks, sectors;
+    X86DBTStats cpu;
+    unsigned commands, kicks, stage;
+    uint64_t service_ns, write_ns, commit_ns, written;
+    unsigned waits, switches, irqs, faults;
+    uint64_t changed, refilled, kernel_pc;
+    uint64_t user_pc, user_root;
+    unsigned user_bits;
+} FrameSample;
+static _Thread_local FrameSample history[512];
+static _Thread_local unsigned cursor;
+
+static void report_gap(uint64_t gap)
+{
+    if (cursor<2) return;
+    uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    FrameSample *end=&history[(cursor-1)%512], *start=end;
+    unsigned count=1;
+    for (unsigned i=2;i<=512 && i<=cursor;i++) {
+        count=i;
+        start=&history[(cursor-i)%512];
+        if (now-start->time>=gap) break;
+    }
+#define DELTA(field) (end->field-start->field)
+    fprintf(stderr,"frame-gap us=%" PRIu64 " sampled_us=%" PRIu64 " steps=%" PRIu64
+            " user=%" PRIu64 " compat=%" PRIu64 " ticks=%" PRIu64 " compiled=%" PRIu64
+            " flushes=%" PRIu64 " recovery=%" PRIu64 " exits=%" PRIu64
+            " commands=%u sectors=%" PRIu64 " kicks=%u stage=%u"
+            " disk_us=%" PRIu64 " write_us=%" PRIu64 " commit_us=%" PRIu64 " written=%" PRIu64
+            " compile_us=%" PRIu64 " waits=%u cr3=%u irqs=%u faults=%u changed=%" PRIu64
+            " refilled=%" PRIu64 "\n",
+            gap/1000,DELTA(time)/1000,DELTA(cpu.instructions),DELTA(cpu.user),DELTA(cpu.compat),
+            DELTA(ticks),DELTA(cpu.compiled),DELTA(cpu.flushes),DELTA(cpu.recovered),
+            DELTA(cpu.exits),DELTA(commands),DELTA(sectors),DELTA(kicks),end->stage,
+            DELTA(service_ns)/1000,DELTA(write_ns)/1000,DELTA(commit_ns)/1000,DELTA(written),
+            DELTA(cpu.compile_ns)/1000,DELTA(waits),DELTA(switches),DELTA(irqs),DELTA(faults),
+            DELTA(changed),DELTA(refilled));
+#undef DELTA
+    /* Use the existing dispatch boundaries so profiling never splits a block.
+       Sample the starting PC of each complete interval, excluding user space. */
+    fprintf(stderr,"kernel-gap us=%" PRIu64 " stage=%u intervals=%u pcs=",gap/1000,end->stage,count-1);
+    for (unsigned i=count;i>1;i--) {
+        uint64_t pc=history[(cursor-i)%512].kernel_pc;
+        if (pc) fprintf(stderr," %" PRIx64,pc);
+    }
+    fputc('\n',stderr);
+    // Attribute only the starting PC. Time and dispatches describe the
+    // whole interval, which may include context switches or kernel work.
+    if (end->stage<2) return;
+    for (unsigned i=count;i>1;i--) {
+        const FrameSample *a=&history[(cursor-i)%512], *b=&history[(cursor-i+1)%512];
+        if (!a->user_bits || a->stage!=end->stage || b->cpu.instructions<=a->cpu.instructions) continue;
+        fprintf(stderr,"user-gap stage=%u bits=%u root=%" PRIx64 " pc=%" PRIx64
+                " interval_ns=%" PRIu64 " steps=%" PRIu64 " blocks=%" PRIu64 "\n",
+                end->stage,a->user_bits,a->user_root,a->user_pc,b->time-a->time,
+                b->cpu.instructions-a->cpu.instructions,b->cpu.blocks-a->cpu.blocks);
+    }
+}
+#endif
+
+static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI *board, X86DBT *dbt, uint64_t *steps)
+{
+    bool seen[sizeof(symbols)/sizeof(*symbols)] = {0};
+    bool kext = false, retry = false;
+    uint64_t fault_pc = 0, user_steps = 0;
+    // Filter trace points cheaply. Always compare the full address on a hit.
+    // One-shot checkpoints can share a low address with another symbol.
+    // Count them so retiring one cannot hide any remaining checkpoint.
+    _Static_assert(sizeof(symbols)/sizeof(*symbols)<=UINT8_MAX,"watch counter overflow");
+    uint8_t watch[65536] = {0};
+    for (unsigned j = 0; symbols[j].name; j++) {
+        if (check && j <= (board ? SPAWN : TIMER) && !symbols[j].address) {
+            fprintf(stderr, "Missing checkpoint symbol %s\n", symbols[j].name);
+            return 1;
+        }
+        if (symbols[j].address) watch[(uint16_t)symbols[j].address]++;
+    }
+    printf("XNU protected entry %#" PRIx64 "\n", s->frame.rip);
+    uint64_t limit = board ? UINT64_C(25000000000) : UINT64_C(4000000000);
+#ifdef PT_XNU_OPTICS
+    // Allow extra driver initialization before applying the same display gate.
+    if (desktop) limit=UINT64_C(32000000000);
+#endif
+#ifdef PT_XNU_WINDOW
+    if (!desktop && !check) limit=UINT64_MAX;
+#endif
+#ifdef PT_NATIVE_PROBE
+    Probe probe={.shutdown=getenv("PT_XNU_CHECK_SHUTDOWN")!=NULL};
+    probe.halo=desktop && !board->probe_disk && getenv("PT_XNU_CHECK_HALO")!=NULL;
+    probe.timedemo=probe.halo && getenv("PT_XNU_TIMEDEMO")!=NULL;
+#ifdef PT_XNU_PROFILE
+    bool timing=probe.timedemo && dbt && getenv("PT_XNU_FRAME_PROFILE");
+    const char *window=getenv("PT_XNU_HALO_SECONDS");
+    if (window && probe.halo) {
+        char *end;
+        unsigned long seconds=strtoul(window,&end,10);
+        if (!timing || *end || !seconds || seconds>300) {
+            fputs("Halo measurement requires timedemo, frame profiling and 1–300 seconds\n",stderr);
+            return 1;
+        }
+        probe.measure_seconds=(unsigned)seconds;
+    }
+    cursor=0;
+    if (timing) optics_frontend_stall_hook=report_gap;
+#endif
+    if (desktop && (board->probe_disk || probe.halo)) limit=UINT64_C(64000000000);
+#ifdef PT_XNU_PROFILE
+    if (probe.measure_seconds) limit+=probe.measure_seconds*UINT64_C(3000000000);
+#endif
+#endif
+#if defined(PT_XNU_WINDOW) && defined(PT_XNU_PRIMARY)
+    uint64_t next_present=0;
+#endif
+    unsigned colorful=0;
+    for (uint64_t i = 0; i < limit; ++i) {
+#ifdef PT_XNU_WINDOW
+        if (board && !(i & 0xfffff)) {
+#ifdef PT_XNU_PRIMARY
+            // Keep expensive GPU readback below the panel refresh rate.
+            uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            if (now>=next_present) {
+                next_present=now+16666667;
+                SnowGPU *g=&((SnowBoard *)board)->gpu;
+                snow_scan(g,mem->ram+X86_VIDEO_BASE);
+                if (!pt_xnu_present(mem->ram+X86_VIDEO_BASE,i,g->scan_width,g->scan_height)) return 5;
+            }
+#else
+            if (!pt_xnu_present(mem->ram+X86_VIDEO_BASE,i,XNU_FB_WIDTH,XNU_FB_HEIGHT)) return 5;
+#endif
+        }
+#endif
+        if (board && s->ticks>=((SnowBoard *)board)->next_frame)
+            snow_usb_tick((SnowBoard *)board,s->ticks);
+#ifdef PT_NATIVE_PROBE
+        if (desktop && board->probe_disk && !user_steps && i>UINT64_C(6500000000)) {
+            puts("Probe disk attached but no root mounted");
+            return 3;
+        }
+#ifdef PT_XNU_PROFILE
+        if (timing && !(i&0xfffff)) {
+            unsigned stage=!probe.next ? 0 : !probe.pid ? 1 : probe.stage+2;
+            history[cursor++%512]=(FrameSample){clock_gettime_nsec_np(CLOCK_UPTIME_RAW),
+                s->ticks,board->read_sectors,x86_dbt_stats(dbt),board->commands,
+                ((SnowBoard *)board)->gpu.kicks,stage,board->service_ns,board->write_ns,
+                board->commit_ns,board->written_sectors,s->idle_waits,s->cr3_writes,
+                s->interrupts,s->page_faults,x86_changed,x86_refilled,
+                s->code64 && !(s->segment[1]&3) && s->frame.rip>=XNU_BASE ? s->frame.rip : 0,
+                s->frame.rip,mem->cr3,(s->segment[1]&3)==3 ? (s->code64 ? 64u : 32u) : 0u};
+        }
+#endif
+        if (probe.next && !(i&0xfffff)) {
+            int done=probe_tick(&probe,(SnowBoard *)board,s->ticks,mem->ram+X86_VIDEO_BASE,i,dbt);
+            if (done) return done==1 ? 0 : 6;
+        }
+#endif
+        unsigned writes = s->cr3_writes, waits = s->idle_waits;
+        bool wide = s->code64, user = (s->segment[1]&3) == 3;
+        uint64_t pc = s->frame.rip;
+        unsigned hpet = s->hpet_accesses;
+        unsigned faults = s->page_faults, interrupts = s->interrupts;
+        if (watch[(uint16_t)pc]) for (unsigned j = 0; symbols[j].name; j++) {
+            if (!symbols[j].address || pc != symbols[j].address) continue;
+            if (board && !user && (j == EXEC || j == SPAWN))
+                trace_request(mem,s->frame.gpr[6],j == SPAWN,i);
+            if (j == OUTPUT) {
+                console(s->frame.gpr[7]);
+            } else if (!seen[j]) {
+                seen[j] = true;
+                // Console output and executable requests are recurring.
+                // Only remove stops. Existing blocks may end early but
+                // cannot have compiled past a newly added checkpoint.
+                if (j!=PANIC && !(board && (j==EXEC || j==SPAWN)))
+                    watch[(uint16_t)pc]--;
+                printf("%9" PRIu64 "  %#" PRIx64 "  %s\n", i, pc, symbols[j].name);
+                if (j == PANIC) return 4;
+            }
+        }
+        unsigned commands = board ? board->commands : 0;
+        unsigned native=0;
+        if (dbt) {
+            // Preserve the viewer, USB and process sampling boundaries.
+            uint64_t budget=0x100000-(i&0xfffff);
+            if (budget>limit-i) budget=limit-i;
+            if (board) {
+                uint64_t next=((SnowBoard *)board)->next_frame;
+                if (next<=s->ticks) budget=0;
+                else if (budget>next-s->ticks) budget=next-s->ticks;
+            }
+            // Checkpoint reports must observe exactly the first retired
+            // instruction even when a block compiles on its first visit.
+            bool first_extension=!kext && seen[KEXT_START] && pc>=XNU_BASE-0x80000000 && pc<XNU_BASE;
+            if (!(i&0x7ffffff) || (user && !user_steps) || first_extension ||
+                (check && board && seen[SPAWN] && seen[SYSCALL] && seen[MOUNT] && seen[INIT]) ||
+                (check && !board && seen[TIMER] && (kext || pc<XNU_BASE)))
+                budget=1;
+            native=x86_dbt_dispatch(dbt,mem,s,(unsigned)budget,user ? NULL : watch);
+            if (board && board->commands!=commands && !board->ram_written) x86_dbt_flush(dbt);
+        }
+#ifdef PT_XNU_PROFILE
+        unsigned opcode=NO_OPCODE, mode=s->code64 + 2*((s->segment[1]&3)==3);
+        s->profile_opcode=&opcode;
+        if (!native && dbt && getenv("PT_XNU_TRACE_MISSES")) {
+            // Opt-in local diagnostics. Sample prefixes and ModRM once
+            // per encoding without writing guest registers or operands.
+            static uint8_t reported[DBT_REASONS][4][512][256];
+            uint8_t bytes[15];
+            unsigned len=0,op=0;
+            for (;len<sizeof bytes;len++) {
+                if (!x86_peek(mem,pc+len,bytes+len,1,user)) break;
+                unsigned byte=bytes[len];
+                if (byte==0x66 || byte==0x67 || byte==0x2e || byte==0x65 ||
+                    byte==0xf2 || byte==0xf3 || byte==0xf0 || (s->code64 && (byte&0xf0)==0x40)) continue;
+                op=byte;
+                if (op==15 && len+1<sizeof bytes && x86_peek(mem,pc+len+1,bytes+len+1,1,user))
+                    op=256+bytes[++len];
+                len++;
+                break;
+            }
+            unsigned mod=0;
+            if (len<sizeof bytes && (op>=256 || (op>=0xd8 && op<=0xdf) || op==0xd3 || op==0xff || op==0xc1 || op==0xf7 || op==0xf6)
+                && x86_peek(mem,pc+len,bytes+len,1,user)) mod=bytes[len++];
+            unsigned reason=x86_dbt_reason(dbt);
+            if (!reported[reason][mode][op][mod]) {
+                reported[reason][mode][op][mod]=1;
+                fprintf(stderr,"miss %u mode=%u ",reason,mode);
+                for (unsigned j=0;j<len;j++) fprintf(stderr,"%02x",bytes[j]);
+                fprintf(stderr,"\n");
+            }
+        }
+#endif
+        X86Step result = native ? (X86Step){0} : x86_system_step(mem, s);
+        if (!native && dbt) x86_dbt_flush(dbt);
+#ifdef PT_XNU_PROFILE
+        if (!native && dbt) {
+            X86DBTReason reason=x86_dbt_reason(dbt);
+            samples[reason][mode][opcode]++;
+            if (reason==DBT_EXIT) retries[mode][opcode][x86_retry]++;
+        }
+        s->profile_opcode=NULL;
+#endif
+        if (native) i+=native-1;
+        *steps=i+1;
+        if (!result.status && (s->pm_control & 0x3c00)==0x3400) {
+            puts("Guest requested ACPI power off");
+#ifdef PT_NATIVE_PROBE
+            if (probe.submitted && board && !board->failures) {
+                puts("PASS guest shutdown via PM1a S5");
+                return 0;
+            }
+#endif
+            return board && !check && !desktop ? 0 : 7;
+        }
+        if (board && !commands && board->commands)
+            printf("%9" PRIu64 "  first SATA command\n", i);
+        if (result.status) {
+            printf("Page faults=%u interrupts=%u pending=%u in service=%u\n",
+                   s->page_faults, s->interrupts, s->pending, s->in_service);
+            printf("Stop after %" PRIu64 " steps RIP=%#" PRIx64 " status=%u address=%#" PRIx64 " error=%u\n",
+                   i, pc, result.status, result.address, result.error);
+            printf("CS=%#x instruction bytes",s->segment[1]);
+            for (unsigned j=0; j<15; j++) {
+                uint8_t byte;
+                if (!x86_peek(mem,pc+j,&byte,1,user)) break;
+                printf(" %02x",byte);
+            }
+            putchar(10);
+#ifdef PT_XNU_PRIMARY
+            if (board) {
+                X86Walk w=x86_video_walk(mem,result.address,X86_READ,user);
+                printf("Device walk status=%u physical=%#llx\n",w.status,w.physical);
+            }
+#endif
+            if (s->smc) return 2;
+            for (unsigned j = 0; j < 16; ++j)
+                printf("r%u=%#" PRIx64 "%c", j, s->frame.gpr[j], j % 4 == 3 ? '\n' : ' ');
+            return 2;
+        }
+        if (!hpet && s->hpet_accesses) printf("%9" PRIu64 "  first HPET access\n", i);
+        if (!waits && s->idle_waits)
+            printf("%9" PRIu64 "  first timed CPU idle, next tick=%" PRIu64 "\n", i, s->ticks);
+        if (!fault_pc && s->page_faults != faults) fault_pc = pc;
+        bool retired = s->page_faults == faults && s->interrupts == interrupts;
+        if (native && user) user_steps+=native-1;
+        if (retired && user && !user_steps++)
+            printf("%9" PRIu64 "  %#" PRIx64 "  first user instruction (%u-bit)\n",
+                   i, pc, wide ? 64 : 32);
+        if (board && user_steps && !(i & 0x7ffffff)) {
+            bool running=xnu_desktop_processes(mem,symbols[ALLPROC].address,
+                symbols[PROC_NAME].address,symbols[PROC_PID].address);
+            if (desktop) {
+#ifdef PT_XNU_PRIMARY
+                SnowGPU *gpu=&((SnowBoard *)board)->gpu;
+                running=running && snow_scan(gpu,mem->ram+X86_VIDEO_BASE) &&
+                        gpu->scan_width==XNU_FB_WIDTH && gpu->scan_height==XNU_FB_HEIGHT;
+#endif
+                colorful=running && xnu_color_screen(mem->ram+X86_VIDEO_BASE) ? colorful+1 : 0;
+#ifdef PT_NATIVE_PROBE
+                if (probe.next) colorful=0;
+#endif
+                if (colorful>=3 && !board->failures && seen[MOUNT] && seen[INIT] && seen[SYSCALL]) {
+                    SnowBoard *b=(SnowBoard *)board;
+                    printf("PASS Finder, Dock, WindowServer, loginwindow, SystemUIServer and color framebuffer after %" PRIu64 " steps\n",i+1);
+                    printf("USB configured keyboard=%u mouse=%u tablet=%u\n",
+                           b->hid[0].configuration,b->hid[1].configuration,b->hid[2].configuration);
+#ifdef PT_NATIVE_PROBE
+                    if (board->probe_disk || probe.halo) {
+                        probe.next=s->ticks+(probe.halo ? 20000000000ull : 4000000000ull);
+                        if (getenv("PT_XNU_CHECK_POINTER")) {
+                            probe.click=1;
+                            probe.deadline=probe.next+20000000000ull;
+                        }
+                    }
+                    else
+#endif
+                    return 0;
+                }
+            }
+        }
+        if (board && i && !(i & 0x3fffffff)) {
+            SnowBoard *b=(SnowBoard *)board;
+#ifdef PT_XNU_AUDIO
+            printf("Speaker address=%u config=%u stream=%u packets=%u nonzero=%u\n",
+                b->audio.address,b->audio.config,b->audio.alt,b->audio.packets,b->audio.audible);
+#endif
+            printf("USB probes=%u command=%#x BAR=%#x accesses=%u configured keyboard=%u mouse=%u tablet=%u\n",
+                   b->probes,b->pci[1],b->pci[4],b->accesses,b->hid[0].configuration,b->hid[1].configuration,b->hid[2].configuration);
+        }
+        if (board && i && !(i & 0xfffffff) && s->smc)
+            printf("SMC requests=%u display probes=%u BAR=%#x\n",
+                   s->smc->requests,board->video_probes,board->video[4]);
+        if (board && i && !(i & 0xfffffff))
+            printf("%9" PRIu64 "  user steps=%" PRIu64 " SATA commands=%u\n",
+                   i,user_steps,board->commands);
+        if (retired && fault_pc && pc == fault_pc && pc != s->frame.rip)
+            retry = true;
+        // The 10.6 x86_64 kext submap lies immediately below kernel text.
+        if (retired && !kext && seen[KEXT_START] && pc >= XNU_BASE - 0x80000000 && pc < XNU_BASE) {
+            kext = true;
+            if (dbt) x86_dbt_set_watch_regions(dbt, false);
+            printf("%9" PRIu64 "  %#" PRIx64 "  first extension instruction\n", i, pc);
+        }
+        if (check && !board && kext && retry && s->interrupts && !s->in_service && seen[TIMER] &&
+            seen[ARCHIVE] && seen[TRAP] && seen[VM_FAULT] && seen[BOOTSTRAP] && seen[SCHED] &&
+            seen[LAPIC] && seen[CONTEXT] && banner && s->code64 && s->apic_reads &&
+            s->cr3_writes > 1 && s->idt_limit && s->gs_base) {
+            printf("PASS XNU kernel checkpoint after %" PRIu64 " steps, %u page faults, "
+                   "%u timer interrupts, %u CR3 writes\n", i+1, s->page_faults,
+                   s->interrupts, s->cr3_writes);
+            return 0;
+        }
+        if (check && board && user_steps && seen[SYSCALL] && seen[SPAWN] && seen[MOUNT] && seen[INIT] && board->read_sectors &&
+            !board->failures && banner && kext) {
+            printf("PASS XNU root mount, user execution, syscall and spawn request after %" PRIu64 " steps\n", i+1);
+            return 0;
+        }
+        if (!wide && s->code64 && !user && pc < XNU_RAM)
+            printf("64-bit CS=%#x RIP=%#" PRIx64 "\n", s->segment[1], s->frame.rip);
+        if (pc < XNU_RAM && s->frame.rip >= XNU_BASE && !seen[BOOTSTRAP])
+            printf("High kernel entry %#" PRIx64 "\n", s->frame.rip);
+        if (writes != s->cr3_writes && writes < 2)
+            printf("CR3=%#" PRIx64 " write %u after %" PRIu64 " steps\n", mem->cr3, s->cr3_writes, i+1);
+    }
+    printf("Budget exhausted at %#" PRIx64 ", interrupts=%u idle waits=%u\n",
+           s->frame.rip, s->interrupts, s->idle_waits);
+    return 3;
+}
+
+static bool read_local(const char *file, uint8_t key[66])
+{
+    int fd=open(file,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+    if (fd<0) return false;
+    struct stat st;
+    bool ok=!fstat(fd,&st) && S_ISREG(st.st_mode) && st.st_uid==getuid() &&
+            !(st.st_mode&077) && st.st_size>=64 && st.st_size<=66 &&
+            read(fd,key,st.st_size)==st.st_size;
+    close(fd);
+    if (!ok || (st.st_size>64 && key[st.st_size-1]!=10) || (st.st_size==66 && key[64]!=13)) return false;
+    for (unsigned i=0;i<64;i++) if (key[i]<32 || key[i]>126 || key[i]==34 || key[i]==92) return false;
+    return true;
+}
+
+static uint8_t *read_image(const char *path, size_t *size)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) { perror(path); return NULL; }
+    enum { MAX = 64 << 20 };
+    uint8_t *image = malloc(MAX);
+    *size = image ? fread(image, 1, MAX, f) : 0;
+    if (ferror(f) || !*size || *size == MAX) {
+        free(image);
+        image = NULL;
+    }
+    fclose(f);
+    return image;
+}
+
+static int usb_ram_before(void *opaque, uint32_t at, size_t n, int write)
+{
+    if (write) x86_dbt_ram_written((X86DBT *)opaque,at,n);
+    return 0;
+}
+
+#ifdef PT_XNU_WINDOW
+int pt_xnu_run(int argc, char **argv)
+#else
+int main(int argc, char **argv)
+#endif
+{
+#if defined(PT_XNU_PRIMARY) && !defined(PT_XNU_WINDOW)
+    if (!xnu_select_panel(getenv("PT_XNU_PANEL"))) return 1;
+#endif
+#ifdef PT_XNU_PRIMARY
+    printf("Native panel %ux%u\n",XNU_FB_WIDTH,XNU_FB_HEIGHT);
+#endif
+    bool root = argc > 1 && !strcmp(argv[1], "--check-root");
+    bool check = root || (argc > 1 && !strcmp(argv[1], "--check"));
+    bool desktop = argc > 1 && !strcmp(argv[1], "--check-desktop");
+#ifdef PT_NATIVE_PROBE
+    const char *probe_path=NULL;
+    if (argc==6 && (!strcmp(argv[1],"--check-gpu") || !strcmp(argv[1],"--check-audio"))) {
+        xnu_check_audio=!strcmp(argv[1],"--check-audio");
+        desktop=true;
+        probe_path=argv[--argc];
+        xnu_probe_media=true;
+    }
+#endif
+    bool disk = desktop || root || (argc > 1 && !strcmp(argv[1], "--disk"));
+    int first = disk ? 3 : 1 + check;
+    if (((check || disk) && argc != first + 2) || argc < first + 1 || argc > first + 2) {
+        fprintf(stderr, "Usage: %s [--check | --check-root disk.qcow2 | --check-desktop disk.qcow2 | --disk disk.qcow2] mach_kernel [Extensions.mkext]\n", argv[0]);
+        return 1;
+    }
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    size_t n = 0, bytes = 0;
+    bool archive = argc == first + 2;
+    uint8_t *image = read_image(argv[first], &n);
+    uint8_t *drivers = archive ? read_image(argv[first+1], &bytes) : NULL;
+    size_t size = disk ? XNU_DESKTOP_RAM : XNU_RAM;
+    X86Memory mem = { .size = size, .ram = malloc(size) };
+    X86System cpu;
+    bool valid = (!archive || drivers) && xnu_load(image, n, drivers, bytes, &mem, &cpu, symbols);
+    free(image);
+    free(drivers);
+    if (!valid) fprintf(stderr, "Invalid or unsupported kernel or extension archive\n");
+    SnowBoard machine = {0};
+    SnowAHCI *board=&machine.sata;
+    const char *overlay=disk ? getenv("PT_XNU_OVERLAY") : NULL;
+    bool saveFailed=false;
+    if (valid && disk) {
+        valid = snow_attach(board, argv[2]);
+        if (!valid) fprintf(stderr, "Expected standalone unencrypted QCOW2 v3 disk\n");
+        else {
+            snow_usb_init(&machine,&mem);
+#if defined(PT_XNU_AUDIO) && defined(PT_XNU_WINDOW)
+            if (!desktop && !check) {
+                int32_t status=0;
+                machine.audio.host=pt_audio_open(&machine.audio.pcm,&status);
+                if (!machine.audio.host) fprintf(stderr,"Audio output unavailable (%d)\n",status);
+            }
+#endif
+            cpu.bus = &board->bus;
+#ifdef PT_NATIVE_PROBE
+            if (probe_path && !(board->probe_disk=probe_volume(probe_path))) {
+                fputs("Cannot load guest diagnostic.\n",stderr);
+                valid=false;
+            }
+#endif
+#ifdef PT_XNU_OPTICS
+            const char *cp_env=getenv("OPTICS_CP_THREAD");
+            bool async_cp=!cp_env || atoi(cp_env)!=0;
+            valid=valid && snow_gpu_open_ex(&machine.gpu,&mem,cpu.bus,async_cp);
+            if (!valid) fputs("Native Optics requires Metal.\n",stderr);
+#endif
+#ifdef PT_XNU_WINDOW
+            pt_xnu_input(machine.hid);
+#endif
+            if (valid && overlay && !snow_save_changes(board,overlay)) {
+                fputs("Cannot open saved changes. Check base image, permissions and lock.\n",stderr);
+                saveFailed=true;
+                valid=false;
+            } else if (valid) {
+                puts(overlay ? "Read-only SATA base with persistent changes." :
+                               "SATA disk open read-only. All guest changes are temporary.");
+            }
+        }
+    }
+    uint8_t key[66]={0};
+    X86SMC smc={.local=key};
+    const char *local = disk && !root ? getenv("PT_OSK_FILE") : NULL;
+    if (valid && desktop && !local) {
+        fputs("The desktop check requires a private PT_OSK_FILE.\n",stderr);
+        valid=false;
+    }
+    if (valid && local) {
+        valid = read_local(local,key) && xnu_attach_smc(&mem,&cpu,&smc);
+        if (!valid) fputs("Unable to configure the private local SMC file.\n",stderr);
+    }
+#ifdef PT_COMPARE_ROOT
+    // The guest reads the RTC during device discovery. Fix that one input
+    // for deterministic interpreter/translator comparisons on unkeyed runs.
+    if (valid && root) board->bus.rtc.epoch=1797379200;
+#endif
+    const char *mode=getenv("PT_XNU_INTERPRET");
+    bool translate=!(mode && !strcmp(mode,"1"));
+    X86DBT *dbt=valid && translate ? x86_dbt_create() : NULL;
+    if (valid && translate && !dbt) {
+        perror("ARM64 translation cache");
+        valid=false;
+    }
+    PtRamHooks usb_hooks={usb_ram_before,dbt};
+    if (dbt) {
+        x86_dbt_set_coherent(dbt,true);
+        if (disk) {
+            machine.ohci.ram.hooks=&usb_hooks;
+            board->ram_written=(void (*)(void *, uint64_t, size_t))x86_dbt_ram_written;
+            board->ram_written_ctx=dbt;
+        }
+#ifdef PT_XNU_OPTICS
+        if (disk && machine.gpu.card) {
+            machine.gpu.ram_written=(void (*)(void *, uint64_t, size_t))x86_dbt_ram_written;
+            machine.gpu.ram_written_ctx=dbt;
+        }
+#endif
+    }
+    uint64_t steps=0;
+    if (valid) puts(dbt ? "CPU Ptolemy ARM64 block translator" : "CPU Ptolemy reference interpreter");
+    int status = valid ? run(&mem, &cpu, check, desktop, disk ? board : NULL, dbt, &steps) : 1;
+#ifdef PT_COMPARE_ROOT
+    if (valid && root && !status) {
+        uint64_t hash=0;
+        for (size_t i=0;i<mem.size;i+=8) {
+            uint64_t word;
+            memcpy(&word,mem.ram+i,8);
+            hash=(hash^word)*UINT64_C(0x100000001b3);
+        }
+        printf("RAM checksum=%" PRIx64 " ticks=%" PRIu64 " faults=%u irq=%u\n",
+               hash,cpu.ticks,cpu.page_faults,cpu.interrupts);
+    }
+#endif
+    if (dbt) {
+        X86DBTStats t=x86_dbt_stats(dbt);
+#ifdef PT_XNU_PROFILE
+        printf("CPU DBT timing compile_us=%" PRIu64 " waits=%u cr3=%u changed=%" PRIu64 " refilled=%" PRIu64 "\n",
+               t.compile_ns/1000,cpu.idle_waits,cpu.cr3_writes,x86_changed,x86_refilled);
+#endif
+        printf("CPU DBT recovery=%" PRIu64 " hardware_interrupts=%" PRIu64 " exceptions=%" PRIu64 "\n",
+               t.recovered,t.events,t.exceptions);
+        printf("ARM64 translated=%" PRIu64 "/%" PRIu64 " (%.2f%%) precise=%" PRIu64 " user=%" PRIu64
+               " compat=%" PRIu64 " blocks=%" PRIu64 " compiled=%" PRIu64
+               " invalidated=%" PRIu64 " exits=%" PRIu64 " flushes=%" PRIu64 "\n",
+               t.instructions,steps,steps ? (double)(((__uint128_t)t.instructions*10000)/steps)/100 : 0, steps-t.instructions,
+               t.user,t.compat,t.blocks,t.compiled,t.invalidated,t.exits,t.flushes);
+#ifdef PT_XNU_PROFILE
+        report_profile();
+        for (unsigned w=0;w<2;w++) for (unsigned f=0;f<8;f++)
+            if (x86_f7_u32[w][f])
+                printf("f7 u32 bits=%u /%u precise=%" PRIu64 "\n",16u<<w,f,x86_f7_u32[w][f]);
+        static const char *const fences[]={"LFENCE","MFENCE","SFENCE"};
+        for (unsigned i=0;i<3;i++)
+            printf("fence %s translated=%" PRIu64 " precise=%" PRIu64 "\n",
+                   fences[i],cpu.translated_fences[i],cpu.precise_ae[8+i]);
+        for (unsigned i=0;i<8;i++)
+            if (cpu.precise_ae[i]) printf("0fae memory /%u precise=%" PRIu64 "\n",i,cpu.precise_ae[i]);
+#endif
+        x86_dbt_destroy(dbt);
+    }
+#ifdef PT_XNU_WINDOW
+    pt_xnu_input(NULL);
+    if (valid && disk && status != 5) {
+#ifdef PT_XNU_PRIMARY
+        pt_xnu_present(mem.ram+X86_VIDEO_BASE,UINT64_MAX,machine.gpu.scan_width,machine.gpu.scan_height);
+#else
+        pt_xnu_present(mem.ram+X86_VIDEO_BASE,UINT64_MAX,XNU_FB_WIDTH,XNU_FB_HEIGHT);
+#endif
+    }
+#endif
+    for (size_t i=0;i<sizeof(key);i++) ((volatile uint8_t *)key)[i]=0;
+    if (local) printf("SMC requests=%u\n",smc.requests);
+    if (board->disk) {
+#if defined(PT_NATIVE_PROBE) && defined(PT_XNU_PROFILE)
+        printf("AHCI service_us=%" PRIu64 " write_us=%" PRIu64 " commit_us=%" PRIu64 "\n",
+               board->service_ns/1000,board->write_ns/1000,board->commit_ns/1000);
+        printf("AHCI transactions=%u unchanged=%u max_commit_us=%" PRIu64 "\n",
+               board->transactions,board->unchanged,board->max_commit_ns/1000);
+#endif
+        printf("AHCI commands=%u failures=%u sectors read=%" PRIu64 " written=%" PRIu64
+            "\n",
+               board->commands, board->failures, board->read_sectors, board->written_sectors);
+#ifdef PT_XNU_OPTICS
+        SnowGPU *g=&machine.gpu;
+        if (g->card) {
+            if (g->async_cp) pt_optics_drain_at(g->card,g->guest_ns);
+#ifdef PT_XNU_PRIMARY
+            if (desktop) {
+                uint32_t regs[]={0x6104,0x6110,0x6120,0x6134,0x6138,0x224,0x22c};
+                for (unsigned j=0;j<sizeof regs/sizeof *regs;j++) {
+                    uint32_t v=0;
+                    pt_radeon_mmio(g->card,regs[j],(uint8_t *)&v,4,0);
+                    printf("Display %x=%x\n",regs[j],v);
+                }
+                const char *path=getenv("PT_XNU_CAPTURE");
+                if (path && snow_scan(g,mem.ram+X86_VIDEO_BASE)) {
+                    int fd=open(path,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600);
+                    if (fd>=0) {
+                        printf("Captured %ux%u pitch=%u\n",g->scan_width,g->scan_height,g->scan_pitch);
+                        size_t size=g->scan_width*g->scan_height*4;
+                        if (write(fd,mem.ram+X86_VIDEO_BASE,size)!=(ssize_t)size)
+                            perror("write frame");
+                        close(fd);
+                    }
+                }
+            }
+#endif
+            uint64_t draws=0;
+            pt_optics_report(g->card,&draws,1);
+            printf("Optics probes=%u command=%#x VRAM=%#x MMIO=%#x registers=%u pixels=%u kicks=%u timeouts=%u\n",
+                   g->probes,g->pci[1],g->pci[4],g->pci[6],g->registers,g->pixels,g->kicks,g->errors);
+            pt_radeon_close(g->card);
+        }
+#endif
+        snow_usb_destroy(&machine);
+#ifdef PT_NATIVE_PROBE
+        free(board->probe_disk);
+#endif
+        if (!snow_detach(board)) saveFailed=true;
+    }
+    free(mem.ram);
+    return saveFailed ? 73 : status;
+}
