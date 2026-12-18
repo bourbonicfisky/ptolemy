@@ -5240,6 +5240,9 @@ struct X86DBT {
     // itself mapped neither code nor a table, [2] of [0] accessed-bit clears.
     uint64_t ptstat[4];
     uint8_t pt_refine;
+    // Interpreter steps: [0] whole flush, [1] targeted, [2] pages invalidated.
+    uint64_t step_stat[3];
+    bool step_flush_all;
     struct { uint32_t pfn, n; uint8_t role, whole; } xtop[64];
     X86SMP *smp_ptr;
     uint8_t apic_id;
@@ -6251,6 +6254,8 @@ X86DBT *x86_dbt_create(void)
     c->smp_stack=stack_env ? (uint8_t)(atoi(stack_env)&3) : 2;
     const char *order_env=getenv("PT_XNU_SMP_ORDER");
     c->smp_order=order_env ? atoi(order_env)!=0 : 1;
+    const char *step_env=getenv("PT_XNU_STEP_FLUSH");
+    c->step_flush_all=step_env && atoi(step_env)>0;
     const char *smp_hvf_env=getenv("PT_XNU_SMP_HVF");
     c->smp_hvf=smp_hvf_env ? atoi(smp_hvf_env)!=0 : 0;
     const char *refine_env=getenv("PT_XNU_PT_REFINE");
@@ -6389,6 +6394,42 @@ void x86_dbt_flush(X86DBT *c)
     flush_slice_caches(c);
     atomic_store_explicit(&c->external_flush,0,memory_order_relaxed);
     atomic_store_explicit(&c->external_flush_banks,0,memory_order_relaxed);
+}
+
+X86Step x86_dbt_precise_step(X86DBT *c, X86Memory *mem, X86System *s)
+{
+    if (!c) return x86_system_step(mem,s);
+    // Only an unprivileged instruction is bounded by the pages it writes: it
+    // cannot edit a page table it has no mapping for, load a control
+    // register or flush a TLB entry. A fault, interrupt or system call
+    // leaves user mode and takes the whole flush below.
+    bool user=(s->segment[1]&3)==3;
+    bool targeted=!c->step_flush_all && c->coherent && user && !s->real_mode && (s->cr0&0x80000000u);
+    uint64_t cr0=s->cr0, cr4=s->cr4, efer=s->efer, cr3=mem->cr3, tlb=s->tlb_flushes;
+    bool wide=s->code64;
+    if (targeted) x86_step_writes_begin();
+    X86Step r=x86_system_step(mem,s);
+    const uint64_t *pfn=NULL;
+    unsigned count=0;
+    if (targeted) targeted=x86_step_writes_end(&pfn,&count);
+    if (targeted && !r.status && (s->segment[1]&3)==3 && !s->real_mode && s->code64==wide &&
+        s->cr0==cr0 && s->cr4==cr4 && s->efer==efer && mem->cr3==cr3 && s->tlb_flushes==tlb) {
+        for (unsigned i=0;i<count;i++) {
+            x86_dbt_ram_written(c,pfn[i]<<12,4096);
+            if (s->smp) x86_smp_notify_write(s->smp,s->apic_id,pfn[i]<<12,4096);
+        }
+        c->step_stat[1]++;
+        c->step_stat[2]+=count;
+    } else {
+        x86_dbt_flush(c);
+        c->step_stat[0]++;
+    }
+    return r;
+}
+
+void x86_dbt_step_stats(const X86DBT *c, uint64_t out[3])
+{
+    for (unsigned k=0;k<3;k++) out[k]=c ? c->step_stat[k] : 0;
 }
 
 void x86_dbt_ram_written(X86DBT *c, uint64_t pa, size_t len)

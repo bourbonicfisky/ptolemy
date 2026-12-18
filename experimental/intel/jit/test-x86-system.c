@@ -75,6 +75,37 @@ static void operands(void)
 }
 
 // POP to memory: the kernel's context restore uses pop 0x40(%rcx).
+// Every page a step resolves for writing appears in the step's write log.
+static void write_log(void)
+{
+    static const uint8_t code[] = {
+        0x48,0x89,0x01,       // mov [rcx],rax
+        0x50,                 // push rax
+        0x48,0x8b,0x01,       // mov rax,[rcx]
+        0x48,0x89,0x02,       // mov [rdx],rax   (crosses a page)
+        0x89,0x03,0x90,       // mov [rbx],eax; nop
+        0x48,0x89,0x01,       // mov [rcx],rax   (log not armed)
+    };
+    static const struct { unsigned count; uint64_t pfn[2]; } want[] = {
+        {1,{5,0}}, {1,{8,0}}, {0,{0,0}}, {2,{5,6}}, {1,{7,0}}, {0,{0,0}},
+    };
+    setup(code, sizeof(code));
+    s.frame.gpr[1] = 0x5000;
+    s.frame.gpr[2] = 0x5ffc;
+    s.frame.gpr[3] = 0x7000;
+    s.frame.gpr[4] = 0x9000;
+    const uint64_t *pfn;
+    unsigned count;
+    for (unsigned i = 0; i < sizeof want / sizeof *want; i++) {
+        x86_step_writes_begin();
+        advance(1);
+        assert(x86_step_writes_end(&pfn, &count) && count == want[i].count);
+        for (unsigned k = 0; k < count; k++) assert(pfn[k] == want[i].pfn[k]);
+    }
+    advance(1);
+    assert(!x86_step_writes_end(&pfn, &count) && count == 0);
+}
+
 static void pop_memory(void)
 {
     static const uint8_t code[] = { 0x8f,0x41,0x40, 0x8f,0x00, 0x8f,0xc3 }; // pop [rcx+0x40]; pop [rax]; pop rbx
@@ -974,6 +1005,7 @@ int main(void)
     transition();
     operands();
     pop_memory();
+    write_log();
     restart();
     narrow_pci();
     timer();

@@ -494,7 +494,9 @@ static void xnu_milestone(const char *name, const X86System *s, uint64_t steps)
                cs[1], cs[3], cs[4], cs[5], cs[6], cs[7], cs[8], cs[9], cs[10], cs[11], cs[12], cs[14], cs[15]);
         for (unsigned k = 0; k < 16; k++)
             if (fs[k]) printf(" %u:%" PRIu64, (unsigned)(fs[k] & 0xffff), fs[k] >> 16);
-        fputc(10, stdout);
+        uint64_t st[3];
+        x86_dbt_step_stats(xnu_main_dbt, st);
+        printf(" precise-steps whole=%" PRIu64 " targeted=%" PRIu64 " pages=%" PRIu64 "\n", st[0], st[1], st[2]);
     }
     uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     printf("milestone %s host_ms=%" PRIu64 " cpu0_steps=%" PRIu64 " guest_ms=%" PRIu64
@@ -610,6 +612,7 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
     unsigned colorful=0;
 #ifdef PT_NATIVE_PROBE
     uint64_t last_probe_ticks=0;
+    uint64_t launch_fail_ns=0;
 #endif
     uint64_t last_desk_ticks=0;
     for (uint64_t i = 0; i < limit; ++i) {
@@ -654,7 +657,7 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
                 s->frame.rip,mem->cr3,(s->segment[1]&3)==3 ? (s->code64 ? 64u : 32u) : 0u};
         }
 #endif
-        if (probe.next && (!(i&0xfffff) || (s->smp && s->ticks>=last_probe_ticks+20000000ull))) {
+        if (probe.next && !launch_fail_ns && (!(i&0xfffff) || (s->smp && s->ticks>=last_probe_ticks+20000000ull))) {
             last_probe_ticks=s->ticks;
             if (s->smp) os_unfair_lock_lock(&s->smp->platform_lock);
             uint32_t was_pid=probe.pid;
@@ -673,7 +676,15 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
 #endif
                 if (done) xnu_milestone("halo-done",s,i);
             }
-            if (done) return done==1 ? 0 : 6;
+            // PT_XNU_HANG_TRACE: a game that never showed its settings sheet
+            // gets the three-second sample, thread list and screenshot
+            // before the run ends.
+            if (done==2 && s->smp && probe.halo && probe.pid && probe.stage<2 && xnu_hang_after_ns && !launch_fail_ns) {
+                memset(xnu_hang,0,sizeof xnu_hang);
+                xnu_hang_start_ns=launch_fail_ns=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                atomic_store(&xnu_hang_state,1);
+                puts("HANG launch failure, sampling both CPUs");
+            } else if (done) return done==1 ? 0 : 6;
         }
 #endif
         unsigned writes = s->cr3_writes, waits = s->idle_waits;
@@ -701,6 +712,15 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
         unsigned commands = board ? board->commands : 0;
         unsigned native=0;
         if (s->smp) xnu_hang_sample(0, mem, s);
+#ifdef PT_NATIVE_PROBE
+        if (launch_fail_ns) {
+            uint64_t waited=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-launch_fail_ns;
+            if ((xnu_hang[0].dumped && (xnu_hang[1].dumped || waited>4000000000ull)) || waited>6000000000ull) {
+                if (!xnu_hang[0].dumped) { xnu_hang_threads(mem); xnu_hang_shot(mem); }
+                return 6;
+            }
+        }
+#endif
         if (dbt) {
             // Preserve the viewer, USB and process sampling boundaries.
             uint64_t budget=0x100000-(i&0xfffff);
@@ -753,8 +773,8 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
         }
 #endif
         if (!native && dbt) xnu_x87_fallback(0,mem,s,false);
-        X86Step result = native ? (X86Step){0} : x86_system_step(mem, s);
-        if (!native && dbt) { xnu_x87_fallback(0,mem,s,true); x86_dbt_flush(dbt); }
+        X86Step result = native ? (X86Step){0} : dbt ? x86_dbt_precise_step(dbt, mem, s) : x86_system_step(mem, s);
+        if (!native && dbt) xnu_x87_fallback(0,mem,s,true);
 #ifdef PT_XNU_PROFILE
         if (!native && dbt) {
             X86DBTReason reason=x86_dbt_reason(dbt);
@@ -991,6 +1011,7 @@ typedef struct {
     bool fast_x87, translate;
     uint64_t steps;
     X86DBTStats dbt_stats;
+    uint64_t step_stats[3];
     unsigned interrupts, idle_waits, page_faults, cr3_writes;
 } APThreadArg;
 
@@ -1045,7 +1066,7 @@ static void *ap_vcpu_main(void *opaque)
                 }
             }
             if (dbt) xnu_x87_fallback(1,&mem,&cpu,false);
-            X86Step r = x86_system_step(&mem, &cpu);
+            X86Step r = dbt ? x86_dbt_precise_step(dbt, &mem, &cpu) : x86_system_step(&mem, &cpu);
             if (dbt) xnu_x87_fallback(1,&mem,&cpu,true);
             if (r.status) {
                 fprintf(stderr, "SMP AP1 stop status=%u rip=%#" PRIx64 " addr=%#" PRIx64
@@ -1067,7 +1088,6 @@ static void *ap_vcpu_main(void *opaque)
                 break;
             }
             a->steps++;
-            if (dbt) x86_dbt_flush(dbt);
         }
     }
 out:
@@ -1077,6 +1097,7 @@ out:
     a->cr3_writes = cpu.cr3_writes;
     if (dbt) {
         a->dbt_stats = x86_dbt_stats(dbt);
+        x86_dbt_step_stats(dbt, a->step_stats);
         xnu_hvf_report(dbt, 1);
         x86_dbt_destroy(dbt);
     }
@@ -1271,6 +1292,8 @@ int main(int argc, char **argv)
                ap_arg.steps, ap_arg.dbt_stats.instructions, ap_arg.dbt_stats.user, ap_arg.dbt_stats.compat,
                ap_arg.dbt_stats.blocks, ap_arg.dbt_stats.compiled, ap_arg.dbt_stats.flushes, ap_arg.dbt_stats.exits,
                ap_arg.cr3_writes, ap_arg.interrupts, ap_arg.page_faults, ap_arg.idle_waits);
+        printf("SMP AP1 precise-steps whole=%" PRIu64 " targeted=%" PRIu64 " pages=%" PRIu64 "\n",
+               ap_arg.step_stats[0], ap_arg.step_stats[1], ap_arg.step_stats[2]);
     }
     if (smp_active) x86_smp_destroy(&smp_state);
 #ifdef PT_COMPARE_ROOT

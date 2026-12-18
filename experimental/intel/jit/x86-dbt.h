@@ -26,6 +26,15 @@ void x86_dbt_set_coherent(X86DBT *, bool coherent);
 void x86_dbt_set_watch_regions(X86DBT *, bool enabled);
 void x86_dbt_flush(X86DBT *);
 void x86_dbt_ram_written(X86DBT *, uint64_t pa, size_t len);
+// One instruction through the interpreter, then the invalidation it needs.
+// A user-mode instruction that stays in user mode with the same address
+// space and control registers can only have changed the pages it wrote:
+// those are invalidated like a device write. Anything else, or a doubt,
+// discards every translation as before. PT_XNU_STEP_FLUSH=1 always does.
+X86Step x86_dbt_precise_step(X86DBT *, X86Memory *, X86System *);
+// out[0] steps followed by a whole flush, out[1] by targeted invalidation,
+// out[2] pages those passed to x86_dbt_ram_written.
+void x86_dbt_step_stats(const X86DBT *, uint64_t out[3]);
 X86DBTStats x86_dbt_stats(const X86DBT *);
 bool x86_dbt_hvf_smp_stats(const X86DBT *, uint64_t out[11]);
 void x86_dbt_xflush_stats(const X86DBT *, uint64_t out[12]);

@@ -117,6 +117,11 @@ int x86_block_events(X86System *,X86Memory *);
 bool x86_block_fp(X86System *, X86Memory *, uint64_t, unsigned, X86Step *failure);
 bool x86_block_x87(X86System *, X86Memory *, uint64_t, unsigned, X86Step *failure);
 bool x86_stack_transfer(X86System *, uint8_t *ram, unsigned width, unsigned action);
+// Log the physical pages the calling thread resolves for writing, from begin
+// to end. False from end: more than X86_STEP_WRITES pages, the list is partial.
+enum { X86_STEP_WRITES = 16 };
+void x86_step_writes_begin(void);
+bool x86_step_writes_end(const uint64_t **pfn, unsigned *count);
 bool x86_stack_arith(X86System *, const uint8_t *ram, unsigned encoding);
 void x86_x87_sync_readonly(X86System *);
 void x86_x87_sync_all(X86System *);

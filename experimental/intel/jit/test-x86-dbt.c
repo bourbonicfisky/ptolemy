@@ -2861,6 +2861,309 @@ static void hvf_compat32_paths(void)
 }
 #endif
 
+// --- Targeted invalidation after a precise step (x86_dbt_precise_step) ---
+
+static void step_run(X86DBT *j, X86Memory *m, X86System *s, unsigned count)
+{
+    for (unsigned ran=0;ran<count;) {
+        unsigned n=x86_dbt_dispatch(j,m,s,count-ran,NULL);
+        if (!n) {
+            assert(x86_dbt_precise_step(j,m,s).status==STEP_OK);
+            n=1;
+        }
+        ran+=n;
+    }
+}
+
+static void step_reference(X86System *s, unsigned count)
+{
+    for (unsigned j=0;j<count;j++) assert(x86_system_step(&ref,s).status==STEP_OK);
+}
+
+static void step_same(const X86System *s, const X86System *expected, const char *what)
+{
+    if (memcmp(s,expected,sizeof *s) || memcmp(mirror,pages,sizeof pages)) {
+        fprintf(stderr,"precise step: %s rip=%llx expected=%llx eax=%llx/%llx cpu=%d ram=%d\n",what,
+                s->frame.rip,expected->frame.rip,s->frame.gpr[0],expected->frame.gpr[0],
+                memcmp(s,expected,sizeof *s)!=0,memcmp(mirror,pages,sizeof pages)!=0);
+        abort();
+    }
+    cases++;
+}
+
+static X86System step_user(bool wide)
+{
+    X86System s=cpu();
+    s.code64=wide;
+    s.segment[1]=wide ? 0x2b : 27;
+    s.mxcsr=0x1f80;
+    s.fcw=0x37f;
+    s.fpu_initialized=true;
+    return s;
+}
+
+// MOV dword [target],imm32 at `at`: absolute in 32-bit code, RIP-relative in 64-bit.
+static void step_store(uint64_t at, uint32_t target, uint32_t value, bool wide)
+{
+    uint8_t *c=mem.ram+at;
+    uint32_t disp=wide ? target-(uint32_t)(at+10) : target;
+    c[0]=0xc7; c[1]=0x05;
+    memcpy(c+2,&disp,4);
+    memcpy(c+6,&value,4);
+}
+
+static void step_expect(X86DBT *j, uint64_t whole, uint64_t targeted)
+{
+    uint64_t st[3];
+    x86_dbt_step_stats(j,st);
+    if (st[0]!=whole || st[1]!=targeted) {
+        fprintf(stderr,"precise step: whole=%llu targeted=%llu, expected %llu and %llu\n",
+                (unsigned long long)st[0],(unsigned long long)st[1],(unsigned long long)whole,(unsigned long long)targeted);
+        abort();
+    }
+}
+
+static void precise_step_paths(void)
+{
+    for (unsigned wide=0;wide<2;wide++) {
+        // 1. Self-modifying code: the interpreted store rewrites the immediate
+        //    of an instruction in a block that is already translated and hot.
+        {
+            setup();
+            X86DBT *j=x86_dbt_create();
+            assert(j);
+            x86_dbt_set_coherent(j,true);
+            memset(pages[4],0xcc,256);
+            memcpy(mem.ram+0x4000,(uint8_t[]){0xb8,0x11,0x11,0x11,0x11,0x01,0xc3,0xeb,0xf7},9);
+            step_store(0x4040,0x4001,0x22222222u,wide);
+            memcpy(mem.ram+0x404a,(uint8_t[]){0xeb,0xb4},2);
+            X86System s=step_user(wide), expected=s;
+            memcpy(mirror,pages,sizeof pages);
+            step_run(j,&mem,&s,9);
+            step_reference(&expected,9);
+            step_same(&s,&expected,"hot loop");
+            s.frame.rip=expected.frame.rip=0x4040;
+            assert(x86_dbt_precise_step(j,&mem,&s).status==STEP_OK);
+            step_reference(&expected,1);
+            step_run(j,&mem,&s,6);
+            step_reference(&expected,6);
+            assert((uint32_t)expected.frame.gpr[0]==0x22222222u);
+            step_same(&s,&expected,"self-modifying code");
+            step_expect(j,0,1);
+
+            // The same store repeated many times must not rebuild the cache:
+            // each one costs at most the block it rewrites.
+            uint64_t before=x86_dbt_stats(j).compiled;
+            for (unsigned k=0;k<64;k++) {
+                s.frame.rip=expected.frame.rip=0x4040;
+                assert(x86_dbt_precise_step(j,&mem,&s).status==STEP_OK);
+                step_reference(&expected,1);
+                step_run(j,&mem,&s,4);
+                step_reference(&expected,4);
+            }
+            step_same(&s,&expected,"repeated store");
+            step_expect(j,0,65);
+            assert(x86_dbt_stats(j).compiled-before<=64*4);
+
+            // A store to a page that holds no code or table invalidates nothing.
+            before=x86_dbt_stats(j).compiled;
+            step_store(0x4040,0x6100,0x33333333u,wide);
+            memcpy(mirror,pages,sizeof pages);
+            x86_dbt_flush(j);
+            s.frame.rip=expected.frame.rip=0x4000;
+            step_run(j,&mem,&s,6);
+            step_reference(&expected,6);
+            uint64_t warm=x86_dbt_stats(j).compiled;
+            for (unsigned k=0;k<64;k++) {
+                s.frame.rip=expected.frame.rip=0x4040;
+                assert(x86_dbt_precise_step(j,&mem,&s).status==STEP_OK);
+                step_reference(&expected,1);
+                step_run(j,&mem,&s,4);
+                step_reference(&expected,4);
+            }
+            step_same(&s,&expected,"data store");
+            // Only the jump after the store is new: the hot loop was never rebuilt.
+            assert(x86_dbt_stats(j).compiled-warm<=2);
+            (void)before;
+            x86_dbt_destroy(j);
+        }
+        // 2. Page-table change, data: the interpreted store repoints a leaf the
+        //    translator's read and write TLBs already cache.
+        {
+            setup();
+            X86DBT *j=x86_dbt_create();
+            assert(j);
+            x86_dbt_set_coherent(j,true);
+            memset(pages[4],0xcc,256);
+            uint8_t *c=mem.ram+0x4000;
+            uint32_t load=wide ? 0x6010-0x4006 : 0x6010, save=wide ? 0x6014-0x400c : 0x6014;
+            c[0]=0x8b; c[1]=0x05; memcpy(c+2,&load,4);     // mov eax,[0x6010]
+            c[6]=0x89; c[7]=0x05; memcpy(c+8,&save,4);     // mov [0x6014],eax
+            c[12]=0xeb; c[13]=0xf2;                        // jmp 0x4000
+            step_store(0x4040,0x3030,0x7067,wide);         // leaf 6 -> physical 0x7000
+            memcpy(mem.ram+0x404a,(uint8_t[]){0xeb,0xb4},2);
+            pages[6][2]=UINT64_C(0x00000000aaaa5555);
+            pages[7][2]=UINT64_C(0x00000000bbbb6666);
+            X86System s=step_user(wide), expected=s;
+            memcpy(mirror,pages,sizeof pages);
+            step_run(j,&mem,&s,9);
+            step_reference(&expected,9);
+            step_same(&s,&expected,"data loop");
+            s.frame.rip=expected.frame.rip=0x4040;
+            assert(x86_dbt_precise_step(j,&mem,&s).status==STEP_OK);
+            step_reference(&expected,1);
+            step_run(j,&mem,&s,7);
+            step_reference(&expected,7);
+            assert((uint32_t)expected.frame.gpr[0]==0xbbbb6666u && pages[7][2]==UINT64_C(0xbbbb6666bbbb6666));
+            step_same(&s,&expected,"data page-table change");
+            step_expect(j,0,1);
+            x86_dbt_destroy(j);
+        }
+        // 3. Page-table change, code: the leaf under translated code moves to a
+        //    frame holding different instructions.
+        {
+            setup();
+            X86DBT *j=x86_dbt_create();
+            assert(j);
+            x86_dbt_set_coherent(j,true);
+            memset(pages[4],0xcc,256);
+            memcpy(mem.ram+0x4000,(uint8_t[]){0xe9,0xfb,0x0f,0,0},5);           // jmp 0x5000
+            memcpy(mem.ram+0x4010,(uint8_t[]){0x01,0xc3,0xeb,0xec},4);          // add ebx,eax; jmp 0x4000
+            memcpy(mem.ram+0x5000,(uint8_t[]){0xb8,1,0,0,0,0xe9,0x06,0xf0,0xff,0xff},10); // mov eax,1; jmp 0x4010
+            memcpy(mem.ram+0x8000,(uint8_t[]){0xb8,2,0,0,0,0xe9,0x06,0xf0,0xff,0xff},10); // mov eax,2; jmp 0x4010
+            step_store(0x4040,0x3028,0x8067,wide);          // leaf 5 -> physical 0x8000
+            memcpy(mem.ram+0x404a,(uint8_t[]){0xeb,0xb4},2);
+            X86System s=step_user(wide), expected=s;
+            memcpy(mirror,pages,sizeof pages);
+            step_run(j,&mem,&s,15);
+            step_reference(&expected,15);
+            step_same(&s,&expected,"code loop");
+            s.frame.rip=expected.frame.rip=0x4040;
+            assert(x86_dbt_precise_step(j,&mem,&s).status==STEP_OK);
+            step_reference(&expected,1);
+            step_run(j,&mem,&s,8);
+            step_reference(&expected,8);
+            assert((uint32_t)expected.frame.gpr[0]==2);
+            step_same(&s,&expected,"code page-table change");
+            step_expect(j,0,1);
+            x86_dbt_destroy(j);
+        }
+    }
+    // 4. Cross-core: vCPU 0 interprets a store into code that only vCPU 1 has
+    //    translated. vCPU 1 must run the new bytes.
+    for (unsigned wide=0;wide<2;wide++) {
+        setup();
+        X86SMP smp;
+        assert(x86_smp_init(&smp,2,sizeof pages));
+        X86DBT *j0=x86_dbt_create(), *j1=x86_dbt_create();
+        assert(j0 && j1);
+        x86_dbt_set_coherent(j0,true);
+        x86_dbt_set_coherent(j1,true);
+        memset(pages[4],0xcc,256);
+        memcpy(mem.ram+0x4000,(uint8_t[]){0xb8,0x11,0x11,0x11,0x11,0x01,0xc3,0xeb,0xf7},9);
+        step_store(0x4040,0x4001,0x22222222u,wide);
+        memcpy(mem.ram+0x404a,(uint8_t[]){0xeb,0xfe},2);    // vCPU 0 parks here
+        X86System s0=step_user(wide), s1=step_user(wide);
+        s0.smp=s1.smp=&smp;
+        s0.apic_id=0;
+        s1.apic_id=1;
+        X86Memory m0=mem, m1=mem;
+        step_run(j1,&m1,&s1,9);
+        assert((uint32_t)s1.frame.gpr[0]==0x11111111u);
+        s0.frame.rip=0x4040;
+        assert(x86_dbt_precise_step(j0,&m0,&s0).status==STEP_OK && s0.frame.rip==0x404a);
+        step_expect(j0,0,1);
+        step_run(j1,&m1,&s1,3);
+        if ((uint32_t)s1.frame.gpr[0]!=0x22222222u) {
+            fprintf(stderr,"precise step: peer ran stale code, eax=%llx\n",s1.frame.gpr[0]);
+            abort();
+        }
+        // And the peer's own interpreted store reaches vCPU 0's translations.
+        step_run(j0,&m0,&s0,4);
+        s0.frame.rip=0x4000;
+        step_run(j0,&m0,&s0,6);
+        assert((uint32_t)s0.frame.gpr[0]==0x22222222u);
+        step_store(0x4040,0x4001,0x44444444u,wide);
+        x86_dbt_ram_written(j0,0x4000,4096);
+        x86_dbt_ram_written(j1,0x4000,4096);
+        s1.frame.rip=0x4040;
+        assert(x86_dbt_precise_step(j1,&m1,&s1).status==STEP_OK);
+        s0.frame.rip=0x4000;
+        step_run(j0,&m0,&s0,3);
+        assert((uint32_t)s0.frame.gpr[0]==0x44444444u);
+        cases+=2;
+        x86_dbt_destroy(j0);
+        x86_dbt_destroy(j1);
+        x86_smp_destroy(&smp);
+    }
+    // 5. Exceptions. An interpreted store that faults enters the kernel and
+    //    takes the whole flush; the write log does not leak into later
+    //    steps; and a translated block that faults after a targeted
+    //    invalidation still recovers the precise state.
+    {
+        setup();
+        X86DBT *j=x86_dbt_create();
+        assert(j);
+        x86_dbt_set_coherent(j,true);
+        X86System s=step_user(false);
+        s.idt=0x5000;
+        s.idt_limit=4095;
+        for (unsigned vector=0;vector<256;vector++)
+            pages[5][vector*2]=UINT64_C(0x00008e0000084100);
+        s.segment[2]=35;
+        s.gdt=0x7000;
+        s.gdt_limit=127;
+        s.tr=40;
+        pages[7][1]=UINT64_C(0x00af9b000000ffff);
+        pages[7][5]=UINT64_C(0x00008b0060000067);
+        pages[6][0]=UINT64_C(0x9000)<<32;
+        memset(pages[4],0xcc,512);
+        memcpy(mem.ram+0x4000,(uint8_t[]){0xb8,0x11,0x11,0x11,0x11,0x01,0xc3,0xeb,0xf7},9);
+        memcpy(mem.ram+0x4100,(uint8_t[]){0x90,0x90,0xeb,0xfe},4);
+        step_store(0x4040,0xa000,1,false);                  // unmapped: #PF
+        step_store(0x4060,0x4001,0x22222222u,false);        // patches the loop
+        memcpy(mem.ram+0x406a,(uint8_t[]){0xeb,0x14},2);    // jmp 0x4080
+        // 0x4080: mov eax,[0x4001]; mov [0xa010],eax (faults); the block is new after the patch.
+        memcpy(mem.ram+0x4080,(uint8_t[]){0xa1,0x01,0x40,0,0,0xa3,0x10,0xa0,0,0},10);
+        pages[3][10]=0;
+        X86System expected=s, user=s;
+        memcpy(mirror,pages,sizeof pages);
+        step_run(j,&mem,&s,9);
+        step_reference(&expected,9);
+        s.frame.rip=expected.frame.rip=0x4040;
+        assert(x86_dbt_precise_step(j,&mem,&s).status==STEP_OK);
+        step_reference(&expected,1);
+        assert(expected.code64 && expected.frame.rip==0x4100 && !(expected.segment[1]&3));
+        step_same(&s,&expected,"faulting store");
+        step_expect(j,1,0);
+        step_run(j,&mem,&s,2);
+        step_reference(&expected,2);
+        step_same(&s,&expected,"handler");
+        // Back in user mode: targeted again, then a fault inside a translated block.
+        s=expected=user;
+        s.frame.rip=expected.frame.rip=0x4000;
+        step_run(j,&mem,&s,9);
+        step_reference(&expected,9);
+        s.frame.rip=expected.frame.rip=0x4060;
+        assert(x86_dbt_precise_step(j,&mem,&s).status==STEP_OK);
+        step_reference(&expected,1);
+        step_expect(j,1,1);
+        step_run(j,&mem,&s,3);                              // jmp, mov eax, faulting store
+        step_reference(&expected,3);
+        assert(expected.frame.rip==0x4100 && (uint32_t)expected.frame.gpr[0]==0x22222222u);
+        step_same(&s,&expected,"fault after targeted invalidation");
+        // A kernel-mode step is never targeted.
+        uint64_t st[3];
+        x86_dbt_step_stats(j,st);
+        assert(x86_dbt_precise_step(j,&mem,&s).status==STEP_OK);
+        step_reference(&expected,1);
+        step_same(&s,&expected,"kernel step");
+        step_expect(j,st[0]+1,st[1]);
+        x86_dbt_destroy(j);
+    }
+    setup();
+}
+
 typedef struct {
     X86SMP *smp;
     uint8_t *ram;
@@ -3284,5 +3587,6 @@ int main(void)
     hvf_compat32_paths();
 #endif
     smp_dual_vcpu_paths();
+    precise_step_paths();
     printf("PASS %u ARM64 differential cases and dispatch guards\n",cases);
 }

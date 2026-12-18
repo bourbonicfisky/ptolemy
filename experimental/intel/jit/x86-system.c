@@ -377,7 +377,58 @@ _Thread_local uint64_t x86_changed, x86_refilled;
 _Thread_local uint64_t x86_f7_u32[2][8];
 #endif
 
+// The physical pages one precise step resolved for writing. Every paged
+// store goes through lookup() or x86_operand(), so with the log armed the
+// translator learns which pages an interpreted instruction may have changed
+// and need not discard every translation (x86_dbt_precise_step).
+static _Thread_local struct {
+    bool armed, overflow;
+    unsigned count;
+    uint64_t pfn[X86_STEP_WRITES];
+} step_writes;
+
+static inline void note_write(uint64_t physical)
+{
+    if (__builtin_expect(!step_writes.armed,1)) return;
+    uint64_t pfn=physical>>12;
+    for (unsigned i=0;i<step_writes.count;i++) if (step_writes.pfn[i]==pfn) return;
+    if (step_writes.count==X86_STEP_WRITES) step_writes.overflow=true;
+    else step_writes.pfn[step_writes.count++]=pfn;
+}
+
+static inline void note_operand(const X86Operand *o, unsigned bytes)
+{
+    if (o->status!=X86_MAPPED) return;
+    note_write(o->physical[0]);
+    if (o->first_bytes<bytes) note_write(o->physical[1]);
+}
+
+void x86_step_writes_begin(void)
+{
+    step_writes.armed=true;
+    step_writes.overflow=false;
+    step_writes.count=0;
+}
+
+bool x86_step_writes_end(const uint64_t **pfn, unsigned *count)
+{
+    bool complete=step_writes.armed && !step_writes.overflow;
+    step_writes.armed=false;
+    *pfn=step_writes.pfn;
+    *count=step_writes.count;
+    return complete;
+}
+
+static inline X86Walk lookup_walk(X86Memory *mem, uint64_t va, X86Access kind, bool user, bool hit_only, const X86Path **trace);
+
 static inline X86Walk lookup(X86Memory *mem, uint64_t va, X86Access kind, bool user, bool hit_only, const X86Path **trace)
+{
+    X86Walk w=lookup_walk(mem,va,kind,user,hit_only,trace);
+    if (kind==X86_WRITE && w.status==X86_MAPPED) note_write(w.physical);
+    return w;
+}
+
+static inline X86Walk lookup_walk(X86Memory *mem, uint64_t va, X86Access kind, bool user, bool hit_only, const X86Path **trace)
 {
     typedef struct {
         uint64_t tag, root, expected[4];
@@ -611,7 +662,10 @@ static X86Step data(Decode *d, uint64_t va, unsigned bytes, uint64_t *value, boo
             m.error = w.error;
             m.physical[0] = w.physical;
             m.fault_address = va;
-        } else m = x86_operand(mem, va, bytes, kind, user_mode(d->cpu));
+        } else {
+            m = x86_operand(mem, va, bytes, kind, user_mode(d->cpu));
+            if (store) note_operand(&m,bytes);
+        }
         if (d->scalar && m.status == X86_FALLBACK)
             return (X86Step){.status=STEP_REDISPATCH};
 #ifdef PT_XNU_PRIMARY
@@ -1202,6 +1256,7 @@ static X86Step smp_resolve_ram_write(Decode *d, uint64_t va, unsigned size, X86O
             out->physical[0] = w.physical;
         } else {
             *out = x86_operand(mem, va, size, X86_WRITE, user_mode(d->cpu));
+            note_operand(out,size);
             if (out->status != X86_MAPPED) return fault(out->status, out->fault_address, out->error);
         }
     } else if (va >= mem->size || size > mem->size - va) {
@@ -1460,6 +1515,7 @@ static X86Step vector_memory(Decode *d, uint64_t va, void *buffer, unsigned byte
     }
     X86Operand o = x86_operand(d->mem, va, bytes, access, user_mode(s));
     if (o.status != X86_MAPPED) return fault(o.status, o.fault_address, o.error);
+    if (store) note_operand(&o,bytes);
     for (unsigned i=0, at=0; at<bytes; ++i) {
         unsigned n = i ? bytes-at : o.first_bytes;
         uint8_t *p = d->mem->ram + o.physical[i], *part = (uint8_t *)buffer+at;
