@@ -1327,6 +1327,8 @@ static bool syscall_gate(X86System *s, uint64_t next, Kind gate)
 
 // Keep the 80-bit register payload intact. No conversion through host
 // double, including compares of adjacent extended-precision values.
+static bool x87_nan_trace;
+
 static PT_NO_SIMD bool stack_register(X86System *s, unsigned encoding)
 {
     if (!s->fpu_initialized || (s->cr0&12)) return false;
@@ -1398,6 +1400,7 @@ static PT_NO_SIMD bool stack_register(X86System *s, unsigned encoding)
         // otherwise take every NaN compare as a precise step.
         bool nan_x=(ex&32767)==32767 && (x<<1), nan_y=(ey&32767)==32767 && (y<<1);
         bool unordered=nan_x || nan_y;
+        if (unordered && x87_nan_trace) return false;
         if (unordered) {
             bool signalling=(nan_x && !(x&(UINT64_C(1)<<62))) || (nan_y && !(y&(UINT64_C(1)<<62)));
             if ((m&0xf8)==0xf0 || signalling) {
@@ -6256,6 +6259,10 @@ X86DBT *x86_dbt_create(void)
     c->smp_order=order_env ? atoi(order_env)!=0 : 1;
     const char *step_env=getenv("PT_XNU_STEP_FLUSH");
     c->step_flush_all=step_env && atoi(step_env)>0;
+    // PT_XNU_X87_NAN_TRACE=1: NaN compares become interpreted steps, so the
+    // run loop's x87 diagnostic sees them and their callers.
+    const char *nan_env=getenv("PT_XNU_X87_NAN_TRACE");
+    x87_nan_trace=nan_env && atoi(nan_env)>0;
     const char *smp_hvf_env=getenv("PT_XNU_SMP_HVF");
     c->smp_hvf=smp_hvf_env ? atoi(smp_hvf_env)!=0 : 0;
     const char *refine_env=getenv("PT_XNU_PT_REFINE");

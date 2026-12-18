@@ -120,6 +120,37 @@ static void xnu_x87_fallback(int cpu, X86Memory *mem, X86System *s, bool after)
         printf("x87-fallback cpu%d gpr",cpu);
         for (unsigned j=0;j<8;j++) printf(" %08" PRIx64,s->frame.gpr[j]);
         printf("\n");
+        // Callers by frame pointer, each with the code leading to its call
+        // and the first words of its frame.
+        if (!s->code64 && shown<=2) {
+            uint32_t bp=(uint32_t)s->frame.gpr[5];
+            for (unsigned f=0;f<10;f++) {
+                uint32_t next=0,ret=0;
+                if (!bp || !x86_peek(mem,bp,&next,4,true) || !x86_peek(mem,bp+4,&ret,4,true)) break;
+                printf("x87-fallback cpu%d frame%u ret=%08x code",cpu,f,ret);
+                for (unsigned j=0;j<96;j++) {
+                    uint8_t c=0;
+                    if (!x86_peek(mem,ret-96+j,&c,1,true)) break;
+                    printf("%s%02x",j ? "" : " ",c);
+                }
+                printf(" args");
+                for (unsigned j=0;j<8;j++) {
+                    uint32_t w=0;
+                    if (!x86_peek(mem,bp+8+4*j,&w,4,true)) break;
+                    printf(" %08x",w);
+                }
+                printf("\n");
+                if (next<=bp) break;
+                bp=next;
+            }
+            printf("x87-fallback cpu%d routine",cpu);
+            for (unsigned j=0;j<160;j++) {
+                uint8_t c=0;
+                if (!x86_peek(mem,s->frame.rip-96+j,&c,1,true)) break;
+                printf("%s%02x",j ? "" : " ",c);
+            }
+            printf("\n");
+        }
     }
     if (total==200 || total==5000) {
         printf("x87-fallback cpu%d histogram at %u:",cpu,total);
@@ -1295,6 +1326,14 @@ int main(int argc, char **argv)
         printf("SMP AP1 precise-steps whole=%" PRIu64 " targeted=%" PRIu64 " pages=%" PRIu64 "\n",
                ap_arg.step_stats[0], ap_arg.step_stats[1], ap_arg.step_stats[2]);
     }
+#ifdef PT_XNU_OPTICS
+    // Both vCPUs have stopped. Let the GPU's command thread finish, then
+    // detach its RAM-write hook before the state it reaches is destroyed.
+    if (disk && machine.gpu.card && machine.gpu.ram_written) {
+        pt_optics_drain(machine.gpu.card);
+        machine.gpu.ram_written=NULL;
+    }
+#endif
     if (smp_active) x86_smp_destroy(&smp_state);
 #ifdef PT_COMPARE_ROOT
     if (valid && root && !status) {
