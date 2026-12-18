@@ -1177,6 +1177,14 @@ func mainMenu(target: AnyObject) -> NSMenu {
     let save = item("Keep Snow Leopard Changes", #selector(PtolemyApp.toggleSnowChanges(_:)), to: target)
     save.state = NativeSnow.keepChanges ? .on : .off
     machine?.insertItem(save, at: 3)
+    let cores = [1, 2].map { count -> NSMenuItem in
+        let entry = item(count == 1 ? "1 Processor" : "2 Processors (Experimental)",
+                         #selector(PtolemyApp.chooseSnowProcessors(_:)), to: target)
+        entry.tag = count
+        entry.state = NativeSnow.processors == count ? .on : .off
+        return entry
+    }
+    machine?.insertItem(menu("Snow Leopard Processors", cores), at: 3)
     #endif
     bar.addItem(
         menu(
@@ -1225,8 +1233,17 @@ enum NativeSnow {
         } ?? panels[0]
     }
     static var resolution: String { panel(for: hostScreen(), choice: preference) }
+    // One processor is the default: it is the fastest and best tested. Two run
+    // the guest's second core on its own host thread, with the hypervisor path.
+    static let processorsKey = "NativeSnowProcessors"
+    static func processors(choice: Int) -> Int { choice == 2 ? 2 : 1 }
+    static var processors: Int { processors(choice: UserDefaults.standard.integer(forKey: processorsKey)) }
+    static func processorEnvironment(_ count: Int) -> [String: String] {
+        count == 2 ? ["PT_XNU_SMP": "2", "PT_XNU_SMP_HVF": "1"] : [:]
+    }
     static var specs: String {
-        "Radeon X1600 · Metal · 1 CPU · 1 GB · " + resolution.replacingOccurrences(of: "x", with: " × ")
+        "Radeon X1600 · Metal · \(processors == 2 ? "2 CPUs" : "1 CPU") · 1 GB · "
+            + resolution.replacingOccurrences(of: "x", with: " × ")
     }
     #else
     static let specs = "Native ARM64 translation · 1 CPU · 1 GB · 1024 × 768"
@@ -1313,6 +1330,7 @@ enum NativeSnow {
                              "TMPDIR": fm.temporaryDirectory.path, "PATH": "/usr/bin:/bin"]
         #if SNOW_PRIMARY
         child.environment?["PT_XNU_PANEL"] = resolution
+        child.environment?.merge(processorEnvironment(processors)) { _, new in new }
         if !check && keepChanges {
             child.environment?["PT_XNU_OVERLAY"] = disk.resolvingSymlinksInPath()
                 .appendingPathExtension("ptolemy.sqlite").path

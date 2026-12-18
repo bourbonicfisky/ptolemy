@@ -185,6 +185,12 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         sender.menu?.items.forEach { $0.state = $0 === sender ? .on : .off }
         refresh()
     }
+    @objc func chooseSnowProcessors(_ sender: NSMenuItem) {
+        guard intel == nil else { return }
+        UserDefaults.standard.set(NativeSnow.processors(choice: sender.tag), forKey: NativeSnow.processorsKey)
+        sender.menu?.items.forEach { $0.state = $0 === sender ? .on : .off }
+        refresh()
+    }
     #endif
     @objc func openIntel() { startSnow(nil) }
 
@@ -237,7 +243,8 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
     func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
         switch item.action {
         #if SNOW_PRIMARY
-        case #selector(chooseSnowPanel(_:)), #selector(toggleSnowChanges(_:)): return intel == nil && !busy
+        case #selector(chooseSnowPanel(_:)), #selector(toggleSnowChanges(_:)), #selector(chooseSnowProcessors(_:)):
+            return intel == nil && !busy
         #endif
         case #selector(openIntel): return intel == nil && !busy && form == nil
         case #selector(primaryAction): return primaryEnabled

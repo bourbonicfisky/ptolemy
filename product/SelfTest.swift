@@ -25,6 +25,10 @@ func productSelfTest() throws {
     try check(NativeSnow.panel(for: panelScreen, choice: "auto") == "1600x900", "Allow for title bar")
     try check(NativeSnow.panel(for: panelScreen, choice: "1920x1080") == "1920x1080", "Explicit panel")
     try check(NativeSnow.panel(for: panelScreen, choice: "bad") == "1600x900", "Invalid panel falls back")
+    try check(NativeSnow.processors(choice: 0) == 1 && NativeSnow.processors(choice: 7) == 1, "One processor by default")
+    try check(NativeSnow.processorEnvironment(1).isEmpty, "One processor needs no settings")
+    try check(NativeSnow.processorEnvironment(NativeSnow.processors(choice: 2))
+                  == ["PT_XNU_SMP": "2", "PT_XNU_SMP_HVF": "1"], "Two processors use the hypervisor path")
     #endif
     try NativeSnow.validate(intelDisk)
     var v2 = qcow
