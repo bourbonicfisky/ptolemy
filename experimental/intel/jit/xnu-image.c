@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
+unsigned xnu_smp_ncpus = 1;
 #ifdef PT_NATIVE_PROBE
 bool xnu_probe_media;
 #endif
@@ -80,13 +81,20 @@ static void acpi(uint8_t *ram, bool desktop)
     p = ram + MADT;
     put32(p+36, 0xfee00000);
     put32(p+40, 1);
+    unsigned mpos = 44;
+    unsigned ncpu = xnu_smp_ncpus > 1 ? (xnu_smp_ncpus > X86_MAX_VCPUS ? X86_MAX_VCPUS : xnu_smp_ncpus) : 1;
+    for (unsigned c = 0; c < ncpu; c++) {
+        const uint8_t lapic[8] = { 0, 8, (uint8_t)c, (uint8_t)c, 1, 0, 0, 0 };
+        memcpy(p + mpos, lapic, sizeof lapic);
+        mpos += sizeof lapic;
+    }
     const uint8_t controllers[] = {
-        0,8,0,0,1,0,0,0,             // processor 0, enabled
         1,12,1,0,0,0,0xc0,0xfe,0,0,0,0, // IOAPIC 1, GSI base 0
         2,10,0,0,2,0,0,0,0,0 // ISA IRQ 0 is wired to IOAPIC pin 2
     };
-    memcpy(p+44, controllers, sizeof(controllers));
-    table(p, "APIC", 44+sizeof(controllers), 1);
+    memcpy(p + mpos, controllers, sizeof(controllers));
+    mpos += sizeof(controllers);
+    table(p, "APIC", mpos, 1);
 
     p = ram + FADT;
     put32(p+36, FACS);
@@ -101,9 +109,20 @@ static void acpi(uint8_t *ram, bool desktop)
     table(p, "FACP", 116, 1);
     memcpy(ram+FACS, "FACS", 4);
     put32(ram+FACS+4, 64);
-    // Scope (\_PR) { Processor (CPU0, 0, 0, 0) {} }
-    const uint8_t aml[] = {
-        0x10,19,0x5c,'_','P','R','_',0x5b,0x83,11,'C','P','U','0',0,0,0,0,0,0,
+    // Scope (\_PR) { Processor (CPU0, 0, 0, 0) {} [Processor (CPU1, 1, 0, 0) {}] }
+    uint8_t pr_aml[64];
+    unsigned pr_len = 0;
+    pr_aml[pr_len++] = 0x10;
+    pr_aml[pr_len++] = (uint8_t)(6 + 13 * ncpu); // PkgLength (<= 63 for ncpu <= 4)
+    memcpy(pr_aml + pr_len, "\\_PR_", 5); pr_len += 5;
+    for (unsigned c = 0; c < ncpu; c++) {
+        const uint8_t proc[13] = {
+            0x5b, 0x83, 11, 'C', 'P', 'U', (uint8_t)('0' + c), (uint8_t)c, 0, 0, 0, 0, 0
+        };
+        memcpy(pr_aml + pr_len, proc, sizeof proc);
+        pr_len += sizeof proc;
+    }
+    const uint8_t hpet_aml[] = {
         // Scope (_SB) { Device (HPET) { _HID = PNP0103, _CRS = ... } }
         0x10,55,0x5c,'_','S','B','_',0x5b,0x82,47,'H','P','E','T',
         0x08,'_','H','I','D',0x0c,0x41,0xd0,0x01,0x03,
@@ -111,7 +130,9 @@ static void acpi(uint8_t *ram, bool desktop)
         0x22,1,0, 0x22,0,1, 0x22,0,8, // Separate IRQ resources 0, 8, 11
         0x86,9,0,1,0,0,0xd0,0xfe,0,4,0,0,0x79,0
     };
-    memcpy(ram+DSDT+36, aml, sizeof(aml));
+    unsigned aml_len = pr_len + sizeof(hpet_aml);
+    memcpy(ram+DSDT+36, pr_aml, pr_len);
+    memcpy(ram+DSDT+36+pr_len, hpet_aml, sizeof(hpet_aml));
     // Scope (_SB) { Device (PCI0) { _HID = PNP0A03, bus 0,
     // IO 1000..ffff, memory 40000000..febfffff, display at 02.0, SATA at 05.0,
     // _PRT maps USB on slot 4 to GSI 18 and SATA on slot 5 to GSI 19. } }
@@ -160,11 +181,11 @@ static void acpi(uint8_t *ram, bool desktop)
         0x47,1,0x70,0,0x70,0,1,4, 0x22,0,1, 0x79,0
     };
     if (desktop) {
-        memcpy(ram+DSDT+36+sizeof(aml), pci, sizeof(pci));
-        memcpy(ram+DSDT+36+sizeof(aml)+sizeof(pci), rtc, sizeof(rtc));
-        memcpy(ram+DSDT+36+sizeof(aml)+sizeof(pci)+sizeof(rtc),poweroff,sizeof(poweroff));
+        memcpy(ram+DSDT+36+aml_len, pci, sizeof(pci));
+        memcpy(ram+DSDT+36+aml_len+sizeof(pci), rtc, sizeof(rtc));
+        memcpy(ram+DSDT+36+aml_len+sizeof(pci)+sizeof(rtc),poweroff,sizeof(poweroff));
     }
-    table(ram+DSDT, "DSDT", 36+sizeof(aml)+(desktop ? sizeof(pci)+sizeof(rtc)+sizeof(poweroff) : 0), 2);
+    table(ram+DSDT, "DSDT", 36+aml_len+(desktop ? sizeof(pci)+sizeof(rtc)+sizeof(poweroff) : 0), 2);
 }
 
 bool xnu_attach_smc(X86Memory *mem, X86System *cpu, X86SMC *smc)

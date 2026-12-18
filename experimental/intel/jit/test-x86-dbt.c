@@ -2837,6 +2837,340 @@ static void hvf_compat32_paths(void)
 }
 #endif
 
+typedef struct {
+    X86SMP *smp;
+    uint8_t *ram;
+    size_t ram_size;
+    X86System cpu;
+    X86Memory mem;
+    uint64_t stop_rip;
+    bool wait_sipi;
+} SMPTestArg;
+
+static void *smp_vcpu_thread(void *opaque)
+{
+    SMPTestArg *a=opaque;
+    X86DBT *dbt=x86_dbt_create();
+    assert(dbt);
+    if (a->wait_sipi) {
+        X86SMPVCPU *v=&a->smp->vcpu[a->cpu.apic_id];
+        while (__atomic_load_n(&v->ap_state,__ATOMIC_ACQUIRE)!=X86_AP_START_SIPI) {
+            if (__atomic_load_n(&a->smp->stop,__ATOMIC_ACQUIRE)) goto done;
+            x86_smp_wait(a->smp,a->cpu.apic_id,0,false);
+        }
+        uint32_t vec=__atomic_load_n(&v->sipi_vector,__ATOMIC_ACQUIRE);
+        __atomic_store_n(&v->ap_state,X86_AP_RUNNING,__ATOMIC_RELEASE);
+        a->cpu.real_mode=true;
+        a->cpu.code64=false;
+        a->cpu.cr0=0x60000010u;
+        a->cpu.cr4=0;
+        a->cpu.efer=0;
+        a->cpu.segment[1]=(uint16_t)(vec<<8);
+        a->cpu.cs_base=(uint64_t)vec<<12;
+        a->cpu.frame.rip=0;
+        a->cpu.frame.rflags=2;
+    }
+    while (!__atomic_load_n(&a->smp->stop,__ATOMIC_ACQUIRE)) {
+        if (a->stop_rip && a->cpu.code64 && a->cpu.frame.rip==a->stop_rip) break;
+        unsigned n=x86_dbt_dispatch(dbt,&a->mem,&a->cpu,256,NULL);
+        if (!n) {
+            X86Step st=x86_system_step(&a->mem,&a->cpu);
+            if (st.status!=STEP_OK) {
+                fprintf(stderr,"SMP step fail cpu=%u status=%u rip=%#llx addr=%#llx rm=%u c64=%u cr0=%#llx\n",
+                        a->cpu.apic_id,(unsigned)st.status,(unsigned long long)a->cpu.frame.rip,
+                        (unsigned long long)st.address,a->cpu.real_mode,a->cpu.code64,(unsigned long long)a->cpu.cr0);
+                assert(st.status==STEP_OK);
+            }
+            x86_dbt_flush(dbt);
+        }
+    }
+done:
+    x86_dbt_destroy(dbt);
+    return NULL;
+}
+
+static void smp_dual_vcpu_paths(void)
+{
+    const size_t ram_size=2u<<20;
+    uint8_t *sram=calloc(1,ram_size);
+    assert(sram);
+    X86SMP smp;
+    assert(x86_smp_init(&smp,2,ram_size));
+
+    // Identity-map 0..2 MiB (2 MiB PDE at 0x13000) + LAPIC 0xfee00000 (4K PTE at 0x15000).
+    // PML4=0x1000, PDPT=0x12000, PD0=0x13000 (2M RAM), PD3=0x14000 -> PT_LAPIC=0x15000.
+    uint64_t *pml4=(uint64_t *)(sram+0x1000);
+    uint64_t *pdpt=(uint64_t *)(sram+0x12000);
+    uint64_t *pd0=(uint64_t *)(sram+0x13000);
+    uint64_t *pd3=(uint64_t *)(sram+0x14000);
+    uint64_t *pt_lapic=(uint64_t *)(sram+0x15000);
+    pml4[0]=0x12000u|0x27u;
+    pdpt[0]=0x13000u|0x27u;
+    pdpt[3]=0x14000u|0x27u;
+    pd0[0]=0x0000u|0xe7u; // 2 MiB identity RAM (P|RW|U|A|D|PS)
+    pd3[(0xfee00000u>>21)&511u]=0x15000u|0x27u;
+    pt_lapic[(0xfee00000u>>12)&511u]=0xfee00000u|0x73u; // P|RW|PWT|PCD|A|D
+
+    // GDT at 0x1800: 0x08=64-bit code, 0x10=data, 0x50=32-bit code (XNU layout), 0x80=32-bit data
+    uint64_t *gdt=(uint64_t *)(sram+0x1800);
+    gdt[0x08/8]=0x00af9a000000ffffull; // 64-bit ring 0 code (L=1,D=0)
+    gdt[0x10/8]=0x00cf92000000ffffull; // ring 0 data
+    gdt[0x50/8]=0x00cf9a000000ffffull; // 32-bit flat ring 0 code (L=0,D=1)
+    gdt[0x80/8]=0x00cf92000000ffffull; // 32-bit flat ring 0 data
+
+    // Test 1: Exact XNU 16-bit Real Mode -> 32-bit Protected -> 64-bit Long Mode via INIT+SIPI!
+    // Place AP trampoline at physical 0x2000 (SIPI vector 2).
+    // 0x2000: cli; cs addr32 data32 lgdt [0x40]; mov eax,cr0; inc ax; mov cr0,eax; data32 ljmp 0x50:0x201a
+    // 0x201a (32-bit): mov eax,0x80; mov ds/es/ss,eax; mov eax,0x20 (PAE); mov cr4,eax;
+    //   mov eax,0x1000; mov cr3,eax; mov ecx,0xc0000080; mov eax,0x100; xor edx,edx; wrmsr;
+    //   mov eax,0x80010001; mov cr0,eax; ljmp 0x08:0x2060
+    uint8_t rm_boot[]={
+        0xfa,                               // cli
+        0x2e,0x67,0x66,0x0f,0x01,0x15,0x40,0x00,0x00,0x00, // cs addr32 data32 lgdt [0x40]
+        0x0f,0x20,0xc0,                     // mov eax,cr0
+        0x40,                               // inc ax (sets PE=1)
+        0x0f,0x22,0xc0,                     // mov cr0,eax
+        0x66,0xea,0x1a,0x20,0x00,0x00,0x50,0x00, // data32 ljmp 0x50:0x201a
+        // 0x201a (32-bit flat protected mode):
+        0xb8,0x80,0x00,0x00,0x00,           // mov eax,0x80
+        0x8e,0xd8,0x8e,0xc0,0x8e,0xd0,      // mov ds/es/ss,eax
+        0xb8,0x20,0x00,0x00,0x00,           // mov eax,0x20 (CR4.PAE)
+        0x0f,0x22,0xe0,                     // mov cr4,eax
+        0xb8,0x00,0x10,0x00,0x00,           // mov eax,0x1000 (CR3)
+        0x0f,0x22,0xd8,                     // mov cr3,eax
+        0xb9,0x80,0x00,0x00,0xc0,           // mov ecx,0xc0000080 (EFER)
+        0xb8,0x00,0x01,0x00,0x00,           // mov eax,0x100 (LME)
+        0x31,0xd2,                          // xor edx,edx
+        0x0f,0x30,                          // wrmsr
+        0xb8,0x01,0x00,0x01,0x80,           // mov eax,0x80010001 (PG|WP|PE)
+        0x0f,0x22,0xc0,                     // mov cr0,eax
+        0xea,0x60,0x20,0x00,0x00,0x08,0x00, // ljmp 0x08:0x2060 (64-bit!)
+    };
+    assert(sizeof rm_boot<=0x60);
+    // GDTR at 0x2040: Wait — rm_boot is >0x40 bytes so place GDTR at 0x2050 and patch disp!
+    rm_boot[7]=0x58; // GDTR at 0x2058
+    memcpy(sram+0x2000,rm_boot,sizeof rm_boot);
+    uint16_t gdtr_lim=0x87;
+    uint32_t gdtr_base=0x1800;
+    memcpy(sram+0x2058,&gdtr_lim,2);
+    memcpy(sram+0x205a,&gdtr_base,4);
+    // 0x2060 (64-bit AP1 entry): read CPUID leaf 1 EBX>>24 -> [0x8000], RDMSR 0x1b -> [0x8008],
+    // store sentinel 0xCAFEBABE -> [0x8010], then loop at 0x2090!
+    uint8_t ap64[]={
+        0xb8,0x01,0x00,0x00,0x00,           // mov eax,1
+        0x0f,0xa2,                          // cpuid
+        0xc1,0xeb,0x18,                     // shr ebx,24
+        0x89,0x1c,0x25,0x00,0x80,0x00,0x00, // mov [0x8000],ebx
+        0xb9,0x1b,0x00,0x00,0x00,           // mov ecx,0x1b
+        0x0f,0x32,                          // rdmsr
+        0x89,0x04,0x25,0x08,0x80,0x00,0x00, // mov [0x8008],eax
+        0xc7,0x04,0x25,0x10,0x80,0x00,0x00,0xbe,0xba,0xfe,0xca, // mov dword [0x8010],0xcafebabe
+        0xeb,0xfe,                          // jmp $ (stop_rip)
+    };
+    memcpy(sram+0x2060,ap64,sizeof ap64);
+    uint64_t ap1_stop=0x2060+sizeof(ap64)-2;
+
+    // BSP code at 0x4000: send INIT then SIPI(vec=2) to AP1 via LAPIC 0xfee00310 / 0xfee00300,
+    // wait until [0x8010] == 0xcafebabe, then stop!
+    uint8_t bsp_init[]={
+        0xbf,0x00,0x00,0xe0,0xfe,           // mov edi,0xfee00000
+        0xc7,0x87,0x10,0x03,0x00,0x00,0x00,0x00,0x00,0x01, // mov dword [rdi+0x310], 1<<24
+        0xc7,0x87,0x00,0x03,0x00,0x00,0x00,0x45,0x00,0x00, // mov dword [rdi+0x300], 0x4500 (INIT assert)
+        0xc7,0x87,0x10,0x03,0x00,0x00,0x00,0x00,0x00,0x01, // mov dword [rdi+0x310], 1<<24
+        0xc7,0x87,0x00,0x03,0x00,0x00,0x02,0x46,0x00,0x00, // mov dword [rdi+0x300], 0x4602 (SIPI vec=2)
+        // poll:
+        0x8b,0x04,0x25,0x10,0x80,0x00,0x00, // mov eax,[0x8010]
+        0x3d,0xbe,0xba,0xfe,0xca,           // cmp eax,0xcafebabe
+        0x75,0xf2,                          // jne poll
+        0xeb,0xfe,                          // jmp $ (stop_rip)
+    };
+    memcpy(sram+0x4000,bsp_init,sizeof bsp_init);
+
+    SMPTestArg t0={.smp=&smp,.ram=sram,.ram_size=ram_size,.stop_rip=0x4000+sizeof(bsp_init)-2,.wait_sipi=false};
+    SMPTestArg t1={.smp=&smp,.ram=sram,.ram_size=ram_size,.stop_rip=ap1_stop,.wait_sipi=true};
+    t0.mem=(X86Memory){.ram=sram,.size=ram_size,.cr3=0x1000};
+    t1.mem=(X86Memory){.ram=sram,.size=ram_size,.cr3=0};
+    t0.cpu=(X86System){.frame={.rip=0x4000,.gpr={[4]=0x9000},.rflags=2},.cr0=0x80010033,.cr4=0x220,.efer=0xd01,.gdt=0x1800,.gdt_limit=0x87,.segment={0,0x08,0x10},.code64=true,.mxcsr=0x1f80,.svr=0x1ff,.dfr=UINT32_MAX,.apic_id=0,.smp=&smp};
+    t1.cpu=(X86System){.mxcsr=0x1f80,.svr=0x1ff,.dfr=UINT32_MAX,.apic_id=1,.smp=&smp};
+
+    pthread_t th1;
+    assert(pthread_create(&th1,NULL,smp_vcpu_thread,&t1)==0);
+    smp_vcpu_thread(&t0);
+    pthread_join(th1,NULL);
+    uint32_t ap_id=0, ap_msr=0, ap_magic=0;
+    memcpy(&ap_id,sram+0x8000,4);
+    memcpy(&ap_msr,sram+0x8008,4);
+    memcpy(&ap_magic,sram+0x8010,4);
+    assert(ap_id==1 && ap_msr==0xfee00800u && ap_magic==0xcafebabeu && t1.cpu.code64 && (t1.cpu.cr0&0x80000001u)==0x80000001u);
+
+    // Test 2: Concurrent LOCK INC + LOCK XADD + LOCK CMPXCHG + XCHG spinlock (50,000 iters/vCPU)
+    // Shared memory at 0x9000: [0]=lock_inc(8), [8]=lock_xadd(4), [16]=cas_cnt(8), [24]=spinlock(4), [32]=protected(8)
+    memset(sram+0x9000,0,64);
+    uint8_t atomic_stress[]={
+        0xb9,0x50,0xc3,0x00,0x00,           // mov ecx,50000
+        0xbb,0x00,0x90,0x00,0x00,           // mov ebx,0x9000
+        // loop (off 10):
+        0xf0,0x48,0xff,0x03,                // lock inc qword [rbx]
+        0xba,0x01,0x00,0x00,0x00,           // mov edx,1
+        0xf0,0x0f,0xc1,0x53,0x08,           // lock xadd [rbx+8],edx
+        // cas_loop (off 24):
+        0x48,0x8b,0x43,0x10,                // mov rax,[rbx+16]
+        0x48,0x8d,0x50,0x01,                // lea rdx,[rax+1]
+        0xf0,0x48,0x0f,0xb1,0x53,0x10,      // lock cmpxchg [rbx+16],rdx
+        0x75,0xf0,                          // jne cas_loop (-16)
+        // spin_acq (off 40):
+        0xba,0x01,0x00,0x00,0x00,           // mov edx,1
+        0x87,0x53,0x18,                     // xchg [rbx+24],edx (implicit LOCK!)
+        0x85,0xd2,                          // test edx,edx
+        0x75,0xf4,                          // jne spin_acq (-12)
+        0x48,0x8b,0x43,0x20,                // mov rax,[rbx+32] (non-atomic inside lock!)
+        0x48,0x83,0xc0,0x01,                // add rax,1
+        0x48,0x89,0x43,0x20,                // mov [rbx+32],rax
+        0xc7,0x43,0x18,0x00,0x00,0x00,0x00, // mov dword [rbx+24],0 (TSO release unlock!)
+        0xff,0xc9,                          // dec ecx
+        0x75,0xbf,                          // jne loop (-65 -> off 10)
+        0xeb,0xfe,                          // jmp $ (stop_rip)
+    };
+    memcpy(sram+0x5000,atomic_stress,sizeof atomic_stress);
+    t0.wait_sipi=t1.wait_sipi=false;
+    t0.stop_rip=t1.stop_rip=0x5000+sizeof(atomic_stress)-2;
+    t0.cpu.frame.rip=t1.cpu.frame.rip=0x5000;
+    t0.mem.cr3=t1.mem.cr3=0x1000;
+    assert(pthread_create(&th1,NULL,smp_vcpu_thread,&t1)==0);
+    smp_vcpu_thread(&t0);
+    pthread_join(th1,NULL);
+    uint64_t c_inc=0, c_cas=0, c_prot=0;
+    uint32_t c_xadd=0;
+    memcpy(&c_inc,sram+0x9000,8);
+    memcpy(&c_xadd,sram+0x9008,4);
+    memcpy(&c_cas,sram+0x9010,8);
+    memcpy(&c_prot,sram+0x9020,8);
+    assert(c_inc==100000 && c_xadd==100000 && c_cas==100000 && c_prot==100000);
+
+    // Test 3: TSO Message-Passing Litmus Test (50,000 iterations, ZERO fences — ordered by STLR/LDAPR!)
+    // [0x9100]=data, [0x9108]=flag, [0x9110]=errors
+    memset(sram+0x9100,0,32);
+    uint8_t mp_writer[]={
+        0xbb,0x00,0x91,0x00,0x00,           // mov ebx,0x9100
+        0xb8,0x01,0x00,0x00,0x00,           // mov eax,1
+        // loop (off 10):
+        0x89,0x03,                          // mov [rbx],eax (data = i)
+        0x89,0x43,0x08,                     // mov [rbx+8],eax (flag = i)
+        // wait_ack (off 15):
+        0x39,0x43,0x18,                     // cmp [rbx+24],eax (ack == i?)
+        0x75,0xfb,                          // jne wait_ack
+        0xff,0xc0,                          // inc eax
+        0x3d,0x51,0xc3,0x00,0x00,           // cmp eax,50001
+        0x75,0xed,                          // jne loop (-19)
+        0xeb,0xfe,                          // jmp $
+    };
+    uint8_t mp_reader[]={
+        0xbb,0x00,0x91,0x00,0x00,           // mov ebx,0x9100
+        0xb8,0x01,0x00,0x00,0x00,           // mov eax,1
+        // wait_flag (off 10):
+        0x39,0x43,0x08,                     // cmp [rbx+8],eax (flag == i?)
+        0x75,0xfb,                          // jne wait_flag
+        0x8b,0x13,                          // mov edx,[rbx] (read data)
+        0x39,0xc2,                          // cmp edx,eax
+        0x74,0x03,                          // je ok
+        0xff,0x43,0x10,                     // inc dword [rbx+16] (error!)
+        // ok:
+        0x89,0x43,0x18,                     // mov [rbx+24],eax (ack = i)
+        0xff,0xc0,                          // inc eax
+        0x3d,0x51,0xc3,0x00,0x00,           // cmp eax,50001
+        0x75,0xe6,                          // jne wait_flag (-26 -> off 10)
+        0xeb,0xfe,                          // jmp $
+    };
+    memcpy(sram+0x6000,mp_writer,sizeof mp_writer);
+    memcpy(sram+0x6100,mp_reader,sizeof mp_reader);
+    t0.cpu.frame.rip=0x6000; t0.stop_rip=0x6000+sizeof(mp_writer)-2;
+    t1.cpu.frame.rip=0x6100; t1.stop_rip=0x6100+sizeof(mp_reader)-2;
+    assert(pthread_create(&th1,NULL,smp_vcpu_thread,&t1)==0);
+    smp_vcpu_thread(&t0);
+    pthread_join(th1,NULL);
+    uint32_t mp_err=99, mp_ack=0;
+    memcpy(&mp_err,sram+0x9110,4);
+    memcpy(&mp_ack,sram+0x9118,4);
+    assert(mp_err==0 && mp_ack==50000);
+
+    // Test 4: Bidirectional Fixed IPI + HLT wakeup (100 round-trips!)
+    // IDT at 0x1900, vectors 0x40 -> 0x7000 (AP1 handler), 0x41 -> 0x7100 (BSP handler)
+    uint8_t *idt=sram+0x1900;
+    uint64_t h40=0x7000, h41=0x7100;
+    uint64_t d40_lo=(h40&0xffffu)|(0x08ull<<16)|(0x8e00ull<<32)|((h40&0xffff0000ull)<<32);
+    uint64_t d41_lo=(h41&0xffffu)|(0x08ull<<16)|(0x8e00ull<<32)|((h41&0xffff0000ull)<<32);
+    memcpy(idt+0x40*16,&d40_lo,8);
+    memcpy(idt+0x41*16,&d41_lo,8);
+    memset(sram+0x9200,0,32); // [0]=ap_cnt, [8]=bsp_cnt
+    // AP1 handler at 0x7000: inc [0x9200]; EOI; send IPI 0x41 to BSP(0); iretq
+    uint8_t ipi_ap_isr[]={
+        0x50,                               // push rax
+        0xff,0x04,0x25,0x00,0x92,0x00,0x00, // inc dword [0x9200]
+        0xb8,0x00,0x00,0xe0,0xfe,           // mov eax,0xfee00000
+        0xc7,0x80,0xb0,0x00,0x00,0x00,0x00,0x00,0x00,0x00, // EOI
+        0xc7,0x80,0x10,0x03,0x00,0x00,0x00,0x00,0x00,0x00, // dest=0
+        0xc7,0x80,0x00,0x03,0x00,0x00,0x41,0x40,0x00,0x00, // IPI vec=0x41
+        0x58,                               // pop rax
+        0x48,0xcf,                          // iretq
+    };
+    // BSP handler at 0x7100: inc [0x9208]; EOI; iretq
+    uint8_t ipi_bsp_isr[]={
+        0x50,
+        0xff,0x04,0x25,0x08,0x92,0x00,0x00, // inc dword [0x9208]
+        0xb8,0x00,0x00,0xe0,0xfe,
+        0xc7,0x80,0xb0,0x00,0x00,0x00,0x00,0x00,0x00,0x00, // EOI
+        0x58,
+        0x48,0xcf,
+    };
+    memcpy(sram+0x7000,ipi_ap_isr,sizeof ipi_ap_isr);
+    memcpy(sram+0x7100,ipi_bsp_isr,sizeof ipi_bsp_isr);
+    // AP1 main at 0x7200: sti; loop: hlt; cmp [0x9200],100; jb loop; cli; jmp $
+    uint8_t ipi_ap_main[]={
+        0xfb,                               // sti
+        0xf4,                               // hlt
+        0x83,0x3c,0x25,0x00,0x92,0x00,0x00,100, // cmp dword [0x9200],100
+        0x72,0xf5,                          // jb hlt
+        0xfa,                               // cli
+        0xeb,0xfe,                          // jmp $
+    };
+    // BSP main at 0x7300: sti; ecx=0; loop: send IPI 0x40 to AP1; inc ecx; wait: cmp [0x9208],ecx; jne wait; cmp ecx,100; jb loop; cli; jmp $
+    uint8_t ipi_bsp_main[]={
+        0xfb,                               // sti
+        0x31,0xc9,                          // xor ecx,ecx
+        0xbf,0x00,0x00,0xe0,0xfe,           // mov edi,0xfee00000
+        // loop (off 8):
+        0xc7,0x87,0x10,0x03,0x00,0x00,0x00,0x00,0x00,0x01, // dest=1
+        0xc7,0x87,0x00,0x03,0x00,0x00,0x40,0x40,0x00,0x00, // IPI vec=0x40
+        0xff,0xc1,                          // inc ecx
+        // wait (off 30):
+        0x39,0x0c,0x25,0x08,0x92,0x00,0x00, // cmp [0x9208],ecx
+        0x75,0xf7,                          // jne wait
+        0x83,0xf9,100,                      // cmp ecx,100
+        0x72,0xdc,                          // jb loop (-36 -> off 8)
+        0xfa,                               // cli
+        0xeb,0xfe,                          // jmp $
+    };
+    memcpy(sram+0x7200,ipi_ap_main,sizeof ipi_ap_main);
+    memcpy(sram+0x7300,ipi_bsp_main,sizeof ipi_bsp_main);
+    t0.cpu.idt=t1.cpu.idt=0x1900;
+    t0.cpu.idt_limit=t1.cpu.idt_limit=0x4ff;
+    t0.cpu.frame.gpr[4]=0xa000;
+    t1.cpu.frame.gpr[4]=0xb000;
+    t0.cpu.frame.rip=0x7300; t0.stop_rip=0x7300+sizeof(ipi_bsp_main)-2;
+    t1.cpu.frame.rip=0x7200; t1.stop_rip=0x7200+sizeof(ipi_ap_main)-2;
+    assert(pthread_create(&th1,NULL,smp_vcpu_thread,&t1)==0);
+    smp_vcpu_thread(&t0);
+    pthread_join(th1,NULL);
+    uint32_t ap_ipis=0, bsp_ipis=0;
+    memcpy(&ap_ipis,sram+0x9200,4);
+    memcpy(&bsp_ipis,sram+0x9208,4);
+    assert(ap_ipis==100 && bsp_ipis==100);
+
+    printf("PASS SMP dual-vCPU suite (INIT/SIPI real-mode->64-bit, 100k LOCK/XCHG atomics, 50k TSO MP litmus, 100 IPI+HLT round-trips)\n");
+    x86_smp_destroy(&smp);
+    free(sram);
+}
+
 int main(void)
 {
     setup();
@@ -2925,5 +3259,6 @@ int main(void)
 #ifdef PT_X86_HVF
     hvf_compat32_paths();
 #endif
+    smp_dual_vcpu_paths();
     printf("PASS %u ARM64 differential cases and dispatch guards\n",cases);
 }

@@ -29,6 +29,7 @@ bool xnu_load(const uint8_t *image, size_t length, const uint8_t *drivers,
 
 bool xnu_attach_smc(X86Memory *, X86System *, X86SMC *);
 
+extern unsigned xnu_smp_ncpus;
 #ifdef PT_NATIVE_PROBE
 extern bool xnu_probe_media;
 #endif

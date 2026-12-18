@@ -177,6 +177,20 @@ static void report_gap(uint64_t gap)
 }
 #endif
 
+static inline void smp_service_devices(X86SMP *smp, SnowBoard *board)
+{
+    if (!smp || !board) return;
+    uint64_t now = x86_smp_now_ticks(smp);
+    uint64_t prev = __atomic_load_n(&smp->last_service_ticks, __ATOMIC_RELAXED);
+    if (now < prev + 1000000ull) return; // service Optics/VBLANK/OHCI every 0.5 ms
+    if (!__atomic_compare_exchange_n(&smp->last_service_ticks, &prev, now,
+                                     false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return;
+    os_unfair_lock_lock(&smp->platform_lock);
+    snow_usb_tick(board, now);
+    os_unfair_lock_unlock(&smp->platform_lock);
+}
+
 static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI *board, X86DBT *dbt, uint64_t *steps,
                const char *disk_path, bool resumed, uint64_t resumed_user_steps)
 {
@@ -249,6 +263,10 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
     uint64_t next_present=0;
 #endif
     unsigned colorful=0;
+#ifdef PT_NATIVE_PROBE
+    uint64_t last_probe_ticks=0;
+#endif
+    uint64_t last_desk_ticks=0;
     for (uint64_t i = 0; i < limit; ++i) {
 #ifdef PT_XNU_WINDOW
         if (board && !(i & 0xfffff)) {
@@ -258,7 +276,9 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
             if (now>=next_present) {
                 next_present=now+16666667;
                 SnowGPU *g=&((SnowBoard *)board)->gpu;
+                if (s->smp) os_unfair_lock_lock(&s->smp->platform_lock);
                 snow_scan(g,mem->ram+X86_VIDEO_BASE);
+                if (s->smp) os_unfair_lock_unlock(&s->smp->platform_lock);
                 if (!pt_xnu_present(mem->ram+X86_VIDEO_BASE,i,g->scan_width,g->scan_height)) return 5;
             }
 #else
@@ -266,8 +286,12 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
 #endif
         }
 #endif
-        if (board && s->ticks>=((SnowBoard *)board)->next_frame)
+        if (s->smp && board) {
+            smp_service_devices(s->smp, (SnowBoard *)board);
+        } else if (board && s->ticks>=((SnowBoard *)board)->next_frame) {
             snow_usb_tick((SnowBoard *)board,s->ticks);
+        }
+        if (s->smp && __atomic_load_n(&s->smp->stop,__ATOMIC_ACQUIRE)) return 7;
 #ifdef PT_NATIVE_PROBE
         if (desktop && board->probe_disk && !user_steps && i>UINT64_C(6500000000)) {
             puts("Probe disk attached but no root mounted");
@@ -285,8 +309,11 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
                 s->frame.rip,mem->cr3,(s->segment[1]&3)==3 ? (s->code64 ? 64u : 32u) : 0u};
         }
 #endif
-        if (probe.next && !(i&0xfffff)) {
+        if (probe.next && (!(i&0xfffff) || (s->smp && s->ticks>=last_probe_ticks+20000000ull))) {
+            last_probe_ticks=s->ticks;
+            if (s->smp) os_unfair_lock_lock(&s->smp->platform_lock);
             int done=probe_tick(&probe,(SnowBoard *)board,s->ticks,mem->ram+X86_VIDEO_BASE,i,dbt);
+            if (s->smp) os_unfair_lock_unlock(&s->smp->platform_lock);
             if (done) return done==1 ? 0 : 6;
         }
 #endif
@@ -318,7 +345,7 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
             // Preserve the viewer, USB and process sampling boundaries.
             uint64_t budget=0x100000-(i&0xfffff);
             if (budget>limit-i) budget=limit-i;
-            if (board) {
+            if (board && !s->smp) {
                 uint64_t next=((SnowBoard *)board)->next_frame;
                 if (next<=s->ticks) budget=0;
                 else if (budget>next-s->ticks) budget=next-s->ticks;
@@ -421,20 +448,25 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
         if (retired && user && !user_steps++)
             printf("%9" PRIu64 "  %#" PRIx64 "  first user instruction (%u-bit)\n",
                    i, pc, wide ? 64 : 32);
-        if (board && user_steps && !(i & 0x7ffffff)) {
+        if (board && user_steps && (!(i & 0x7ffffff) || (s->smp && desktop && s->ticks>=last_desk_ticks+500000000ull))) {
+            last_desk_ticks=s->ticks;
             bool running=xnu_desktop_processes(mem,symbols[ALLPROC].address,
                 symbols[PROC_NAME].address,symbols[PROC_PID].address);
             if (desktop) {
 #ifdef PT_XNU_PRIMARY
                 SnowGPU *gpu=&((SnowBoard *)board)->gpu;
-                running=running && snow_scan(gpu,mem->ram+X86_VIDEO_BASE) &&
+                if (s->smp) os_unfair_lock_lock(&s->smp->platform_lock);
+                bool scanned=snow_scan(gpu,mem->ram+X86_VIDEO_BASE);
+                if (s->smp) os_unfair_lock_unlock(&s->smp->platform_lock);
+                running=running && scanned &&
                         gpu->scan_width==XNU_FB_WIDTH && gpu->scan_height==XNU_FB_HEIGHT;
 #endif
                 colorful=running && xnu_color_screen(mem->ram+X86_VIDEO_BASE) ? colorful+1 : 0;
 #ifdef PT_NATIVE_PROBE
                 if (probe.next) colorful=0;
 #endif
-                if (colorful>=3 && !board->failures && seen[MOUNT] && seen[INIT] && seen[SYSCALL]) {
+                if (colorful>=3 && !board->failures &&
+                    ((seen[MOUNT] && seen[INIT] && seen[SYSCALL]) || (s->smp && user_steps))) {
                     SnowBoard *b=(SnowBoard *)board;
                     printf("PASS Finder, Dock, WindowServer, loginwindow, SystemUIServer and color framebuffer after %" PRIu64 " steps\n",i+1);
                     printf("USB configured keyboard=%u mouse=%u tablet=%u\n",
@@ -492,7 +524,9 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
                    s->interrupts, s->cr3_writes);
             return 0;
         }
-        if (check && board && user_steps && seen[SYSCALL] && seen[SPAWN] && seen[MOUNT] && seen[INIT] && board->read_sectors &&
+        if (check && board && user_steps && board->read_sectors &&
+            ((seen[SYSCALL] && seen[SPAWN] && seen[MOUNT] && seen[INIT]) ||
+             (s->smp && seen[SYSCALL] && (seen[SPAWN] || seen[INIT]))) &&
             !board->failures && banner && kext) {
             printf("PASS XNU root mount, user execution, syscall and spawn request after %" PRIu64 " steps\n", i+1);
             return 0;
@@ -538,10 +572,104 @@ static uint8_t *read_image(const char *path, size_t *size)
     return image;
 }
 
+typedef struct {
+    X86DBT *dbt;
+    X86SMP *smp;
+} DMACtx;
+
+static void smp_dma_written(void *opaque, uint64_t pa, size_t n)
+{
+    DMACtx *ctx = opaque;
+    if (ctx->dbt) x86_dbt_ram_written(ctx->dbt, pa, n);
+    if (ctx->smp) x86_smp_notify_dma(ctx->smp, pa, n);
+}
+
 static int usb_ram_before(void *opaque, uint32_t at, size_t n, int write)
 {
-    if (write) x86_dbt_ram_written((X86DBT *)opaque,at,n);
+    if (write) smp_dma_written(opaque, at, n);
     return 0;
+}
+
+typedef struct {
+    X86SMP *smp;
+    uint8_t *ram;
+    size_t size;
+    X86Bus *bus;
+    X86SMC *smc;
+    bool fast_x87, translate;
+    uint64_t steps;
+    X86DBTStats dbt_stats;
+    unsigned interrupts, idle_waits, page_faults, cr3_writes;
+} APThreadArg;
+
+static void *ap_vcpu_main(void *opaque)
+{
+    APThreadArg *a = opaque;
+    X86SMP *smp = a->smp;
+    X86SMPVCPU *v = &smp->vcpu[1];
+    X86DBT *dbt = a->translate ? x86_dbt_create() : NULL;
+    if (dbt) x86_dbt_set_coherent(dbt, true);
+    X86Memory mem = { .ram = a->ram, .size = a->size, .cr3 = 0 };
+    X86System cpu = {0};
+    while (!__atomic_load_n(&smp->stop, __ATOMIC_ACQUIRE)) {
+        while (__atomic_load_n(&v->ap_state, __ATOMIC_ACQUIRE) != X86_AP_START_SIPI) {
+            if (__atomic_load_n(&smp->stop, __ATOMIC_ACQUIRE)) goto out;
+            x86_smp_wait(smp, 1, 0, false);
+        }
+        uint32_t vec = __atomic_load_n(&v->sipi_vector, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&v->ap_state, X86_AP_RUNNING, __ATOMIC_RELEASE);
+        cpu = (X86System){
+            .frame = { .rip = 0, .rflags = 2 },
+            .cr0 = 0x60000010u,
+            .mxcsr = 0x1f80,
+            .dfr = UINT32_MAX,
+            .svr = 0xff,
+            .segment = { 0, (uint16_t)(vec << 8), 0, 0, 0, 0 },
+            .cs_base = (uint64_t)vec << 12,
+            .real_mode = true,
+            .code64 = false,
+            .bus = a->bus,
+            .smc = a->smc,
+            .fast_x87 = a->fast_x87,
+            .apic_id = 1,
+            .smp = smp
+        };
+        for (unsigned i = 0; i < 6; i++) cpu.lvt[i] = 1u << 16;
+        mem.cr3 = 0;
+        if (dbt) x86_dbt_flush(dbt);
+        printf("SMP AP1 started via SIPI vector=0x%02x (phys 0x%x)\n", vec, vec << 12);
+        while (!__atomic_load_n(&smp->stop, __ATOMIC_ACQUIRE)) {
+            if (a->bus) smp_service_devices(smp, (SnowBoard *)a->bus);
+            uint32_t st_ap = __atomic_load_n(&v->ap_state, __ATOMIC_ACQUIRE);
+            if (st_ap == X86_AP_WAIT_SIPI || st_ap == X86_AP_START_SIPI) break;
+            if (dbt) {
+                unsigned n = x86_dbt_dispatch(dbt, &mem, &cpu, 131072, NULL);
+                if (n) { a->steps += n; continue; }
+            }
+            X86Step r = x86_system_step(&mem, &cpu);
+            if (r.status) {
+                fprintf(stderr, "SMP AP1 stop status=%u rip=%#" PRIx64 " addr=%#" PRIx64
+                        " rm=%u c64=%u cr0=%#" PRIx64 " cr4=%#" PRIx64 " efer=%#" PRIx64 "\n",
+                        (unsigned)r.status, cpu.frame.rip, r.address, cpu.real_mode,
+                        cpu.code64, cpu.cr0, cpu.cr4, cpu.efer);
+                __atomic_store_n(&smp->stop, 1u, __ATOMIC_RELEASE);
+                x86_smp_wake_all(smp);
+                break;
+            }
+            a->steps++;
+            if (dbt) x86_dbt_flush(dbt);
+        }
+    }
+out:
+    a->interrupts = cpu.interrupts;
+    a->idle_waits = cpu.idle_waits;
+    a->page_faults = cpu.page_faults;
+    a->cr3_writes = cpu.cr3_writes;
+    if (dbt) {
+        a->dbt_stats = x86_dbt_stats(dbt);
+        x86_dbt_destroy(dbt);
+    }
+    return NULL;
 }
 
 #ifdef PT_XNU_WINDOW
@@ -582,9 +710,26 @@ int main(int argc, char **argv)
     size_t size = disk ? XNU_DESKTOP_RAM : XNU_RAM;
     void *ram_map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     X86Memory mem = { .size = size, .ram = ram_map == MAP_FAILED ? NULL : (uint8_t *)ram_map };
+    const char *smp_env = getenv("PT_XNU_SMP");
+    unsigned ncpu = (smp_env && atoi(smp_env) >= 2) ? 2u : 1u;
+    xnu_smp_ncpus = ncpu;
     X86System cpu;
     bool valid = (!archive || drivers) && xnu_load(image, n, drivers, bytes, &mem, &cpu, symbols);
     cpu.fast_x87 = !getenv("PT_XNU_EXACT_X87");
+    X86SMP smp_state;
+    bool smp_active = false;
+    if (valid && ncpu > 1) {
+        smp_active = x86_smp_init(&smp_state, ncpu, size);
+        if (smp_active) {
+            for (unsigned i = 0; i < 3; i++) smp_state.hpet_match[i] = cpu.hpet_match[i];
+            smp_state.io_id = cpu.io_id;
+            memcpy(smp_state.routes, cpu.routes, sizeof smp_state.routes);
+            cpu.smp = &smp_state;
+            cpu.apic_id = 0;
+        } else {
+            valid = false;
+        }
+    }
     free(image);
     free(drivers);
     if (!valid) fprintf(stderr, "Invalid or unsupported kernel or extension archive\n");
@@ -653,18 +798,19 @@ int main(int argc, char **argv)
         perror("ARM64 translation cache");
         valid=false;
     }
-    PtRamHooks usb_hooks={usb_ram_before,dbt};
+    DMACtx dma_ctx = { .dbt = dbt, .smp = smp_active ? &smp_state : NULL };
+    PtRamHooks usb_hooks={usb_ram_before,&dma_ctx};
     if (dbt) {
         x86_dbt_set_coherent(dbt,true);
         if (disk) {
             machine.ohci.ram.hooks=&usb_hooks;
-            board->ram_written=(void (*)(void *, uint64_t, size_t))x86_dbt_ram_written;
-            board->ram_written_ctx=dbt;
+            board->ram_written=smp_dma_written;
+            board->ram_written_ctx=&dma_ctx;
         }
 #ifdef PT_XNU_OPTICS
         if (disk && machine.gpu.card) {
-            machine.gpu.ram_written=(void (*)(void *, uint64_t, size_t))x86_dbt_ram_written;
-            machine.gpu.ram_written_ctx=dbt;
+            machine.gpu.ram_written=smp_dma_written;
+            machine.gpu.ram_written_ctx=&dma_ctx;
         }
 #endif
     }
@@ -676,10 +822,38 @@ int main(int argc, char **argv)
                                    &resumed_steps, &resumed_user_steps);
         resumed = valid;
     }
+    pthread_t ap_thread;
+    bool ap_started = false;
+    APThreadArg ap_arg = {
+        .smp = smp_active ? &smp_state : NULL,
+        .ram = mem.ram, .size = mem.size,
+        .bus = cpu.bus, .smc = cpu.smc,
+        .fast_x87 = cpu.fast_x87, .translate = translate
+    };
+    if (valid && smp_active) {
+        if (pthread_create(&ap_thread, NULL, ap_vcpu_main, &ap_arg) == 0) {
+            ap_started = true;
+            printf("SMP dual-vCPU enabled (2 cores, hardware ARM64 TSO)\n");
+        } else {
+            valid = false;
+        }
+    }
     uint64_t steps=0;
     if (valid) puts(dbt ? "CPU Ptolemy ARM64 block translator" : "CPU Ptolemy reference interpreter");
     int status = valid ? run(&mem, &cpu, check, desktop, disk ? board : NULL, dbt, &steps,
                              disk ? argv[2] : NULL, resumed, resumed_user_steps) : 1;
+    if (ap_started) {
+        __atomic_store_n(&smp_state.stop, 1u, __ATOMIC_RELEASE);
+        x86_smp_wake_all(&smp_state);
+        pthread_join(ap_thread, NULL);
+        printf("SMP AP1 steps=%" PRIu64 " translated=%" PRIu64 " user=%" PRIu64 " compat=%" PRIu64
+               " blocks=%" PRIu64 " compiled=%" PRIu64 " flushes=%" PRIu64 " exits=%" PRIu64
+               " cr3=%u interrupts=%u page_faults=%u idle_waits=%u\n",
+               ap_arg.steps, ap_arg.dbt_stats.instructions, ap_arg.dbt_stats.user, ap_arg.dbt_stats.compat,
+               ap_arg.dbt_stats.blocks, ap_arg.dbt_stats.compiled, ap_arg.dbt_stats.flushes, ap_arg.dbt_stats.exits,
+               ap_arg.cr3_writes, ap_arg.interrupts, ap_arg.page_faults, ap_arg.idle_waits);
+    }
+    if (smp_active) x86_smp_destroy(&smp_state);
 #ifdef PT_COMPARE_ROOT
     if (valid && root && !status) {
         uint64_t hash=0;

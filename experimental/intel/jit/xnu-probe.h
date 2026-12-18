@@ -146,7 +146,7 @@ static int probe_menu(Probe *p,SnowBoard *b,uint64_t ticks,uint8_t *frame)
 
 // The installed Universal build opens a centered settings sheet. Require
 // the 1600x900 fixture and visible controls before sending guest clicks.
-static int probe_timedemo(Probe *p, SnowBoard *b, uint64_t ticks, const uint8_t *frame)
+static int probe_timedemo(Probe *p, SnowBoard *b, uint64_t ticks, uint8_t *frame)
 {
     if (p->stage==2) {
         printf("Halo observation complete, audio frames=%u nonzero=%u\n",
@@ -154,6 +154,9 @@ static int probe_timedemo(Probe *p, SnowBoard *b, uint64_t ticks, const uint8_t 
         return 1;
     }
     if (XNU_FB_WIDTH!=1600 || XNU_FB_HEIGHT!=900) return 2;
+#ifdef PT_XNU_PRIMARY
+    snow_scan(&b->gpu,frame);
+#endif
     const uint8_t *ok=frame+4*(615*1600+955);
     const uint8_t *box=frame+4*(411*1600+610);
     if (ok[0]<205 || ok[0]<ok[2]+35 || (!p->stage && box[2]<215) ||

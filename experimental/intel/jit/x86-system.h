@@ -2,6 +2,7 @@
 #pragma once
 #include "x86-interp.h"
 #include "x86-smc.h"
+#include "x86-smp.h"
 
 #define PT_HPET_ID UINT32_C(0x8086a201)
 
@@ -63,6 +64,13 @@ typedef struct {
     bool fast_x87;
     double st_fp64[8];
     X86SMC *smc;
+    X86SMP *smp;
+    uint8_t apic_id;
+    bool real_mode;
+    uint64_t cs_base;
+    uint32_t icr_lo, icr_hi;
+    uint32_t lapic_isr[8];
+    uint64_t tlb_flushes;
 #ifdef PT_XNU_PROFILE
     unsigned *profile_opcode;
     uint64_t translated_fences[3], precise_ae[11];

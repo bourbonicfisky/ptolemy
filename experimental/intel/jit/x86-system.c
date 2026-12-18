@@ -26,7 +26,7 @@ typedef struct {
     uint64_t pc;
     const uint8_t *fetch_page;
     unsigned rex, length;
-    bool gs, addr32, scalar;
+    bool gs, addr32, scalar, cs_override, lock;
 } Decode;
 
 typedef struct {
@@ -48,11 +48,31 @@ static unsigned timer_scale(const X86System *s)
     return 20u << ((code + 1) & 7);
 }
 
+static inline uint64_t sys_now_ticks(const X86System *s)
+{
+    return s->smp ? x86_smp_now_ticks(s->smp) : s->ticks;
+}
+
 // HPET is clocked at 10 MHz. Its 64-bit main counter stops while disabled.
 // Timers support edge-triggered one-shots routed through the IOAPIC.
 static uint64_t counter(const X86System *s)
 {
+    if (s->smp) {
+        const X86SMP *p = s->smp;
+        uint64_t now = x86_smp_now_ticks(p);
+        return p->hpet_count + (p->hpet_enabled && now > p->hpet_epoch ? (now - p->hpet_epoch) / 200 : 0);
+    }
     return s->hpet_count + (s->hpet_enabled ? (s->ticks - s->hpet_epoch) / 200 : 0);
+}
+
+static uint64_t next_hpet_locked(const X86System *s, unsigned *timer);
+
+static inline void smp_refresh_hpet_next_locked(const X86System *s)
+{
+    if (!s->smp) return;
+    unsigned t = 0;
+    uint64_t when = next_hpet_locked(s, &t);
+    __atomic_store_n(&s->smp->hpet_next_ticks, when, __ATOMIC_RELEASE);
 }
 
 static X86Step hpet(X86System *s, unsigned off, unsigned bytes, uint64_t *value, bool store)
@@ -62,60 +82,109 @@ static X86Step hpet(X86System *s, unsigned off, unsigned bytes, uint64_t *value,
     uint64_t bits = (*value << shift) & mask, v = 0;
     unsigned reg = off & ~7u;
     ++s->hpet_accesses;
+    X86SMP *p = s->smp;
+    if (p) os_unfair_lock_lock(&p->platform_lock);
+    bool *h_enabled = p ? &p->hpet_enabled : &s->hpet_enabled;
+    bool *h_legacy = p ? &p->hpet_legacy : &s->hpet_legacy;
+    uint64_t *h_count = p ? &p->hpet_count : &s->hpet_count;
+    uint64_t *h_epoch = p ? &p->hpet_epoch : &s->hpet_epoch;
+    uint32_t *h_status = p ? &p->hpet_status : &s->hpet_status;
+    uint32_t *h_mode = p ? p->hpet_mode : s->hpet_mode;
+    uint64_t *h_match = p ? p->hpet_match : s->hpet_match;
+    bool *h_fired = p ? p->hpet_fired : s->hpet_fired;
+    uint64_t now = sys_now_ticks(s);
+    bool bad = false;
     if (reg == 0) {
         v = (UINT64_C(100000000) << 32) | PT_HPET_ID;
     } else if (reg == 0x10) {
-        v = s->hpet_enabled | (s->hpet_legacy << 1);
+        v = *h_enabled | (*h_legacy << 1);
         if (store && !shift) {
-            s->hpet_legacy = (bits & 2) != 0;
-            s->hpet_count = counter(s);
-            s->hpet_epoch = s->ticks;
-            s->hpet_enabled = bits & 1;
+            *h_legacy = (bits & 2) != 0;
+            *h_count = counter(s);
+            *h_epoch = now;
+            *h_enabled = bits & 1;
         }
     } else if (reg == 0x20) {
-        v = s->hpet_status;
-        if (store) s->hpet_status &= ~bits;
+        v = *h_status;
+        if (store) *h_status &= ~bits;
     } else if (reg == 0xf0) {
         v = counter(s);
         if (store) {
-            s->hpet_count = (v & ~mask) | bits;
-            s->hpet_epoch = s->ticks;
+            *h_count = (v & ~mask) | bits;
+            *h_epoch = now;
         }
     } else if (reg >= 0x100 && reg < 0x160) {
         unsigned i = (reg - 0x100) / 32;
         if (!(reg & 31)) {
-            v = UINT64_C(0x00ffffff00000020) | s->hpet_mode[i];
+            v = UINT64_C(0x00ffffff00000020) | h_mode[i];
             if (store && !shift) {
-                if ((bits & 4) && (bits & 0x4108)) STOP;
-                s->hpet_mode[i] = bits & 0x3e06;
+                if ((bits & 4) && (bits & 0x4108)) bad = true;
+                else h_mode[i] = bits & 0x3e06;
             }
         } else if ((reg & 31) == 8) {
-            v = s->hpet_match[i];
+            v = h_match[i];
             if (store) {
-                s->hpet_match[i] = (v & ~mask) | bits;
-                s->hpet_fired[i] = false;
+                h_match[i] = (v & ~mask) | bits;
+                h_fired[i] = false;
             }
         }
-    } else STOP;
+    } else bad = true;
+    if (p) {
+        if (store) smp_refresh_hpet_next_locked(s);
+        os_unfair_lock_unlock(&p->platform_lock);
+    }
+    if (bad) STOP;
     if (!store) *value = (v & mask) >> shift;
     return OK;
 }
 
-static uint64_t next_hpet(const X86System *s, unsigned *timer)
+static uint64_t next_hpet_locked(const X86System *s, unsigned *timer)
 {
+    const X86SMP *p = s->smp;
+    bool enabled = p ? p->hpet_enabled : s->hpet_enabled;
+    if (!enabled) return 0;
+    const uint32_t *h_mode = p ? p->hpet_mode : s->hpet_mode;
+    const uint64_t *h_match = p ? p->hpet_match : s->hpet_match;
+    const bool *h_fired = p ? p->hpet_fired : s->hpet_fired;
+    uint64_t h_count = p ? p->hpet_count : s->hpet_count;
+    uint64_t h_epoch = p ? p->hpet_epoch : s->hpet_epoch;
     uint64_t next = 0;
-    if (!s->hpet_enabled) return 0;
     for (unsigned i = 0; i < 3; i++) {
-        if (!(s->hpet_mode[i] & 4) || s->hpet_fired[i]) continue;
-        uint64_t delta = s->hpet_match[i] - s->hpet_count;
-        if (delta > (UINT64_MAX - s->hpet_epoch) / 200) continue;
-        uint64_t when = s->hpet_epoch + 200 * delta;
+        if (!(h_mode[i] & 4) || h_fired[i]) continue;
+        uint64_t delta = h_match[i] - h_count;
+        if (delta > (UINT64_MAX - h_epoch) / 200) continue;
+        uint64_t when = h_epoch + 200 * delta;
         if (!next || when < next) {
             next = when;
             *timer = i;
         }
     }
     return next;
+}
+
+static uint64_t next_hpet(const X86System *s, unsigned *timer)
+{
+    if (!s->smp) return next_hpet_locked(s, timer);
+    (void)timer;
+    return __atomic_load_n(&s->smp->hpet_next_ticks, __ATOMIC_ACQUIRE);
+}
+
+static unsigned smp_resolve_dest(X86SMP *smp, unsigned self, unsigned dest, bool logical, unsigned shorthand)
+{
+    unsigned all = (1u << smp->ncpu) - 1u;
+    if (shorthand == 1) return 1u << self;
+    if (shorthand == 2) return all;
+    if (shorthand == 3) return all & ~(1u << self);
+    if (!logical) {
+        if (dest == 0xff) return all;
+        return dest < smp->ncpu ? (1u << dest) : 0;
+    }
+    unsigned mask = 0;
+    for (unsigned c = 0; c < smp->ncpu; c++) {
+        uint32_t ldr = __atomic_load_n(&smp->ldr[c], __ATOMIC_ACQUIRE) >> 24;
+        if (ldr & dest) mask |= 1u << c;
+    }
+    return mask;
 }
 
 static X86Step device(Decode *d, uint64_t va, unsigned bytes, uint64_t *value, bool store)
@@ -125,66 +194,129 @@ static X86Step device(Decode *d, uint64_t va, unsigned bytes, uint64_t *value, b
     if (w.status != X86_MAPPED) return fault(w.status, va, w.error);
     if ((w.physical & ~UINT64_C(4095)) == 0xfed00000)
         return hpet(s, w.physical & 4095, bytes, value, store);
-    if (s->bus && s->bus->mmio(s->bus, d->mem, w.physical, bytes, value, store))
-        return OK;
+    if (s->bus) {
+        if (s->smp) os_unfair_lock_lock(&s->smp->platform_lock);
+        bool handled = s->bus->mmio(s->bus, d->mem, w.physical, bytes, value, store);
+        if (s->smp) os_unfair_lock_unlock(&s->smp->platform_lock);
+        if (handled) return OK;
+    }
     if (bytes != 4) STOP;
     if ((w.physical & ~UINT64_C(4095)) == 0xfec00000) {
-        // Single IOAPIC. Retain the guest's routing table, with all external
-        // lines deasserted until the corresponding devices exist.
-        unsigned i = s->io_select;
+        // Single IOAPIC. Retain the guest's routing table.
+        X86SMP *p = s->smp;
+        if (p) os_unfair_lock_lock(&p->platform_lock);
+        uint32_t *io_sel = p ? &p->io_select : &s->io_select;
+        uint32_t *io_id = p ? &p->io_id : &s->io_id;
+        uint32_t *routes = p ? p->routes : s->routes;
+        unsigned i = *io_sel;
+        bool bad = false;
         if (w.physical == 0xfec00000) {
-            if (store) s->io_select = *value & 255;
+            if (store) *io_sel = *value & 255;
             else *value = i;
-        } else if (w.physical != 0xfec00010) STOP;
+        } else if (w.physical != 0xfec00010) bad = true;
         else if (i == 0 || i == 2) {
-            if (store && i == 0) s->io_id = *value & 0x0f000000;
-            if (!store) *value = s->io_id;
+            if (store && i == 0) *io_id = *value & 0x0f000000;
+            if (!store) *value = *io_id;
         } else if (i == 1) {
             if (!store) *value = (23u << 16) | 0x11;
         } else if (i >= 16 && i < 64) {
-            if (store) s->routes[i-16] = *value & (i & 1 ? 0xff000000 : 0x1afff);
-            else *value = s->routes[i-16];
-        } else STOP;
+            if (store) routes[i-16] = *value & (i & 1 ? 0xff000000 : 0x1afff);
+            else *value = routes[i-16];
+        } else bad = true;
+        if (p) os_unfair_lock_unlock(&p->platform_lock);
+        if (bad) STOP;
         return OK;
     }
     if ((w.physical & ~UINT64_C(4095)) != 0xfee00000)
         return fault(X86_FALLBACK, va, 0);
     unsigned offset = w.physical & 4095;
-    if (!store && (offset == 0x20 || offset == 0x30)) {
-        *value = offset == 0x20 ? 0 : 0x50014;
-        s->apic_reads++;
+    if (offset == 0x20 || (!store && offset == 0x30)) {
+        if (!store) {
+            *value = offset == 0x20 ? ((uint32_t)s->apic_id << 24) : 0x50014;
+            s->apic_reads++;
+        }
+        return OK;
+    }
+    if (offset == 0xa0 && !store) {
+        unsigned isr = s->smp ? x86_smp_highest_bit(s->lapic_isr) : s->in_service;
+        unsigned ppr = (s->tpr & 0xf0u) >= (isr & 0xf0u) ? (s->tpr & 0xffu) : (isr & 0xf0u);
+        *value = ppr;
         return OK;
     }
     if (offset == 0x3e0) {
         if (store) {
-            if (s->timer_initial && s->timer_divide != (*value & 11)) STOP;
+            if (!s->smp && s->timer_initial && s->timer_divide != (*value & 11)) STOP;
             s->timer_divide = *value & 11;
         } else *value = s->timer_divide;
         return OK;
     }
     if (offset == 0x380) {
         if (store) {
+            uint64_t now = sys_now_ticks(s);
             s->timer_initial = *value;
-            s->timer_start = s->ticks;
+            s->timer_start = now;
             s->deadline = s->timer_initial ?
-                s->ticks + (uint64_t)s->timer_initial * timer_scale(s) : 0;
+                now + (uint64_t)s->timer_initial * timer_scale(s) : 0;
         } else *value = s->timer_initial;
         return OK;
     }
     if (offset == 0x390 && !store) {
-        uint64_t elapsed = (s->ticks - s->timer_start) / timer_scale(s);
+        uint64_t now = sys_now_ticks(s);
+        uint64_t elapsed = now > s->timer_start ? (now - s->timer_start) / timer_scale(s) : 0;
         if ((s->lvt[0] & (1u << 17)) && s->timer_initial)
             elapsed %= s->timer_initial;
         *value = elapsed < s->timer_initial ? s->timer_initial - elapsed : 0;
         return OK;
     }
     if (offset == 0xb0 && store) {
-        s->in_service = 0;
+        if (s->smp) {
+            unsigned isr = x86_smp_highest_bit(s->lapic_isr);
+            if (isr) {
+                s->lapic_isr[isr >> 5] &= ~(1u << (isr & 31));
+                __atomic_fetch_and(&s->smp->vcpu[s->apic_id].isr[isr >> 5], ~(1u << (isr & 31)), __ATOMIC_ACQ_REL);
+            }
+        } else s->in_service = 0;
         return OK;
     }
     if (!store && offset >= 0x100 && offset < 0x280 && !(offset & 15)) {
-        unsigned vector = offset < 0x180 ? s->in_service : offset >= 0x200 ? s->pending : 0;
-        *value = vector && vector / 32 == (offset >> 4 & 7) ? 1u << (vector & 31) : 0;
+        if (s->smp) {
+            unsigned idx = (offset >> 4) & 7;
+            if (offset < 0x180) *value = s->lapic_isr[idx];
+            else if (offset < 0x200) *value = 0;
+            else *value = __atomic_load_n(&s->smp->vcpu[s->apic_id].irr[idx], __ATOMIC_ACQUIRE);
+        } else {
+            unsigned vector = offset < 0x180 ? s->in_service : offset >= 0x200 ? s->pending : 0;
+            *value = vector && vector / 32 == (offset >> 4 & 7) ? 1u << (vector & 31) : 0;
+        }
+        return OK;
+    }
+    if (offset == 0x310) {
+        if (store) s->icr_hi = (uint32_t)*value;
+        else *value = s->icr_hi;
+        return OK;
+    }
+    if (offset == 0x300) {
+        if (!store) {
+            *value = s->icr_lo & ~(1u << 12);
+            return OK;
+        }
+        s->icr_lo = (uint32_t)*value;
+        if (s->smp) {
+            unsigned vec = s->icr_lo & 255u;
+            unsigned mode = (s->icr_lo >> 8) & 7u;
+            bool logical = ((s->icr_lo >> 11) & 1u) != 0;
+            bool level = ((s->icr_lo >> 14) & 1u) != 0;
+            unsigned sh = (s->icr_lo >> 18) & 3u;
+            unsigned dest = s->icr_hi >> 24;
+            unsigned targets = smp_resolve_dest(s->smp, s->apic_id, dest, logical, sh);
+            for (unsigned c = 0; c < s->smp->ncpu; c++) {
+                if (!(targets & (1u << c))) continue;
+                if (mode == 0 || mode == 1) x86_smp_raise_irq(s->smp, c, (uint8_t)vec);
+                else if (mode == 4) x86_smp_raise_nmi(s->smp, c);
+                else if (mode == 5 && (level || !((s->icr_lo >> 15) & 1u))) x86_smp_send_init(s->smp, c);
+                else if (mode == 6) x86_smp_send_sipi(s->smp, c, (uint8_t)vec);
+            }
+        }
         return OK;
     }
     uint32_t *slot;
@@ -192,7 +324,7 @@ static X86Step device(Decode *d, uint64_t va, unsigned bytes, uint64_t *value, b
     else if (offset == 0xd0) slot = &s->ldr;
     else if (offset == 0xe0) slot = &s->dfr;
     else if (offset == 0x280) {
-        // Only the local timer is connected.
+        // Error Status Register: accept writes (clear) and return 0 on reads.
         if (!store) *value = 0;
         return OK;
     }
@@ -200,15 +332,25 @@ static X86Step device(Decode *d, uint64_t va, unsigned bytes, uint64_t *value, b
     else if (offset >= 0x320 && offset <= 0x370 && !(offset & 15))
         slot = &s->lvt[(offset - 0x320) >> 4];
     else return fault(X86_FALLBACK, va, 0);
-    if (store) *slot = *value;
-    else *value = *slot;
+    if (store) {
+        *slot = (uint32_t)*value;
+        if (s->smp) {
+            if (offset == 0xd0) __atomic_store_n(&s->smp->ldr[s->apic_id], *slot, __ATOMIC_RELEASE);
+            else if (offset == 0xe0) __atomic_store_n(&s->smp->dfr[s->apic_id], *slot, __ATOMIC_RELEASE);
+            else if (offset == 0xf0) __atomic_store_n(&s->smp->svr[s->apic_id], *slot, __ATOMIC_RELEASE);
+        }
+    } else *value = *slot;
     return OK;
 }
 
-// Single CPU. A guest store to any alias of the monitored
-// cache line disarms the wait, even if the stored value is unchanged.
+// A guest store to any alias of a monitored cache line disarms the wait.
 static void snoop(X86System *s, uint64_t physical, unsigned bytes)
 {
+    if (s->smp) {
+        x86_smp_snoop(s->smp, physical, bytes);
+        x86_smp_notify_write(s->smp, s->apic_id, physical, bytes);
+        return;
+    }
     if (s->monitor_armed && physical < s->monitored_line + 64 &&
         physical + bytes > s->monitored_line) s->monitor_armed = false;
 }
@@ -319,13 +461,57 @@ static inline X86Walk translated(X86Memory *mem, uint64_t va, X86Access kind, bo
     return lookup(mem,va,kind,user,false,NULL);
 }
 
+static unsigned smp_ioapic_target(X86SMP *p, uint32_t route_lo, uint32_t route_hi);
+static unsigned smp_deliverable_vector(const X86System *next);
+
+static bool smp_bus_needs_poll(const X86System *s)
+{
+    if (!s->bus) return false;
+    uint32_t lines = __atomic_load_n(&s->bus->levels, __ATOMIC_ACQUIRE) & 0xffffffu;
+    if (!lines) return false;
+    X86SMP *p = s->smp;
+    while (lines) {
+        unsigned pin = (unsigned)__builtin_ctz(lines);
+        lines &= lines - 1;
+        uint32_t route = __atomic_load_n(&p->routes[2 * pin], __ATOMIC_RELAXED);
+        if (route & 0x10000u) continue;
+        unsigned vec = route & 255u;
+        if (vec < 16) continue;
+        uint32_t route_hi = __atomic_load_n(&p->routes[2 * pin + 1], __ATOMIC_RELAXED);
+        unsigned target = smp_ioapic_target(p, route, route_hi);
+        uint32_t bit = 1u << (vec & 31);
+        uint32_t irr = __atomic_load_n(&p->vcpu[target].irr[vec >> 5], __ATOMIC_RELAXED);
+        uint32_t isr = __atomic_load_n(&p->vcpu[target].isr[vec >> 5], __ATOMIC_RELAXED);
+        if (!((irr | isr) & bit)) return true;
+    }
+    return false;
+}
+
 unsigned x86_block_budget(const X86System *s, unsigned limit)
 {
     // XNU starts in a flat protected-mode bootstrap. Recheck the mode
     // after every instruction until paging and long mode are both live.
+    if (s->real_mode) return 0;
     bool boot=!s->code64 && !user_mode(s);
     if (boot && !(s->cr0&1)) return 0;
     if (boot && limit>1) limit=1;
+    if (s->smp) {
+        X86SMPVCPU *v=&s->smp->vcpu[s->apic_id];
+        if (!boot && (!(s->cr0&PG) || (!s->code64 && !(s->efer&LMA)))) return 0;
+        if (__atomic_load_n(&s->smp->stop,__ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&v->code_flush_req,__ATOMIC_ACQUIRE)) return 0;
+        if (__atomic_load_n(&v->pending_any,__ATOMIC_ACQUIRE) && smp_deliverable_vector(s)) return 0;
+        if (smp_bus_needs_poll(s)) return 0;
+        if (s->shadow && limit>1) limit=1;
+        uint64_t now=x86_smp_now_ticks(s->smp);
+        if (s->deadline && s->deadline<=now) return 0;
+        unsigned timer=0;
+        uint64_t until=next_hpet(s,&timer);
+        if (until && until<=now) return 0;
+        // Keep SMP DBT slices bounded so cross-vCPU timers & IPIs stay responsive.
+        if (limit>131072) limit=131072;
+        return limit;
+    }
     if ((!boot && (!(s->cr0&PG) || (!s->code64 && !(s->efer&LMA)))) ||
         (!s->pending && !s->in_service && s->bus && s->bus->levels) ||
         (!s->shadow && (s->frame.rflags&512) && !s->in_service && (s->pending>>4)>((s->tpr>>4)&15)))
@@ -432,7 +618,12 @@ static X86Step data(Decode *d, uint64_t va, unsigned bytes, uint64_t *value, boo
         X86Bus *video=d->cpu->bus;
         if (m.status==X86_FALLBACK && video && video->video && (va&4095)<=4096-bytes) {
             X86Walk w=x86_video_walk(mem,va,kind,user_mode(d->cpu));
-            if (w.status==X86_MAPPED && video->video(video,w.physical,value,bytes,store)) return OK;
+            if (w.status==X86_MAPPED) {
+                if (d->cpu->smp) os_unfair_lock_lock(&d->cpu->smp->platform_lock);
+                bool ok=video->video(video,w.physical,value,bytes,store);
+                if (d->cpu->smp) os_unfair_lock_unlock(&d->cpu->smp->platform_lock);
+                if (ok) return OK;
+            }
         }
 #endif
         if (!user_mode(d->cpu) && m.status == X86_FALLBACK && !store && (va & 4095) <= 4096 - bytes) {
@@ -465,9 +656,12 @@ static X86Step data(Decode *d, uint64_t va, unsigned bytes, uint64_t *value, boo
             // PCI index/data ports accept narrow accesses. Preserve the byte
             // lane and width, with write permission checked by the walk.
             X86Bus *bus=d->cpu->bus;
-            if (w.status==X86_MAPPED && bus && bus->mmio &&
-                bus->mmio(bus,mem,w.physical+(va&3),bytes,value,store))
-                return OK;
+            if (w.status==X86_MAPPED && bus && bus->mmio) {
+                if (d->cpu->smp) os_unfair_lock_lock(&d->cpu->smp->platform_lock);
+                bool ok=bus->mmio(bus,mem,w.physical+(va&3),bytes,value,store);
+                if (d->cpu->smp) os_unfair_lock_unlock(&d->cpu->smp->platform_lock);
+                if (ok) return OK;
+            }
         }
         if (!user_mode(d->cpu) && m.status == X86_FALLBACK && (bytes == 4 || bytes == 8) && !(va & (bytes-1)))
             return device(d, va, bytes, value, store);
@@ -480,10 +674,14 @@ static X86Step data(Decode *d, uint64_t va, unsigned bytes, uint64_t *value, boo
         uint8_t *ram = mem->ram + m.physical[i], *part = (uint8_t *)value + offset;
         unsigned count = i ? bytes - offset : m.first_bytes;
         if (store) {
+            if (d->cpu->smp) __atomic_thread_fence(__ATOMIC_RELEASE);
             snoop(d->cpu, m.physical[i], count);
             memcpy(ram, part, count);
-        } else
+            if (d->cpu->smp) x86_smp_notify_write_pfn(d->cpu->smp, d->cpu->apic_id, m.physical[i] >> 12);
+        } else {
             memcpy(part, ram, count);
+            if (d->cpu->smp) __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        }
         offset += count;
     }
     return OK;
@@ -505,21 +703,22 @@ static X86Step fetch(Decode *d, unsigned bytes, uint64_t *v)
     for (unsigned i = 0; i < bytes; ++i) {
         // Fetch is sequential within one decode only. Never carry a
         // translation past a page crossing or instruction boundary.
-        unsigned offset = d->pc & 4095;
+        uint64_t linear = s->real_mode ? (s->cs_base + (uint16_t)d->pc) : d->pc;
+        unsigned offset = linear & 4095;
         if (!d->fetch_page || !offset) {
-            uint64_t pa = d->pc;
+            uint64_t pa = linear;
             if (s->cr0 & PG) {
-                X86Walk w = translated(d->mem, d->pc, X86_FETCH, user_mode(s));
+                X86Walk w = translated(d->mem, linear, X86_FETCH, user_mode(s));
                 if (w.status != X86_MAPPED)
-                    return fault(w.status, d->pc, w.error);
+                    return fault(w.status, linear, w.error);
                 pa = w.physical;
             }
             if (pa >= d->mem->size)
-                return fault(X86_FALLBACK, d->pc, 0);
+                return fault(X86_FALLBACK, linear, 0);
             d->fetch_page = d->mem->ram + (pa - offset);
         }
         *v |= (uint64_t)d->fetch_page[offset] << (i * 8);
-        d->pc++;
+        d->pc = s->real_mode ? (uint16_t)(d->pc + 1) : (d->pc + 1);
         d->length++;
     }
     return OK;
@@ -527,7 +726,7 @@ static X86Step fetch(Decode *d, unsigned bytes, uint64_t *v)
 
 static uint64_t narrow(Decode *d, uint64_t a)
 {
-    return d->cpu->code64 ? a : (uint32_t)a;
+    return d->cpu->code64 ? a : d->cpu->real_mode ? (uint16_t)a : (uint32_t)a;
 }
 
 static X86Step modrm(Decode *d, unsigned m, Operand *out)
@@ -538,6 +737,21 @@ static X86Step modrm(Decode *d, unsigned m, Operand *out)
         return OK;
     out->memory = true;
     uint64_t *g = d->cpu->frame.gpr, b;
+    if (d->cpu->real_mode && !d->addr32) {
+        if (!mod && base == 6) {
+            TRY(fetch(d, 2, &b));
+            out->base = b;
+            return OK;
+        }
+        static const int8_t r1[8] = { BX, BX, BP, BP, SI, DI, BP, BX };
+        static const int8_t r2[8] = { SI, DI, SI, DI, -1, -1, -1, -1 };
+        uint16_t addr = (uint16_t)g[r1[base]];
+        if (r2[base] >= 0) addr += (uint16_t)g[r2[base]];
+        if (mod == 1) { TRY(fetch(d, 1, &b)); addr += (int8_t)b; }
+        else if (mod == 2) { TRY(fetch(d, 2, &b)); addr += (uint16_t)b; }
+        out->base = addr;
+        return OK;
+    }
     bool sib = base == 4;
     if (sib) {
         TRY(fetch(d, 1, &b));
@@ -564,6 +778,8 @@ static X86Step modrm(Decode *d, unsigned m, Operand *out)
 static uint64_t address(Decode *d, Operand o)
 {
     uint64_t a = o.base + (o.relative ? d->pc : 0);
+    if (d->cpu->real_mode)
+        return (d->addr32 ? (uint32_t)a : (uint16_t)a) + (d->cs_override ? d->cpu->cs_base : 0);
     return d->addr32 ? (uint32_t)a : narrow(d, a);
 }
 
@@ -690,9 +906,14 @@ static X86Step segment(Decode *d, unsigned which, uint16_t selector)
         (desc & UINT64_C(0xff0000ffffff0000)))
         STOP;
     if (which == 1) {
-        if (!(s->efer & LMA) || ((desc >> 53) & 3) != 1)
-            STOP;
-        s->code64 = true;
+        unsigned flags = (desc >> 53) & 3;
+        if ((s->efer & LMA) && flags == 1) {
+            s->code64 = true;
+            s->real_mode = false;
+        } else if (!(s->efer & LMA) && flags == 2) {
+            s->code64 = false;
+            s->real_mode = false;
+        } else STOP;
     } else if (((desc >> 53) & 7) != 6) {
         STOP;
     }
@@ -710,6 +931,18 @@ static X86Step idle(Decode *d, bool break_masked)
 {
     X86System *s = d->cpu;
     if (!(s->frame.rflags & 512) && !break_masked) STOP;
+    if (s->smp) {
+        uint64_t wake = 0;
+        if (!(s->lvt[0] & 65536) && ((s->lvt[0] >> 4) & 15) > ((s->tpr >> 4) & 15))
+            wake = s->deadline;
+        unsigned timer = 0;
+        uint64_t when = next_hpet(s, &timer);
+        if (when && (!wake || when < wake)) wake = when;
+        x86_smp_wait(s->smp, s->apic_id, wake, break_masked);
+        s->ticks = x86_smp_now_ticks(s->smp);
+        ++s->idle_waits;
+        return OK;
+    }
     if (!s->pending) {
         if (!(s->svr & 256) || s->in_service) STOP;
         uint64_t wake = 0;
@@ -731,11 +964,23 @@ static X86Step model_register(X86System *s, unsigned op)
     uint64_t *g=s->frame.gpr,v;
     uint64_t *slot;
     switch ((uint32_t)g[CX]) {
-    case 0x1b: // IA32_APIC_BASE, enabled bootstrap processor
-        if (op != 0x32) STOP;
-        g[AX] = 0xfee00900;
-        g[DX] = 0;
+    case 0x10: // IA32_TSC
+        if (!s->smp) STOP;
+        if (op == 0x32) {
+            uint64_t t = x86_smp_now_ticks(s->smp);
+            g[AX] = (uint32_t)t;
+            g[DX] = t >> 32;
+        }
         return OK;
+    case 0x1b: // IA32_APIC_BASE, enabled BSP (apic_id==0) or AP
+        if (op == 0x32) {
+            g[AX] = 0xfee00800u | (s->apic_id == 0 ? 0x100u : 0u);
+            g[DX] = 0;
+            return OK;
+        }
+        if (s->smp && ((((g[DX] << 32) | (uint32_t)g[AX]) & ~UINT64_C(0xfff)) == 0xfee00000ull))
+            return OK;
+        STOP;
     case 0x198: // PERF_STATUS, 20x the 100 MHz platform bus
         if (op != 0x32) STOP;
         g[AX] = 20 << 8;
@@ -822,12 +1067,26 @@ static X86Step monitor_wait(Decode *d, unsigned m)
         uint64_t va = d->addr32 ? (uint32_t)g[AX] : g[AX];
         X86Walk w = x86_walk(d->mem, va, X86_READ, false);
         if (w.status != X86_MAPPED) return fault(w.status, va, w.error);
-        s->monitored_line = w.physical & ~UINT64_C(63);
-        s->monitor_armed = true;
+        uint64_t line = w.physical & ~UINT64_C(63);
+        if (s->smp) {
+            X86SMPVCPU *v = &s->smp->vcpu[s->apic_id];
+            __atomic_store_n(&v->monitored_line, line, __ATOMIC_RELAXED);
+            __atomic_store_n(&v->monitor_armed, 1u, __ATOMIC_RELEASE);
+        } else {
+            s->monitored_line = line;
+            s->monitor_armed = true;
+        }
         return OK;
     }
     if (m == 0xc9 && s->code64) { // MWAIT
         if ((uint32_t)g[CX] > 1) STOP;
+        if (s->smp) {
+            X86SMPVCPU *v = &s->smp->vcpu[s->apic_id];
+            if (!__atomic_load_n(&v->monitor_armed, __ATOMIC_ACQUIRE)) return OK;
+            X86Step r = idle(d, g[CX] & 1);
+            __atomic_store_n(&v->monitor_armed, 0u, __ATOMIC_RELEASE);
+            return r;
+        }
         if (!s->monitor_armed) return OK;
         s->monitor_armed = false;
         return idle(d, g[CX] & 1);
@@ -890,7 +1149,9 @@ static X86Step control(Decode *d, unsigned op)
     if (op == 1) {
         Operand o;
         TRY(modrm(d, m, &o));
-        if (!o.memory || (field != 2 && field != 3)) STOP;
+        if (!o.memory) STOP;
+        if (field == 7) { s->tlb_flushes++; return OK; } // INVLPG: flush DBT TLBs on next slice
+        if (field != 2 && field != 3) STOP;
         uint64_t a = address(d, o);
         return load_table(d,field,a);
     }
@@ -915,12 +1176,68 @@ static X86Step control(Decode *d, unsigned op)
             s->efer |= LMA;
         } else if (s->code64) STOP;
         else s->efer &= ~(uint64_t)LMA;
+        s->tlb_flushes++;
     } else if (field == 3) {
         if ((v & 4095) || v >= d->mem->size) STOP;
         s->cr3_writes++;
+        s->tlb_flushes++;
     } else if ((v & ~UINT64_C(0x7ff)) || ((s->cr0 & PG) && !(v & PAE))) STOP;
+    else s->tlb_flushes++;
     *reg = v;
     return OK;
+}
+
+static X86Step smp_resolve_ram_write(Decode *d, uint64_t va, unsigned size, X86Operand *out)
+{
+    X86Memory *mem = d->mem;
+    *out = (X86Operand){ .first_bytes = size, .physical = {va} };
+    if (d->cpu->cr0 & PG) {
+        if ((va & 4095) <= 4096 - size) {
+            X86Walk w = translated(mem, va, X86_WRITE, user_mode(d->cpu));
+            if (w.status != X86_MAPPED) return fault(w.status, va, w.error);
+            out->physical[0] = w.physical;
+        } else {
+            *out = x86_operand(mem, va, size, X86_WRITE, user_mode(d->cpu));
+            if (out->status != X86_MAPPED) return fault(out->status, out->fault_address, out->error);
+        }
+    } else if (va >= mem->size || size > mem->size - va) {
+        return fault(X86_FALLBACK, va, 0);
+    }
+    return OK;
+}
+
+static uint64_t smp_cas_size(uint8_t *p, unsigned size, uint64_t *exp, uint64_t desired)
+{
+    if (size == 1) {
+        uint8_t e = (uint8_t)*exp;
+        bool ok = __atomic_compare_exchange_n(p, &e, (uint8_t)desired, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+        *exp = e;
+        return ok;
+    }
+    if (size == 2) {
+        uint16_t e = (uint16_t)*exp;
+        bool ok = __atomic_compare_exchange_n((uint16_t *)p, &e, (uint16_t)desired, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+        *exp = e;
+        return ok;
+    }
+    if (size == 4) {
+        uint32_t e = (uint32_t)*exp;
+        bool ok = __atomic_compare_exchange_n((uint32_t *)p, &e, (uint32_t)desired, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+        *exp = e;
+        return ok;
+    }
+    uint64_t e = *exp;
+    bool ok = __atomic_compare_exchange_n((uint64_t *)p, &e, desired, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+    *exp = e;
+    return ok;
+}
+
+static uint64_t smp_load_size(const uint8_t *p, unsigned size)
+{
+    if (size == 1) return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+    if (size == 2) return __atomic_load_n((const uint16_t *)p, __ATOMIC_ACQUIRE);
+    if (size == 4) return __atomic_load_n((const uint32_t *)p, __ATOMIC_ACQUIRE);
+    return __atomic_load_n((const uint64_t *)p, __ATOMIC_ACQUIRE);
 }
 
 static X86Step alu(Decode *d, unsigned kind, Operand dst, uint64_t b, unsigned size, bool test)
@@ -930,6 +1247,52 @@ static X86Step alu(Decode *d, unsigned kind, Operand dst, uint64_t b, unsigned s
     bool cin = (kind == 2 || kind == 3) && (flags & CF);
     if (kind == 2) kind = 0;
     if (kind == 3) kind = 5;
+    if (d->lock && s->smp && dst.memory && !test && kind != 7) {
+        uint64_t va = address(d, dst) + (d->gs ? s->gs_base : 0);
+        X86Operand m;
+        TRY(smp_resolve_ram_write(d, va, size, &m));
+        if (m.first_bytes == size && !(m.physical[0] & (size - 1))) {
+            uint8_t *ram = d->mem->ram + m.physical[0];
+            a = smp_load_size(ram, size);
+            for (;;) {
+                switch (kind) {
+                case 0: value = a + b + cin; break;
+                case 1: value = a | b; break;
+                case 4: value = a & b; break;
+                case 5: value = a - b - cin; break;
+                default: value = a ^ b; break;
+                }
+                value &= mask;
+                if (smp_cas_size(ram, size, &a, value)) break;
+            }
+            snoop(s, m.physical[0], size);
+            x86_smp_notify_write_pfn(s->smp, s->apic_id, m.physical[0] >> 12);
+        } else {
+            os_unfair_lock_lock(&s->smp->platform_lock);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            TRY(access_op(d, dst, size, &a, false));
+            switch (kind) {
+            case 0: value = a + b + cin; break;
+            case 1: value = a | b; break;
+            case 4: value = a & b; break;
+            case 5: value = a - b - cin; break;
+            default: value = a ^ b; break;
+            }
+            value &= mask;
+            X86Step wr = access_op(d, dst, size, &value, true);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            os_unfair_lock_unlock(&s->smp->platform_lock);
+            if (wr.status) return wr;
+        }
+        if (kind == 1 || kind == 4 || kind == 6)
+            flags = arithmetic_flags(flags, value, 0, value, size, false);
+        else
+            flags = arithmetic_flags(flags, a, b, value, size, kind != 0);
+        if (cin && (kind == 0 ? value == a : a == (b & mask)))
+            flags |= CF;
+        s->frame.rflags = flags;
+        return OK;
+    }
     TRY(access_op(d, dst, size, &a, false));
     switch (kind) {
     case 0: value = a + b + cin; break;
@@ -951,10 +1314,11 @@ static X86Step alu(Decode *d, unsigned kind, Operand dst, uint64_t b, unsigned s
     return OK;
 }
 
-// Single-vCPU bootstrap identity. CPUID describes the target model.
+// CPUID describes the target Core 2 model (1 or 2 logical cores).
 // Unsupported instructions still stop before modifying architectural state.
-static void cpuid(uint64_t *g)
+static void cpuid(const X86System *s, uint64_t *g)
 {
+    unsigned ncpu = s->smp ? s->smp->ncpu : 1;
     uint32_t leaf = g[AX], index = g[CX];
     g[AX] = g[BX] = g[CX] = g[DX] = 0;
     switch (leaf) {
@@ -964,14 +1328,18 @@ static void cpuid(uint64_t *g)
         break;
     case 1:
         g[AX] = 0x10676;
-        g[BX] = 0x10800;
+        g[BX] = ((uint32_t)s->apic_id << 24) | (ncpu << 16) | 0x0800u;
         g[CX] = 0x80082209; // Virtual CPU. Use guest virtual power management.
-        g[DX] = 0x078aab7f; // No MCE, MCA, PAT or MTRRs on the boot CPU
+        g[DX] = 0x078aab7f | (ncpu > 1 ? (1u << 28) : 0u); // HTT bit when ncpu > 1
         break;
     case 2: g[AX] = 1; break;
     case 4:
         if (index < 3) {
             g[AX] = (index == 2 ? 0x43 : 0x21 + index);
+            if (ncpu > 1) {
+                g[AX] |= (ncpu - 1u) << 26; // max cores per package - 1
+                if (index == 2) g[AX] |= (ncpu - 1u) << 14; // shared L2 across cores
+            }
             g[BX] = (7 << 22) | 63;
             g[CX] = index == 2 ? 8191 : 63;
         }
@@ -1071,7 +1439,12 @@ static X86Step vector_memory(Decode *d, uint64_t va, void *buffer, unsigned byte
 #ifdef PT_XNU_PRIMARY
         if (!d->scalar && w.status==X86_FALLBACK && s->bus && s->bus->video) {
             X86Walk video=x86_video_walk(d->mem,va,access,user_mode(s));
-            if (video.status==X86_MAPPED && s->bus->video(s->bus,video.physical,buffer,bytes,store)) return OK;
+            if (video.status==X86_MAPPED) {
+                if (s->smp) os_unfair_lock_lock(&s->smp->platform_lock);
+                bool ok=s->bus->video(s->bus,video.physical,buffer,bytes,store);
+                if (s->smp) os_unfair_lock_unlock(&s->smp->platform_lock);
+                if (ok) return OK;
+            }
         }
 #endif
         if (w.status!=X86_MAPPED) return fault(w.status,va,w.error);
@@ -2679,42 +3052,54 @@ void x86_block_cpuid(X86System *s)
     if (s->bus && user_mode(s) && g[AX]==0x50544750 && g[CX]>=1 && g[CX]<=8)
         s->bus->gpu_stage |= 1u << g[CX];
 #endif
-    cpuid(g);
+    cpuid(s, g);
 }
 
 static X86Step port_transfer(Decode *d,uint64_t a,unsigned bytes,bool out)
 {
     X86System *s=d->cpu;
+    X86SMP *p=s->smp;
     uint64_t b = s->frame.gpr[AX] & width_mask(bytes);
+    if (p) os_unfair_lock_lock(&p->platform_lock);
+    uint8_t *pic_mask = p ? p->pic_mask : s->pic_mask;
+    uint32_t *pci_address = p ? &p->pci_address : &s->pci_address;
+    uint16_t *pm_enable = p ? &p->pm_enable : &s->pm_enable;
+    uint16_t *pm_control = p ? &p->pm_control : &s->pm_control;
+    uint64_t now = sys_now_ticks(s);
+    bool bad = false;
     if ((a == 0x21 || a == 0xa1) && bytes == 1) {
-        if (out) s->pic_mask[a >> 7] = b;
-        else b = s->pic_mask[a >> 7];
+        if (out) pic_mask[a >> 7] = b;
+        else b = pic_mask[a >> 7];
     } else if (a >= 0x70 && a <= 0x73 && bytes == 1 && s->bus) {
-        if (!rtc_port(&s->bus->rtc, a, s->ticks, out, &b)) STOP;
+        if (!rtc_port(&s->bus->rtc, a, now, out, &b)) bad = true;
     } else if (a>=0x300 && a<0x320 && bytes==1 && s->smc && s->smc->local) {
         smc_port(s->smc,a,out,&b);
     } else if (a == 0xcf8 && bytes == 4) {
-        if (out) s->pci_address = b & 0x80fffffc;
-        else b = s->pci_address;
+        if (out) *pci_address = b & 0x80fffffc;
+        else b = *pci_address;
     } else if (a >= 0xcfc && a + bytes <= 0xd00 && !(a & (bytes-1))) {
-        if (s->bus && (s->pci_address & 0x80000000)) {
-            if (!s->bus->config(s->bus, (s->pci_address & 0xfffffc) + a - 0xcfc,
-                                bytes, &b, out)) STOP;
+        if (s->bus && (*pci_address & 0x80000000)) {
+            if (!s->bus->config(s->bus, (*pci_address & 0xfffffc) + a - 0xcfc,
+                                bytes, &b, out)) bad = true;
         } else if (!out) b = width_mask(bytes);
     } else if (a == 0x400 && bytes == 2) {
         // No external wake sources, so PM1 status is always clear.
         b = 0;
     } else if (a == 0x402 && bytes == 2) {
-        if (out) s->pm_enable = b;
-        else b = s->pm_enable;
+        if (out) *pm_enable = b;
+        else b = *pm_enable;
     } else if (a == 0x404 && bytes == 2) {
-        if (out && (b & 0x2000) && (b & 0x1c00)!=0x1400) STOP; // Only S5 is advertised.
-        if (out) s->pm_control = b;
-        else b = s->pm_control | 1; // SCI enabled
+        if (out && (b & 0x2000) && (b & 0x1c00)!=0x1400) bad = true; // Only S5 is advertised.
+        else if (out) {
+            *pm_control = b;
+            s->pm_control = b;
+        } else b = *pm_control | 1; // SCI enabled
     } else if (a == 0x408 && bytes == 4 && !out) {
         // ACPI 24-bit timer, 3.579545 MHz from the virtual 2 GHz TSC.
-        b = ((__uint128_t)s->ticks * 3579545 / 2000000000) & 0xffffff;
-    } else STOP;
+        b = ((__uint128_t)now * 3579545 / 2000000000) & 0xffffff;
+    } else bad = true;
+    if (p) os_unfair_lock_unlock(&p->platform_lock);
+    if (bad) STOP;
     if (out) return OK;
     return access_op(d, (Operand){0}, bytes, &b, true);
 }
@@ -2739,11 +3124,14 @@ static X86Step execute(Decode *d)
         else if (op == 0x66) small = true;
         else if (op == 0xf2) f2 = true;
         else if (op == 0xf3) repeat = true;
-        else if (op == 0x67 && s->code64) d->addr32 = true;
-        else if (op == 0x2e && (s->code64 || user_mode(s))) continue; // Flat CS override
+        else if (op == 0x67 && (s->code64 || s->real_mode)) d->addr32 = true;
+        else if (op == 0x2e && (s->code64 || user_mode(s) || s->real_mode)) {
+            if (s->real_mode) d->cs_override = true;
+        }
         else if (op == 0x65) d->gs = true;
         else break;
     }
+    d->lock = lock;
     if (s->code64 && (op & 0xf0) == 0x40) {
         d->rex = op;
         TRY(fetch(d, 1, &op));
@@ -2756,7 +3144,7 @@ static X86Step execute(Decode *d)
     if (f2 && op != 0x0f && !compare_string) STOP;
     if (repeat && op == 0x90 && !lock && !d->rex) return OK; // PAUSE
     if (repeat && !compare_string && op != 0xc3 && op != 0x0f && op != 0xaa && op != 0xab && op != 0xa4 && op != 0xa5) STOP;
-    unsigned size = d->rex & 8 ? 8 : small ? 2 : 4;
+    unsigned size = d->rex & 8 ? 8 : s->real_mode ? (small ? 4 : 2) : (small ? 2 : 4);
     unsigned imm = size == 8 ? 4 : size;
     unsigned index = (op & 7) + ((d->rex & 1) << 3);
     if (d->scalar) {
@@ -2932,16 +3320,33 @@ static X86Step execute(Decode *d)
         return interrupt(d,(unsigned)vector,NULL,EXCEPTION);
     }
     case 0xd8: case 0xda: case 0xdb: case 0xdc: case 0xdd: case 0xde: case 0xdf: return x87(d,op);
-    case 0x131:
-        g[AX] = (uint32_t)s->ticks;
-        g[DX] = s->ticks >> 32;
+    case 0x131: {
+        uint64_t t = sys_now_ticks(s);
+        g[AX] = (uint32_t)t;
+        g[DX] = t >> 32;
         return OK;
+    }
     case 0x1a2:
         x86_block_cpuid(s);
         return OK;
     case 0x100: case 0x101: case 0x120: case 0x122: case 0x130: case 0x132:
-        if (small || d->gs) STOP;
+        if ((!s->real_mode && small) || d->gs) STOP;
         return control(d, op & 255);
+    case 0xea: {
+        if (s->code64) STOP;
+        uint64_t off = 0, sel = 0;
+        TRY(fetch(d, size, &off));
+        TRY(fetch(d, 2, &sel));
+        if (s->cr0 & 1) {
+            TRY(segment(d, 1, (uint16_t)sel));
+            s->cs_base = 0;
+            return branch(d, off, false);
+        }
+        s->segment[1] = (uint16_t)sel;
+        s->cs_base = (uint64_t)(uint16_t)sel << 4;
+        d->pc = (uint16_t)off;
+        return OK;
+    }
     case 0x98:
         if (size == 8) g[AX] = (int32_t)g[AX];
         else if (size == 4) g[AX] = (uint32_t)(int16_t)g[AX];
@@ -3086,8 +3491,34 @@ static X86Step execute(Decode *d)
                 rm.base += (uint64_t)(bit >> 3) & ~(uint64_t)(size - 1);
             }
         }
-        TRY(access_op(d, rm, size, &a, false));
         uint64_t mask = UINT64_C(1) << (b & (size * 8 - 1));
+        if (lock && s->smp && rm.memory && kind != 4) {
+            uint64_t va = address(d, rm) + (d->gs ? s->gs_base : 0);
+            X86Operand mo;
+            TRY(smp_resolve_ram_write(d, va, size, &mo));
+            if (mo.first_bytes == size && !(mo.physical[0] & (size - 1))) {
+                uint8_t *ram = d->mem->ram + mo.physical[0];
+                a = smp_load_size(ram, size);
+                for (;;) {
+                    uint64_t nv = kind == 5 ? (a | mask) : (a & ~mask);
+                    if (smp_cas_size(ram, size, &a, nv)) break;
+                }
+                snoop(s, mo.physical[0], size);
+                x86_smp_notify_write_pfn(s->smp, s->apic_id, mo.physical[0] >> 12);
+            } else {
+                os_unfair_lock_lock(&s->smp->platform_lock);
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                TRY(access_op(d, rm, size, &a, false));
+                uint64_t nv = kind == 5 ? (a | mask) : (a & ~mask);
+                X86Step wr = access_op(d, rm, size, &nv, true);
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                os_unfair_lock_unlock(&s->smp->platform_lock);
+                if (wr.status) return wr;
+            }
+            *flags = (*flags & ~(uint64_t)CF) | (a & mask ? CF : 0);
+            return OK;
+        }
+        TRY(access_op(d, rm, size, &a, false));
         *flags = (*flags & ~(uint64_t)CF) | (a & mask ? CF : 0);
         if (kind == 4) return OK;
         a = kind == 5 ? a | mask : a & ~mask;
@@ -3100,28 +3531,112 @@ static X86Step execute(Decode *d)
             uint64_t pair[2];
             uint64_t va=address(d,rm)+(d->gs?s->gs_base:0);
             if (va&15) STOP;
-            TRY(vector_memory(d,va,pair,16,false));
-            match=pair[0]==g[AX] && pair[1]==g[DX];
-            if (match) { pair[0]=g[BX]; pair[1]=g[CX]; }
-            TRY(vector_memory(d,va,pair,16,true));
-            if (!match) { g[AX]=pair[0]; g[DX]=pair[1]; }
+            if (s->smp) {
+                X86Operand mo;
+                TRY(smp_resolve_ram_write(d, va, 16, &mo));
+                __uint128_t exp128 = ((__uint128_t)g[DX] << 64) | g[AX];
+                __uint128_t new128 = ((__uint128_t)g[CX] << 64) | g[BX];
+                match = __atomic_compare_exchange_n((__uint128_t *)(d->mem->ram + mo.physical[0]),
+                                                    &exp128, new128, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+                snoop(s, mo.physical[0], 16);
+                x86_smp_notify_write_pfn(s->smp, s->apic_id, mo.physical[0] >> 12);
+                if (!match) { g[AX] = (uint64_t)exp128; g[DX] = (uint64_t)(exp128 >> 64); }
+            } else {
+                TRY(vector_memory(d,va,pair,16,false));
+                match=pair[0]==g[AX] && pair[1]==g[DX];
+                if (match) { pair[0]=g[BX]; pair[1]=g[CX]; }
+                TRY(vector_memory(d,va,pair,16,true));
+                if (!match) { g[AX]=pair[0]; g[DX]=pair[1]; }
+            }
         } else {
-            TRY(access_op(d,rm,8,&a,false));
-            match=a==((g[DX]<<32)|(uint32_t)g[AX]);
-            b=match ? (g[CX]<<32)|(uint32_t)g[BX] : a;
-            TRY(access_op(d,rm,8,&b,true));
-            if (!match) { g[AX]=(uint32_t)a; g[DX]=a>>32; }
+            if (s->smp) {
+                uint64_t va = address(d, rm) + (d->gs ? s->gs_base : 0);
+                X86Operand mo;
+                TRY(smp_resolve_ram_write(d, va, 8, &mo));
+                uint64_t exp64 = (g[DX] << 32) | (uint32_t)g[AX];
+                uint64_t new64 = (g[CX] << 32) | (uint32_t)g[BX];
+                if (mo.first_bytes == 8 && !(mo.physical[0] & 7)) {
+                    match = __atomic_compare_exchange_n((uint64_t *)(d->mem->ram + mo.physical[0]),
+                                                        &exp64, new64, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+                    snoop(s, mo.physical[0], 8);
+                    x86_smp_notify_write_pfn(s->smp, s->apic_id, mo.physical[0] >> 12);
+                    if (!match) { g[AX] = (uint32_t)exp64; g[DX] = exp64 >> 32; }
+                } else {
+                    os_unfair_lock_lock(&s->smp->platform_lock);
+                    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                    TRY(access_op(d, rm, 8, &a, false));
+                    match = a == exp64;
+                    b = match ? new64 : a;
+                    X86Step wr = access_op(d, rm, 8, &b, true);
+                    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                    os_unfair_lock_unlock(&s->smp->platform_lock);
+                    if (wr.status) return wr;
+                    if (!match) { g[AX] = (uint32_t)a; g[DX] = a >> 32; }
+                }
+            } else {
+                TRY(access_op(d,rm,8,&a,false));
+                match=a==((g[DX]<<32)|(uint32_t)g[AX]);
+                b=match ? (g[CX]<<32)|(uint32_t)g[BX] : a;
+                TRY(access_op(d,rm,8,&b,true));
+                if (!match) { g[AX]=(uint32_t)a; g[DX]=a>>32; }
+            }
         }
         *flags=(*flags & ~(uint64_t)ZF) | (match ? ZF : 0);
         return OK;
     }
     case 0x1c0: case 0x1b0: case 0x1c1: case 0x1b1: {
         if (!(op&1)) size = 1;
-        // One stopped CPU owns all guest RAM. No observers between
-        // the load and write, including on a split operand.
         if (!rm.memory) STOP;
-        TRY(access_op(d, rm, size, &a, false));
         TRY(access_op(d, reg, size, &b, false));
+        if (s->smp) {
+            uint64_t va = address(d, rm) + (d->gs ? s->gs_base : 0);
+            X86Operand mo;
+            TRY(smp_resolve_ram_write(d, va, size, &mo));
+            if (mo.first_bytes == size && !(mo.physical[0] & (size - 1))) {
+                uint8_t *ram = d->mem->ram + mo.physical[0];
+                if (op >= 0x1c0) {
+                    a = smp_load_size(ram, size);
+                    uint64_t sum;
+                    for (;;) {
+                        sum = (a + b) & width_mask(size);
+                        if (smp_cas_size(ram, size, &a, sum)) break;
+                    }
+                    snoop(s, mo.physical[0], size);
+                    x86_smp_notify_write_pfn(s->smp, s->apic_id, mo.physical[0] >> 12);
+                    *flags = arithmetic_flags(*flags, a, b, sum, size, false);
+                    return access_op(d, reg, size, &a, true);
+                }
+                uint64_t expected = g[AX] & width_mask(size);
+                a = expected;
+                bool ok = smp_cas_size(ram, size, &a, b & width_mask(size));
+                snoop(s, mo.physical[0], size);
+                x86_smp_notify_write_pfn(s->smp, s->apic_id, mo.physical[0] >> 12);
+                *flags = arithmetic_flags(*flags, expected, a, expected - a, size, true);
+                if (!ok) return access_op(d, (Operand){0}, size, &a, true);
+                return OK;
+            }
+            os_unfair_lock_lock(&s->smp->platform_lock);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            TRY(access_op(d, rm, size, &a, false));
+            if (op >= 0x1c0) {
+                uint64_t sum = a + b;
+                X86Step wr = access_op(d, rm, size, &sum, true);
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                os_unfair_lock_unlock(&s->smp->platform_lock);
+                if (wr.status) return wr;
+                *flags = arithmetic_flags(*flags, a, b, sum, size, false);
+                return access_op(d, reg, size, &a, true);
+            }
+            uint64_t expected = g[AX] & width_mask(size);
+            X86Step wr = access_op(d, rm, size, expected == a ? &b : &a, true);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            os_unfair_lock_unlock(&s->smp->platform_lock);
+            if (wr.status) return wr;
+            *flags = arithmetic_flags(*flags, expected, a, expected - a, size, true);
+            if (expected != a) return access_op(d, (Operand){0}, size, &a, true);
+            return OK;
+        }
+        TRY(access_op(d, rm, size, &a, false));
         if (op >= 0x1c0) {
             uint64_t sum = a + b;
             TRY(access_op(d, rm, size, &sum, true));
@@ -3159,7 +3674,8 @@ static X86Step execute(Decode *d)
 #endif
         if (!rm.memory) {
             if (m != 0xe8 && m != 0xf0 && m != 0xf8) STOP;
-            return OK; // Sequential single-owner RAM has no pending accesses.
+            if (s->smp) __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            return OK;
         }
         return fx_memory(d,address(d,rm)+(d->gs ? s->gs_base : 0),field);
     case 0x118: // PREFETCH hints consume the address, without a faulting load.
@@ -3175,8 +3691,31 @@ static X86Step execute(Decode *d)
         b = op == 0x1bc ? __builtin_ctzll(a) : 63 - __builtin_clzll(a);
         return access_op(d, reg, size, &b, true);
     case 0x86: case 0x87:
-        // One CPU with synchronous DMA, no interleaving between read and write.
         if (op == 0x86) size = 1;
+        if (s->smp && rm.memory) {
+            TRY(access_op(d, reg, size, &b, false));
+            uint64_t va = address(d, rm) + (d->gs ? s->gs_base : 0);
+            X86Operand mo;
+            TRY(smp_resolve_ram_write(d, va, size, &mo));
+            if (mo.first_bytes == size && !(mo.physical[0] & (size - 1))) {
+                uint8_t *ram = d->mem->ram + mo.physical[0];
+                if (size == 1) a = __atomic_exchange_n(ram, (uint8_t)b, __ATOMIC_SEQ_CST);
+                else if (size == 2) a = __atomic_exchange_n((uint16_t *)ram, (uint16_t)b, __ATOMIC_SEQ_CST);
+                else if (size == 4) a = __atomic_exchange_n((uint32_t *)ram, (uint32_t)b, __ATOMIC_SEQ_CST);
+                else a = __atomic_exchange_n((uint64_t *)ram, b, __ATOMIC_SEQ_CST);
+                snoop(s, mo.physical[0], size);
+                x86_smp_notify_write_pfn(s->smp, s->apic_id, mo.physical[0] >> 12);
+                return access_op(d, reg, size, &a, true);
+            }
+            os_unfair_lock_lock(&s->smp->platform_lock);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            TRY(access_op(d, rm, size, &a, false));
+            X86Step wr = access_op(d, rm, size, &b, true);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            os_unfair_lock_unlock(&s->smp->platform_lock);
+            if (wr.status) return wr;
+            return access_op(d, reg, size, &a, true);
+        }
         TRY(access_op(d, rm, size, &a, false));
         TRY(access_op(d, reg, size, &b, false));
         TRY(access_op(d, rm, size, &b, true));
@@ -3406,16 +3945,90 @@ static X86Step interrupt(Decode *d, unsigned vector, const X86Step *pf, enum Ent
         s->cr2 = pf->address;
         ++s->page_faults;
     } else if (entry == EXTERNAL) {
-        s->in_service = s->pending;
-        s->pending = 0;
+        if (s->smp) {
+            if (vector != 2) {
+                __atomic_fetch_and(&s->smp->vcpu[s->apic_id].irr[vector >> 5], ~(1u << (vector & 31)), __ATOMIC_ACQ_REL);
+                s->lapic_isr[vector >> 5] |= 1u << (vector & 31);
+                __atomic_fetch_or(&s->smp->vcpu[s->apic_id].isr[vector >> 5], 1u << (vector & 31), __ATOMIC_ACQ_REL);
+            }
+        } else {
+            s->in_service = s->pending;
+            s->pending = 0;
+        }
         s->interrupts++;
     }
     d->pc = target;
     return OK;
 }
 
+static unsigned smp_ioapic_target(X86SMP *p, uint32_t route_lo, uint32_t route_hi)
+{
+    unsigned dest = route_hi >> 24;
+    bool logical = ((route_lo >> 11) & 1u) != 0;
+    unsigned mask = smp_resolve_dest(p, 0, dest, logical, 0);
+    return mask ? (unsigned)__builtin_ctz(mask) : 0u;
+}
+
 static X86Step poll_events(X86System *next)
 {
+    if (next->smp) {
+        X86SMP *p = next->smp;
+        uint64_t now = x86_smp_now_ticks(p);
+        next->ticks = now;
+        if (next->deadline && now >= next->deadline) {
+            if ((next->svr & 256) && !(next->lvt[0] & 65536))
+                x86_smp_raise_irq(p, next->apic_id, next->lvt[0] & 255);
+            if (next->lvt[0] & (1u << 17)) {
+                uint64_t period = (uint64_t)next->timer_initial * timer_scale(next);
+                next->deadline = period ? (next->deadline + period > now ? next->deadline + period : now + period) : 0;
+            } else {
+                next->deadline = 0;
+            }
+        }
+        uint64_t hpet_due = __atomic_load_n(&p->hpet_next_ticks, __ATOMIC_ACQUIRE);
+        bool need_hpet = hpet_due && now >= hpet_due;
+        bool need_bus = next->bus && __atomic_load_n(&next->bus->levels, __ATOMIC_ACQUIRE) != 0;
+        if (need_hpet || need_bus) {
+            os_unfair_lock_lock(&p->platform_lock);
+            if (p->hpet_enabled) {
+                unsigned i = 0;
+                uint64_t when = next_hpet_locked(next, &i);
+                if (when && now >= when) {
+                    unsigned irq = (p->hpet_mode[i] >> 9) & 31;
+                    if (p->hpet_legacy && i < 2) irq = i ? 8 : 2;
+                    if (p->hpet_mode[i] & 2) p->hpet_status |= 1u << i;
+                    if (irq < 24) {
+                        uint32_t route = p->routes[irq * 2], route_hi = p->routes[irq * 2 + 1];
+                        if (!(route & 65536) && (route & 255) >= 16) {
+                            unsigned target = smp_ioapic_target(p, route, route_hi);
+                            x86_smp_raise_irq(p, target, route & 255);
+                        }
+                    }
+                    p->hpet_fired[i] = true;
+                    smp_refresh_hpet_next_locked(next);
+                }
+            }
+            if (next->bus) {
+                uint32_t lines = __atomic_load_n(&next->bus->levels, __ATOMIC_ACQUIRE) & 0xffffffu;
+                while (lines) {
+                    unsigned pin = (unsigned)__builtin_ctz(lines);
+                    lines &= lines - 1;
+                    uint32_t route = p->routes[2 * pin], route_hi = p->routes[2 * pin + 1];
+                    if (route & 0x10000u) continue;
+                    unsigned vec = route & 255u;
+                    if (vec < 16) continue;
+                    unsigned target = smp_ioapic_target(p, route, route_hi);
+                    // Only inject on target if not already pending or in-service on target.
+                    uint32_t bit = 1u << (vec & 31);
+                    uint32_t irr = __atomic_load_n(&p->vcpu[target].irr[vec >> 5], __ATOMIC_ACQUIRE);
+                    uint32_t isr = __atomic_load_n(&p->vcpu[target].isr[vec >> 5], __ATOMIC_ACQUIRE);
+                    if (!((irr | isr) & bit)) x86_smp_raise_irq(p, target, (uint8_t)vec);
+                }
+            }
+            os_unfair_lock_unlock(&p->platform_lock);
+        }
+        return OK;
+    }
     if (next->deadline && next->ticks >= next->deadline) {
         if ((next->svr & 256) && !(next->lvt[0] & 65536))
             next->pending = next->lvt[0] & 255;
@@ -3455,6 +4068,23 @@ static X86Step poll_events(X86System *next)
     return OK;
 }
 
+static unsigned smp_deliverable_vector(const X86System *next)
+{
+    X86SMPVCPU *v = &next->smp->vcpu[next->apic_id];
+    if (__atomic_load_n(&v->nmi_pending, __ATOMIC_ACQUIRE)) return 2;
+    if (next->shadow || !(next->frame.rflags & 512)) return 0;
+    unsigned vec = x86_smp_highest_bit(v->irr);
+    if (vec < 16) {
+        if (!__atomic_load_n(&v->code_flush_req, __ATOMIC_ACQUIRE))
+            __atomic_store_n(&v->pending_any, 0u, __ATOMIC_RELEASE);
+        return 0;
+    }
+    unsigned isr = x86_smp_highest_bit(next->lapic_isr);
+    if ((vec >> 4) > ((next->tpr >> 4) & 15) && (vec >> 4) > (isr >> 4))
+        return vec;
+    return 0;
+}
+
 // Keep delivery separate from instruction execution. The caller counts
 // successful hardware entries separately and never runs guest code twice.
 bool x86_block_trap(X86System *s,X86Memory *mem,unsigned vector,uint64_t pc,
@@ -3473,15 +4103,21 @@ int x86_block_events(X86System *s,X86Memory *mem)
 {
     X86System next=*s;
     if (poll_events(&next).status) return -1;
-    bool deliver=!next.shadow && (next.frame.rflags&512) && !next.in_service &&
-                 (next.pending>>4)>((next.tpr>>4)&15);
-    if (deliver) {
+    unsigned vec = 0;
+    if (next.smp) {
+        vec = smp_deliverable_vector(&next);
+        if (vec == 2) __atomic_store_n(&next.smp->vcpu[next.apic_id].nmi_pending, 0u, __ATOMIC_RELEASE);
+    } else if (!next.shadow && (next.frame.rflags&512) && !next.in_service &&
+               (next.pending>>4)>((next.tpr>>4)&15)) {
+        vec = next.pending;
+    }
+    if (vec) {
         Decode d={.mem=mem,.cpu=&next,.pc=next.frame.rip,.scalar=true};
-        if (interrupt(&d,next.pending,NULL,EXTERNAL).status) return -1;
+        if (interrupt(&d,vec,NULL,EXTERNAL).status) return -1;
         next.frame.rip=d.pc;
     }
     *s=next;
-    return deliver;
+    return vec != 0;
 }
 
 X86Step x86_system_step(X86Memory *mem, X86System *cpu)
@@ -3492,7 +4128,7 @@ X86Step x86_system_step(X86Memory *mem, X86System *cpu)
     // The common scalar path can retry with just the architectural frame.
     // Timer boundaries, device access and system instructions use the full
     // transaction below. Do not retire any part of a failed instruction.
-    if (cpu->code64 && (cpu->cr0 & PG) && !cpu->shadow && !cpu->monitor_armed &&
+    if (!cpu->smp && !cpu->real_mode && cpu->code64 && (cpu->cr0 & PG) && !cpu->shadow && !cpu->monitor_armed &&
         !cpu->pending && (!cpu->bus || !cpu->bus->levels) &&
         (!cpu->deadline || cpu->ticks < cpu->deadline)) {
         unsigned timer=0;
@@ -3513,9 +4149,16 @@ X86Step x86_system_step(X86Memory *mem, X86System *cpu)
     X86System next = *cpu;
     Decode d = { .mem = mem, .cpu = &next, .pc = next.frame.rip };
     TRY(poll_events(&next));
-    if (!next.shadow && (next.frame.rflags & 512) && !next.in_service &&
-        (next.pending >> 4) > ((next.tpr >> 4) & 15)) {
-        TRY(interrupt(&d, next.pending, NULL, EXTERNAL));
+    unsigned ext_vec = 0;
+    if (next.smp) {
+        ext_vec = smp_deliverable_vector(&next);
+        if (ext_vec == 2) __atomic_store_n(&next.smp->vcpu[next.apic_id].nmi_pending, 0u, __ATOMIC_RELEASE);
+    } else if (!next.shadow && (next.frame.rflags & 512) && !next.in_service &&
+               (next.pending >> 4) > ((next.tpr >> 4) & 15)) {
+        ext_vec = next.pending;
+    }
+    if (ext_vec) {
+        TRY(interrupt(&d, ext_vec, NULL, EXTERNAL));
     } else {
         next.shadow = false;
         X86Step step = execute(&d);
@@ -3537,7 +4180,8 @@ X86Step x86_system_step(X86Memory *mem, X86System *cpu)
         } else if (step.status) return step;
     }
     next.frame.rip = narrow(&d, d.pc);
-    next.ticks++; // Deterministic bootstrap clock, one tick per step.
+    if (next.smp) next.ticks = x86_smp_now_ticks(next.smp);
+    else next.ticks++; // Deterministic bootstrap clock, one tick per step.
     *cpu = next;
     return OK;
 }

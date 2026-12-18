@@ -54,8 +54,7 @@ static PT_NO_SIMD X86Walk resolve(X86Memory *mem, uint64_t linear, X86Access acc
         unsigned index = (linear >> shift) & 511;
         uint8_t *slot = mem->ram + table + index * 8;
         path->slots[path->count++] = slot;
-        uint64_t entry;
-        memcpy(&entry, slot, sizeof(entry));
+        uint64_t entry = __atomic_load_n((const uint64_t *)slot, __ATOMIC_ACQUIRE);
         if (!(entry & PRESENT))
             return fault(error);
         if ((entry & ENTRY_ADDRESS & ~PHYSICAL_MASK) ||
@@ -98,10 +97,16 @@ static PT_NO_SIMD X86Walk resolve(X86Memory *mem, uint64_t linear, X86Access acc
 static PT_NO_SIMD void commit(const Path *path, X86Access access)
 {
     // Byte updates also work for recursive tables with repeated slots.
-    for (unsigned i = 0; i < path->count; ++i)
-        *path->slots[i] |= ACCESSED;
-    if (access == X86_WRITE)
-        *path->slots[path->count - 1] |= DIRTY;
+    // Atomic fetch-or avoids lost A/D updates under concurrent SMP page walks.
+    for (unsigned i = 0; i < path->count; ++i) {
+        if (!(__atomic_load_n(path->slots[i], __ATOMIC_RELAXED) & ACCESSED))
+            __atomic_fetch_or(path->slots[i], ACCESSED, __ATOMIC_ACQ_REL);
+    }
+    if (access == X86_WRITE) {
+        uint8_t *leaf = path->slots[path->count - 1];
+        if (!(__atomic_load_n(leaf, __ATOMIC_RELAXED) & DIRTY))
+            __atomic_fetch_or(leaf, DIRTY, __ATOMIC_ACQ_REL);
+    }
 }
 
 X86Walk x86_walk(X86Memory *mem, uint64_t linear, X86Access access, bool user)
