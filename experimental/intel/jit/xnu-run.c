@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #define _DARWIN_C_SOURCE
 #include <fcntl.h>
+#include <pthread.h>
+#include <pthread/qos.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <sys/stat.h>
@@ -177,6 +179,71 @@ static void report_gap(uint64_t gap)
 }
 #endif
 
+// One line per benchmark milestone: host time since launch, primary CPU
+// steps and guest clock, idle time skipped by the one-CPU clock, and for
+// SMP each vCPU's steps, real idle sleep and idle polls that did not sleep.
+static uint64_t xnu_t0_ns;
+static void xnu_hvf_report(const X86DBT *dbt, unsigned cpu)
+{
+    uint64_t v[11], top[16], totals[11] = {0};
+    unsigned n = x86_dbt_hvf_stops(dbt, top, 16, totals);
+    if (totals[0] || totals[1] || totals[2]) {
+        printf("HVF cpu%u returns: untranslated=%" PRIu64 " budget=%" PRIu64 " fp_state=%" PRIu64 "; opcodes",
+               cpu, totals[0], totals[1], totals[2]);
+        for (unsigned j = 0; j < n; j++)
+            printf(" %02x %02x:%" PRIu64, (unsigned)(top[j] & 255), (unsigned)((top[j] >> 8) & 255), top[j] >> 16);
+        fputc(10, stdout);
+        printf("HVF cpu%u refused writes: own=%" PRIu64 " peer_code=%" PRIu64 " peer_pt=%" PRIu64
+               " monitored=%" PRIu64 "; pages", cpu, totals[3], totals[4], totals[5], totals[6]);
+        for (unsigned j = 7; j < 11; j++)
+            if (totals[j] >> 32) printf(" %#" PRIx64 "000:%" PRIu64, totals[j] & 0xffffffffu, totals[j] >> 32);
+        fputc(10, stdout);
+    }
+    if (totals[0] || totals[1] || totals[2]) {
+        uint64_t lh[65];
+        x86_dbt_hvf_limit_hist(dbt, lh);
+        printf("HVF cpu%u slice limit log2 (calls/budget stops):", cpu);
+        for (unsigned j = 0; j < 32; j++)
+            if (lh[j] || lh[32 + j]) printf(" %u:%" PRIu64 "/%" PRIu64, j, lh[j], lh[32 + j]);
+        printf("; budget stops with nothing run=%" PRIu64 "\n", lh[64]);
+    }
+    if (!x86_dbt_hvf_smp_stats(dbt, v)) return;
+    uint64_t x[12];
+    x86_dbt_xflush_stats(dbt, x);
+    printf("SMP cpu%u peer code writes: whole_cache=%" PRIu64 " bank_requests=%" PRIu64 " applied_entry=%" PRIu64
+           " applied_mid=%" PRIu64 "; pages", cpu, x[0], x[1], x[2], x[3]);
+    for (unsigned j = 0; j < 4; j++)
+        if (x[5 + 2 * j] >> 8)
+            printf(" %#" PRIx64 "000:%" PRIu64 "(role=%" PRIx64 "%s)", x[4 + 2 * j], x[5 + 2 * j] >> 8,
+                   x[5 + 2 * j] & 15, (x[5 + 2 * j] & 16) ? ",page" : "");
+    fputc(10, stdout);
+    printf("HVF cpu%u steps=%" PRIu64 " entries=%" PRIu64 " filled=%" PRIu64 " abort_exits=%" PRIu64
+           " flushes=%" PRIu64 " tso=%" PRIu64 " peer_pt_flushes=%" PRIu64 " quiesces=%" PRIu64
+           " quiesce_timeouts=%" PRIu64 " reclaims=%" PRIu64 " inline_tsc=%" PRIu64 "\n",
+           cpu, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10]);
+}
+
+static void xnu_milestone(const char *name, const X86System *s, uint64_t steps)
+{
+    uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    printf("milestone %s host_ms=%" PRIu64 " cpu0_steps=%" PRIu64 " guest_ms=%" PRIu64
+           " idle_skipped_guest_ms=%" PRIu64 " idle_waits=%u",
+           name,(now-xnu_t0_ns)/1000000u,steps,s->ticks/2000000u,
+           x86_idle_skipped_ticks/2000000u,s->idle_waits);
+    if (s->smp) {
+        printf(" warps=%" PRIu64 " warped_guest_ms=%" PRIu64,s->smp->warps,s->smp->warped_ticks/2000000u);
+        for (unsigned c=0;c<s->smp->ncpu;c++) {
+            const X86SMPVCPU *v=&s->smp->vcpu[c];
+            printf(" cpu%u_idle_ms=%" PRIu64 " cpu%u_sleeps=%" PRIu64 " cpu%u_spins=%" PRIu64,
+                   c,__atomic_load_n(&v->idle_ns,__ATOMIC_RELAXED)/1000000u,
+                   c,__atomic_load_n(&v->idle_sleeps,__ATOMIC_RELAXED),
+                   c,__atomic_load_n(&v->idle_spins,__ATOMIC_RELAXED));
+            if (c) printf(" cpu%u_steps=%" PRIu64,c,__atomic_load_n(&v->steps,__ATOMIC_RELAXED));
+        }
+    }
+    putchar(10);
+}
+
 static inline void smp_service_devices(X86SMP *smp, SnowBoard *board)
 {
     if (!smp || !board) return;
@@ -188,6 +255,9 @@ static inline void smp_service_devices(X86SMP *smp, SnowBoard *board)
         return;
     os_unfair_lock_lock(&smp->platform_lock);
     snow_usb_tick(board, now);
+    // Bound idle warps so USB frames and isochronous audio are not skipped.
+    __atomic_store_n(&smp->device_next_ticks,
+                     pt_ohci_needs_clock(&board->ohci) ? board->next_frame : 0, __ATOMIC_RELEASE);
     os_unfair_lock_unlock(&smp->platform_lock);
 }
 
@@ -252,7 +322,7 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
         if (xnu_desktop_processes(mem,symbols[ALLPROC].address,
                                   symbols[PROC_NAME].address,symbols[PROC_PID].address))
             puts("PASS Finder, Dock, WindowServer, loginwindow, SystemUIServer and color framebuffer after warm snapshot resume");
-        probe.next=s->ticks+2000000000ull;
+        probe.next=probe_clock(s->ticks)+2000000000ull;
         if (getenv("PT_XNU_CHECK_POINTER")) {
             probe.click=1;
             probe.deadline=probe.next+20000000000ull;
@@ -312,8 +382,22 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
         if (probe.next && (!(i&0xfffff) || (s->smp && s->ticks>=last_probe_ticks+20000000ull))) {
             last_probe_ticks=s->ticks;
             if (s->smp) os_unfair_lock_lock(&s->smp->platform_lock);
+            uint32_t was_pid=probe.pid;
+            unsigned was_stage=probe.stage;
+#ifdef PT_XNU_PROFILE
+            uint64_t was_window=probe.next_ns;
+#endif
             int done=probe_tick(&probe,(SnowBoard *)board,s->ticks,mem->ram+X86_VIDEO_BASE,i,dbt);
             if (s->smp) os_unfair_lock_unlock(&s->smp->platform_lock);
+            if (probe.halo) {
+                if (!was_pid && probe.pid) xnu_milestone("halo-process",s,i);
+                if (was_stage!=probe.stage && probe.stage==1) xnu_milestone("timedemo-selected",s,i);
+                if (was_stage!=probe.stage && probe.stage==2) xnu_milestone("timedemo-confirmed",s,i);
+#ifdef PT_XNU_PROFILE
+                if (!was_window && probe.next_ns) xnu_milestone("halo-ready",s,i);
+#endif
+                if (done) xnu_milestone("halo-done",s,i);
+            }
             if (done) return done==1 ? 0 : 6;
         }
 #endif
@@ -471,6 +555,7 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
                     printf("PASS Finder, Dock, WindowServer, loginwindow, SystemUIServer and color framebuffer after %" PRIu64 " steps\n",i+1);
                     printf("USB configured keyboard=%u mouse=%u tablet=%u\n",
                            b->hid[0].configuration,b->hid[1].configuration,b->hid[2].configuration);
+                    xnu_milestone("finder",s,i+1);
                     if (save_snap && !snap_saved) {
                         snap_saved=true;
                         if (!snow_snapshot_save(save_snap,mem,s,b,s->smc,disk_path,i+1,user_steps)) {
@@ -480,7 +565,7 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
                     }
 #ifdef PT_NATIVE_PROBE
                     if (board->probe_disk || probe.halo) {
-                        probe.next=s->ticks+(probe.halo ? 20000000000ull : 4000000000ull);
+                        probe.next=probe_clock(s->ticks)+(probe.halo ? 20000000000ull : 4000000000ull);
                         if (getenv("PT_XNU_CHECK_POINTER")) {
                             probe.click=1;
                             probe.deadline=probe.next+20000000000ull;
@@ -606,6 +691,7 @@ static void *ap_vcpu_main(void *opaque)
 {
     APThreadArg *a = opaque;
     X86SMP *smp = a->smp;
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     X86SMPVCPU *v = &smp->vcpu[1];
     X86DBT *dbt = a->translate ? x86_dbt_create() : NULL;
     if (dbt) x86_dbt_set_coherent(dbt, true);
@@ -644,7 +730,11 @@ static void *ap_vcpu_main(void *opaque)
             if (st_ap == X86_AP_WAIT_SIPI || st_ap == X86_AP_START_SIPI) break;
             if (dbt) {
                 unsigned n = x86_dbt_dispatch(dbt, &mem, &cpu, 131072, NULL);
-                if (n) { a->steps += n; continue; }
+                if (n) {
+                    a->steps += n;
+                    __atomic_store_n(&v->steps, a->steps, __ATOMIC_RELAXED);
+                    continue;
+                }
             }
             X86Step r = x86_system_step(&mem, &cpu);
             if (r.status) {
@@ -652,6 +742,16 @@ static void *ap_vcpu_main(void *opaque)
                         " rm=%u c64=%u cr0=%#" PRIx64 " cr4=%#" PRIx64 " efer=%#" PRIx64 "\n",
                         (unsigned)r.status, cpu.frame.rip, r.address, cpu.real_mode,
                         cpu.code64, cpu.cr0, cpu.cr4, cpu.efer);
+                fprintf(stderr, "SMP AP1 CS=%#x error=%u steps=%" PRIu64 " instruction bytes",
+                        cpu.segment[1], r.error, a->steps);
+                for (unsigned j = 0; j < 15; j++) {
+                    uint8_t byte;
+                    if (!x86_peek(&mem, cpu.frame.rip + j, &byte, 1, (cpu.segment[1] & 3) == 3)) break;
+                    fprintf(stderr, " %02x", byte);
+                }
+                fputc(10, stderr);
+                for (unsigned j = 0; j < 16; ++j)
+                    fprintf(stderr, "r%u=%#" PRIx64 "%c", j, cpu.frame.gpr[j], j % 4 == 3 ? '\n' : ' ');
                 __atomic_store_n(&smp->stop, 1u, __ATOMIC_RELEASE);
                 x86_smp_wake_all(smp);
                 break;
@@ -667,6 +767,7 @@ out:
     a->cr3_writes = cpu.cr3_writes;
     if (dbt) {
         a->dbt_stats = x86_dbt_stats(dbt);
+        xnu_hvf_report(dbt, 1);
         x86_dbt_destroy(dbt);
     }
     return NULL;
@@ -712,13 +813,18 @@ int main(int argc, char **argv)
     X86Memory mem = { .size = size, .ram = ram_map == MAP_FAILED ? NULL : (uint8_t *)ram_map };
     const char *smp_env = getenv("PT_XNU_SMP");
     unsigned ncpu = (smp_env && atoi(smp_env) >= 2) ? 2u : 1u;
+    // Control: one vCPU on the SMP clock, locks and translator settings.
+    bool smp_uni = ncpu == 1 && getenv("PT_XNU_SMP_UNIPROCESSOR") != NULL;
     xnu_smp_ncpus = ncpu;
+    xnu_t0_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    // vCPU threads are latency sensitive. Keep them off efficiency cores.
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     X86System cpu;
     bool valid = (!archive || drivers) && xnu_load(image, n, drivers, bytes, &mem, &cpu, symbols);
     cpu.fast_x87 = !getenv("PT_XNU_EXACT_X87");
     X86SMP smp_state;
     bool smp_active = false;
-    if (valid && ncpu > 1) {
+    if (valid && (ncpu > 1 || smp_uni)) {
         smp_active = x86_smp_init(&smp_state, ncpu, size);
         if (smp_active) {
             for (unsigned i = 0; i < 3; i++) smp_state.hpet_match[i] = cpu.hpet_match[i];
@@ -830,7 +936,8 @@ int main(int argc, char **argv)
         .bus = cpu.bus, .smc = cpu.smc,
         .fast_x87 = cpu.fast_x87, .translate = translate
     };
-    if (valid && smp_active) {
+    if (valid && smp_uni) puts("SMP platform with one vCPU (control)");
+    if (valid && smp_active && ncpu > 1) {
         if (pthread_create(&ap_thread, NULL, ap_vcpu_main, &ap_arg) == 0) {
             ap_started = true;
             printf("SMP dual-vCPU enabled (2 cores, hardware ARM64 TSO)\n");
@@ -842,6 +949,7 @@ int main(int argc, char **argv)
     if (valid) puts(dbt ? "CPU Ptolemy ARM64 block translator" : "CPU Ptolemy reference interpreter");
     int status = valid ? run(&mem, &cpu, check, desktop, disk ? board : NULL, dbt, &steps,
                              disk ? argv[2] : NULL, resumed, resumed_user_steps) : 1;
+    if (valid) xnu_milestone("exit", &cpu, steps);
     if (ap_started) {
         __atomic_store_n(&smp_state.stop, 1u, __ATOMIC_RELEASE);
         x86_smp_wake_all(&smp_state);
@@ -884,6 +992,7 @@ int main(int argc, char **argv)
             if (x86_dbt_hvf_stats(dbt,&hs,&he,&hf,&hx,&hfl))
                 printf("HVF compat32 steps=%" PRIu64 " entries=%" PRIu64 " filled=%" PRIu64
                        " abort_exits=%" PRIu64 " flushes=%" PRIu64 "\n",hs,he,hf,hx,hfl);
+            xnu_hvf_report(dbt, 0);
         }
 #ifdef PT_XNU_PROFILE
         report_profile();

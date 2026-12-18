@@ -104,6 +104,7 @@ extern _Thread_local uint64_t x86_f7_u32[2][8];
 
 // Native block guards. Use only within a serialized, event-free interval.
 // A data miss must retry at the original RIP, including for MMIO and faults.
+extern uint64_t x86_idle_skipped_ticks;
 unsigned x86_block_budget(const X86System *, unsigned limit);
 // On success the returned path belongs to the per-thread fetch cache.
 // Consume it before the next instruction fetch. Data-only hits cannot evict it.

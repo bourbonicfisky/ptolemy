@@ -44,9 +44,20 @@ static uint8_t *probe_volume(const char *path)
 
 // Drive only the emulated keyboard. Finder Go > Utilities, select Terminal,
 // then launch the disposable guest probe. Space actions by guest time.
+// Probe waits and timeouts follow the guest clock (2 GHz units). Keystroke
+// spacing must match what the guest observes, and both the one-CPU clock
+// and the SMP clock skip idle time. PT_XNU_PROBE_HOST_CLOCK=1 paces on the
+// host clock instead, which is only meaningful with PT_XNU_SMP_WARP=0.
+static uint64_t probe_clock(uint64_t guest_ticks)
+{
+    static int host=-1;
+    if (host<0) host=getenv("PT_XNU_PROBE_HOST_CLOCK")!=NULL;
+    return host ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW)*2u : guest_ticks;
+}
+
 typedef struct {
-    uint64_t next;
-    unsigned at, stage, click, baseline;
+    uint64_t next, poll;
+    unsigned at, stage, click, baseline, stable;
     bool shutdown, submitted, halo, timedemo;
     uint32_t pid;
     uint64_t deadline;
@@ -144,6 +155,21 @@ static int probe_menu(Probe *p,SnowBoard *b,uint64_t ticks,uint8_t *frame)
     return 0;
 }
 
+// True once the settings sheet shows the controls expected for this stage.
+static bool probe_controls(const Probe *p, SnowBoard *b, uint8_t *frame)
+{
+    if (XNU_FB_WIDTH!=1600 || XNU_FB_HEIGHT!=900) return false;
+#ifdef PT_XNU_PRIMARY
+    if (!snow_scan(&b->gpu,frame)) return false;
+#else
+    (void)b;
+#endif
+    const uint8_t *ok=frame+4*(615*1600+955);
+    const uint8_t *box=frame+4*(411*1600+610);
+    return !(ok[0]<205 || ok[0]<ok[2]+35 || (!p->stage && box[2]<215) ||
+             (p->stage && box[2]>=215));
+}
+
 // The installed Universal build opens a centered settings sheet. Require
 // the 1600x900 fixture and visible controls before sending guest clicks.
 static int probe_timedemo(Probe *p, SnowBoard *b, uint64_t ticks, uint8_t *frame)
@@ -172,7 +198,7 @@ static int probe_timedemo(Probe *p, SnowBoard *b, uint64_t ticks, uint8_t *frame
     pt_hid_pointer(tablet,0,x,y,0);
     puts(p->stage ? "Confirmed Run Time Demo, clicking OK" : "Selecting Run Time Demo");
     p->baseline=b->audio.audible;
-    p->deadline=ticks+(p->stage ? 30000000000ull : 4000000000ull);
+    p->deadline=ticks+(p->stage ? 30000000000ull : 20000000000ull);
     p->stage++;
     return 0;
 }
@@ -237,13 +263,14 @@ static int probe_window(Probe *p, SnowBoard *b, uint64_t ticks, uint8_t *frame,
 }
 #endif
 
-static int probe_tick(Probe *p,SnowBoard *b,uint64_t ticks,uint8_t *frame,
+static int probe_tick(Probe *p,SnowBoard *b,uint64_t guest_ticks,uint8_t *frame,
                       uint64_t steps,X86DBT *dbt)
 {
 #ifndef PT_XNU_PROFILE
     (void)steps;
     (void)dbt;
 #endif
+    uint64_t ticks=probe_clock(guest_ticks);
     static const char start[]="U..terminalO....../volumes/ptgpu/test\n";
     // Only the emulated keyboard receives this sequence. Replace the shell
     // so Terminal has no running child to prompt about during logout.
@@ -285,7 +312,7 @@ static int probe_tick(Probe *p,SnowBoard *b,uint64_t ticks,uint8_t *frame,
         if (!sequence[p->at]) {
             if (!p->pid && halo_pid) {
                 p->pid=halo_pid;
-                p->deadline=ticks+20000000000ull;
+                p->deadline=ticks+60000000000ull; // timeout; readiness polling acts sooner
                 printf("Guest process Halo pid=%u\n",p->pid);
             }
             if (p->timedemo && p->stage==2) {
@@ -293,13 +320,23 @@ static int probe_tick(Probe *p,SnowBoard *b,uint64_t ticks,uint8_t *frame,
                            b->gpu.scan_width==800 && b->gpu.scan_height==600;
 #ifdef PT_XNU_PROFILE
                 if (p->measure_seconds && (ready || p->next_ns || ticks>=p->deadline))
-                    return probe_window(p,b,ticks,frame,steps,dbt);
+                    return probe_window(p,b,guest_ticks,frame,steps,dbt);
 #endif
                 if (ready) return probe_timedemo(p,b,ticks,frame);
             }
             if (p->pid && halo_pid!=p->pid) {
                 puts("Halo exited during startup");
                 return 2;
+            }
+            // Act as soon as the sheet shows the expected controls on two
+            // samples 250 ms apart. The deadline remains as the timeout.
+            if (p->pid && p->timedemo && p->stage<2 && ticks>=p->poll && ticks<p->deadline) {
+                p->poll=ticks+500000000ull;
+                if (!probe_controls(p,b,frame)) p->stable=0;
+                else if (++p->stable>=2) {
+                    p->stable=0;
+                    return probe_timedemo(p,b,ticks,frame);
+                }
             }
             if (p->pid && ticks>=p->deadline) {
                 if (p->timedemo) return probe_timedemo(p,b,ticks,frame);

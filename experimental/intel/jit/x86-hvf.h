@@ -6,6 +6,7 @@
 #ifdef PT_X86_HVF
 #include <Hypervisor/Hypervisor.h>
 #include <math.h>
+#include <mach/mach_time.h>
 
 enum {
     HVF_SLOTS         = 32,
@@ -31,7 +32,10 @@ enum {
 #define HVF_ENG_VA (UINT64_C(8) << 30)      // 8 GiB VA/IPA (above 0..4 GiB guest VA + 4..5 GiB alias)
 
 _Static_assert(sizeof(X86System) <= 4096, "X86System exceeds HVF_O_SYS page");
-_Static_assert(sizeof(Slice) <= 4096, "Slice exceeds HVF_O_SLICE page");
+// The upper half of the Slice page holds the SMP clock base for inline
+// RDTSC (HVF_SLICE_CLOCK) below the small EL1 stack at its top.
+enum { HVF_SLICE_CLOCK = 2048 };
+_Static_assert(sizeof(Slice) <= HVF_SLICE_CLOCK, "Slice overlaps the HVF clock base");
 _Static_assert(sizeof(FastL1JC) <= HVF_L1JC_STRIDE, "FastL1JC exceeds HVF_L1JC_STRIDE");
 _Static_assert(sizeof(FastL2JC) <= HVF_L2JC_STRIDE, "FastL2JC exceeds HVF_L2JC_STRIDE");
 _Static_assert(HVF_O_PT_ROOTS + HVF_SLOTS * 5u * 4096u <= HVF_O_L1JC, "HVF PT roots overlap L1JC");
@@ -82,7 +86,28 @@ typedef struct X86HVF {
     size_t guest_size;
     bool vm_ok, ram_mapped, as16, disabled;
     bool pt_dirty, code_dirty, arena_dirty;
-    unsigned asid_next, asid_last;
+    bool tso, tsc_inline, smp_ready;
+    unsigned index;      // engine number inside the process-wide VM
+    uint64_t ipa;        // where this engine sits in guest-physical space
+    unsigned asid_first, asid_next, asid_last;
+    // SMP: per guest page-table page, the slots whose shadow tables were
+    // built through it (sticky), and the slots a peer vCPU has since
+    // invalidated by writing to such a page.
+    uint32_t *pt_mark;
+    size_t pt_mark_cap;
+    uint64_t stub_x0;    // x0 as the last stub left it
+    uint64_t vt_distance; // mach_absolute_time() - CNTVCT_EL0 the vCPU offset was set from
+    uint32_t ext_slots;
+    uint64_t stats_ext_flushes, stats_quiesce, stats_quiesce_timeouts;
+    // Why the path handed control back: no translation for the next block
+    // (by its first two opcode bytes), slice budget, FP state.
+    uint64_t stats_stop_budget, stats_stop_state, stats_stop_untranslated;
+    // log2 histograms: slice limit on entry, and limit at a budget stop.
+    uint64_t limit_hist[32], budget_hist[32], budget_zero_ran;
+    // Refused writes: own code or page table, peer code, peer page table, monitored.
+    uint64_t stats_refused[4];
+    struct { uint32_t vpn, n; } refused_top[64];
+    uint32_t stop_hist[65536];
     unsigned l3_used;
     uint32_t tramp[TRAMP_COUNT];
     uint32_t *code;
@@ -109,10 +134,25 @@ static inline uint64_t *hvf_slot_l2(X86HVF *h, unsigned s, unsigned g)
     return (uint64_t *)(h->eng + HVF_O_PT_ROOTS + ((size_t)s * 5u + 1u + g) * 4096u);
 }
 
+// The engine is at the same guest-virtual address on every vCPU. Its
+// guest-physical address differs, because all vCPUs share one VM.
 static inline uint64_t hvf_eng_ipa(const X86HVF *h, const void *p)
+{
+    return h->ipa + (uint64_t)((const uint8_t *)p - h->eng);
+}
+
+static inline uint64_t hvf_eng_va(const X86HVF *h, const void *p)
 {
     return HVF_ENG_VA + (uint64_t)((const uint8_t *)p - h->eng);
 }
+
+static struct {
+    os_unfair_lock lock;
+    unsigned refs, used;
+    uint8_t *ram;
+    size_t size;
+} hvf_vm = { .lock = OS_UNFAIR_LOCK_INIT };
+enum { HVF_MAX_ENGINES = 4 };
 
 static inline void hvf_run_tlbi_stub(X86HVF *h, uint32_t stub_off, uint64_t arg0)
 {
@@ -125,11 +165,17 @@ static inline void hvf_run_tlbi_stub(X86HVF *h, uint32_t stub_off, uint64_t arg0
         if (hv_vcpu_run(h->vcpu) != HV_SUCCESS) break;
         if (h->exit->reason == HV_EXIT_REASON_EXCEPTION) break;
     }
+    hv_vcpu_get_reg(h->vcpu, HV_REG_X0, &h->stub_x0);
     hv_vcpu_set_reg(h->vcpu, HV_REG_X0, saved_x0);
 }
 
+// One pass of the stub has been seen to leave an entry behind (about 5% of
+// runs of the CR3 switch test). Two passes did not in 300 runs. ASIDs are
+// also never handed out again before the counter wraps, so a survivor of
+// this flush cannot be matched by a new address space.
 static inline void hvf_tlbi_all(X86HVF *h)
 {
+    hvf_run_tlbi_stub(h, 0x00, 0);
     hvf_run_tlbi_stub(h, 0x00, 0);
 }
 
@@ -147,7 +193,7 @@ static inline unsigned hvf_alloc_asid(X86HVF *h)
 {
     if (h->asid_next > h->asid_last) {
         hvf_tlbi_all(h);
-        h->asid_next = 2;
+        h->asid_next = h->asid_first;
         for (unsigned i = 0; i < HVF_SLOTS; i++) {
             if (h->slots[i].valid) h->slots[i].asid = h->asid_next++;
         }
@@ -188,9 +234,8 @@ static inline void hvf_flush_all_pt_now(X86HVF *h)
     }
     h->l3_used = 0;
     hvf_tlbi_all(h);
-    h->asid_next = 2;
     for (unsigned i = 0; i < HVF_SLOTS; i++) {
-        if (h->slots[i].valid) h->slots[i].asid = h->asid_next++;
+        if (h->slots[i].valid) h->slots[i].asid = hvf_alloc_asid(h);
     }
     h->pt_dirty = false;
 }
@@ -542,13 +587,92 @@ static void hvf_init_trampolines(X86HVF *h)
     h->code_used = e.len;
 }
 
+// Drop one engine's claim on the shared VM. The last one destroys it.
+static void hvf_vm_release(unsigned index)
+{
+    os_unfair_lock_lock(&hvf_vm.lock);
+    hvf_vm.used &= ~(1u << index);
+    if (hvf_vm.refs && !--hvf_vm.refs) {
+        hv_vm_destroy();
+        hvf_vm.ram = NULL;
+        hvf_vm.size = 0;
+    }
+    os_unfair_lock_unlock(&hvf_vm.lock);
+}
+
+static inline void hvf_run_tlbi_stub(X86HVF *h, uint32_t stub_off, uint64_t arg0);
+
+#if defined(__aarch64__)
+// The guest's virtual counter is mach_absolute_time() minus the vCPU's
+// offset. The SMP clock reads the host's CNTVCT_EL0, which runs on through
+// host sleep. Both tick together while the host is awake, so their distance
+// is exact whenever the counter did not move across the middle read. Set the
+// offset so the guest reads the host's value; redo it when the distance has
+// changed (after a host sleep). False if no exact sample was found.
+static bool hvf_align_counter(X86HVF *h, bool force)
+{
+    for (unsigned tries = 0; tries < (force ? 4096u : 2u); tries++) {
+        uint64_t c1 = 0, c2 = 0;
+        __asm__ volatile("mrs %0, cntvct_el0" : "=r"(c1));
+        uint64_t m = mach_absolute_time();
+        __asm__ volatile("mrs %0, cntvct_el0" : "=r"(c2));
+        if (c1 != c2) continue;
+        uint64_t distance = m - c1;
+        if (!force && distance == h->vt_distance) return true;
+        if (hv_vcpu_set_vtimer_offset(h->vcpu, distance) != HV_SUCCESS) return false;
+        h->vt_distance = distance;
+        return true;
+    }
+    return !force;
+}
+#endif
+
+// One-time setup for running beside other guest CPUs. The vCPU gets x86
+// store ordering in hardware (TSO); without it the path is not used. One CPU
+// alone runs without TSO, which costs a little. Inline RDTSC needs the
+// guest's virtual counter to equal the host's, which the SMP clock is built
+// on, and the 24 MHz counter the emitted arithmetic assumes.
+static bool hvf_smp_setup(X86HVF *h, uint64_t cnt_freq)
+{
+    if (h->smp_ready) return h->tso;
+    h->smp_ready = true;
+    if (__builtin_available(macOS 15.0, *)) {
+        uint64_t v = 0;
+        if (hv_vcpu_set_sys_reg(h->vcpu, HV_SYS_REG_ACTLR_EL1, 2u) == HV_SUCCESS &&
+            hv_vcpu_get_sys_reg(h->vcpu, HV_SYS_REG_ACTLR_EL1, &v) == HV_SUCCESS && (v & 2u))
+            h->tso = true;
+    }
+#if defined(__aarch64__)
+    if (h->tso && cnt_freq == 24000000u && hvf_align_counter(h, true)) {
+        bool ok = true;
+        for (unsigned k = 0; k < 4 && ok; k++) {
+            uint64_t before = 0, after = 0;
+            __asm__ volatile("mrs %0, cntvct_el0" : "=r"(before));
+            hvf_run_tlbi_stub(h, 0xc0, 0);
+            __asm__ volatile("mrs %0, cntvct_el0" : "=r"(after));
+            ok = h->stub_x0 >= before && h->stub_x0 <= after;
+        }
+        h->tsc_inline = ok;
+    }
+#else
+    (void)cnt_freq;
+#endif
+    return h->tso;
+}
+
 static X86HVF *x86_hvf_ensure(X86HVF **hp, X86Memory *mem)
 {
     if (*hp) {
         X86HVF *h = *hp;
         if (h->disabled || !h->vm_ok) return NULL;
         if (h->ram_mapped && h->guest_ram == mem->ram && h->guest_size == mem->size) return h;
-        // Guest RAM pointer or size changed: remap cleanly.
+        // Guest RAM pointer or size changed: remap cleanly. Not possible
+        // while another vCPU's engine uses the same mapping.
+        os_unfair_lock_lock(&hvf_vm.lock);
+        bool shared = hvf_vm.refs > 1;
+        if (!shared) { hvf_vm.ram = mem->ram; hvf_vm.size = mem->size; }
+        os_unfair_lock_unlock(&hvf_vm.lock);
+        if (shared) { h->disabled = true; return NULL; }
         if (h->ram_mapped) {
             hv_vm_unmap(0, h->guest_size);
             h->ram_mapped = false;
@@ -575,10 +699,22 @@ static X86HVF *x86_hvf_ensure(X86HVF **hp, X86Memory *mem)
         h->disabled = true;
         return NULL;
     }
-    if (hv_vm_create(NULL) != HV_SUCCESS) {
+    os_unfair_lock_lock(&hvf_vm.lock);
+    bool first = hvf_vm.refs == 0;
+    unsigned index = 0;
+    while (index < HVF_MAX_ENGINES && (hvf_vm.used & (1u << index))) index++;
+    if (index == HVF_MAX_ENGINES || (!first && (hvf_vm.ram != mem->ram || hvf_vm.size != mem->size)) ||
+        (first && hv_vm_create(NULL) != HV_SUCCESS)) {
+        os_unfair_lock_unlock(&hvf_vm.lock);
         h->disabled = true;
         return NULL;
     }
+    hvf_vm.refs++;
+    hvf_vm.used |= 1u << index;
+    if (first) { hvf_vm.ram = mem->ram; hvf_vm.size = mem->size; }
+    os_unfair_lock_unlock(&hvf_vm.lock);
+    h->index = index;
+    h->ipa = HVF_ENG_VA + ((uint64_t)index << 30);
     h->eng = mmap(NULL, HVF_ENG_SIZE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     h->block_data = calloc((size_t)HVF_SETS * HVF_WAYS, sizeof(HVFBlockData));
     h->alloc_cap = 65536;
@@ -586,22 +722,26 @@ static X86HVF *x86_hvf_ensure(X86HVF **hp, X86Memory *mem)
     if (h->eng == MAP_FAILED || !h->block_data || !h->alloc_order) {
         if (h->eng && h->eng != MAP_FAILED) munmap(h->eng, HVF_ENG_SIZE);
         free(h->block_data); free(h->alloc_order);
-        hv_vm_destroy();
+        hvf_vm_release(index);
         h->eng = NULL; h->block_data = NULL; h->alloc_order = NULL;
         h->disabled = true;
         return NULL;
     }
-    if (hv_vm_map(h->eng, HVF_ENG_VA, HVF_ENG_SIZE,
-                  HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC) != HV_SUCCESS ||
-        hv_vm_map(mem->ram, 0, mem->size, HV_MEMORY_READ | HV_MEMORY_WRITE) != HV_SUCCESS ||
+    bool eng_mapped = hv_vm_map(h->eng, h->ipa, HVF_ENG_SIZE,
+                                HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC) == HV_SUCCESS;
+    if (!eng_mapped ||
+        (first && hv_vm_map(mem->ram, 0, mem->size, HV_MEMORY_READ | HV_MEMORY_WRITE) != HV_SUCCESS) ||
         hv_vcpu_create(&h->vcpu, &h->exit, NULL) != HV_SUCCESS) {
-        hv_vm_destroy();
+        if (eng_mapped) hv_vm_unmap(h->ipa, HVF_ENG_SIZE);
+        hvf_vm_release(index);
         munmap(h->eng, HVF_ENG_SIZE);
         free(h->block_data); free(h->alloc_order);
         h->eng = NULL; h->block_data = NULL; h->alloc_order = NULL;
         h->disabled = true;
         return NULL;
     }
+    h->pt_mark_cap = mem->size >> 12;
+    __atomic_store_n(&h->pt_mark, calloc(h->pt_mark_cap ? h->pt_mark_cap : 1, sizeof *h->pt_mark), __ATOMIC_RELEASE);
     h->guest_ram = mem->ram;
     h->guest_size = mem->size;
     h->ram_mapped = true;
@@ -619,7 +759,7 @@ static X86HVF *x86_hvf_ensure(X86HVF **hp, X86Memory *mem)
             l1[g] = hvf_eng_ipa(h, hvf_slot_l2(h, i, g)) | 3u;
         l1[4] = l1[0]; // 4..5 GiB alias for 32-bit wrap
         // Engine 1 GiB global block at VA 8 GiB: UXN=1, PXN=0, AF=1, SH=IS, Attr0=Normal WB, nG=0
-        l1[8] = HVF_ENG_VA | (UINT64_C(1) << 54) | (1u << 10) | (3u << 8) | 1u;
+        l1[8] = h->ipa | (UINT64_C(1) << 54) | (1u << 10) | (3u << 8) | 1u;
     }
     // EL1 exception vectors: brk #(16+v) (Data Abort EL1h = v=4 -> brk #20)
     uint32_t *vec = (uint32_t *)(h->eng + HVF_O_VEC);
@@ -633,6 +773,8 @@ static X86HVF *x86_hvf_ensure(X86HVF **hp, X86Memory *mem)
     tl[16] = 0xd5033a9fu; tl[17] = 0xd5088320u; tl[18] = 0xd5033b9fu; tl[19] = 0xd5033fdfu; tl[20] = 0xd4200020u;
     // +0x80: aside1is, x0
     tl[32] = 0xd5033a9fu; tl[33] = 0xd5088340u; tl[34] = 0xd5033b9fu; tl[35] = 0xd5033fdfu; tl[36] = 0xd4200020u;
+    // +0xc0: read the virtual counter into x0
+    tl[48] = 0xd53be040u; tl[49] = 0xd4200020u;
     sys_icache_invalidate(h->eng + HVF_O_VEC, 8192);
 
     hvf_init_trampolines(h);
@@ -640,8 +782,12 @@ static X86HVF *x86_hvf_ensure(X86HVF **hp, X86Memory *mem)
     uint64_t mmfr0 = 0, sctlr = 0;
     hv_vcpu_get_sys_reg(h->vcpu, HV_SYS_REG_ID_AA64MMFR0_EL1, &mmfr0);
     h->as16 = ((mmfr0 >> 4) & 15u) == 2;
-    h->asid_next = 2;
-    h->asid_last = h->as16 ? 65533u : 253u;
+    // Each engine draws from its own ASID range: the vCPUs share a VM, so
+    // the same ASID on two of them would name two different address spaces.
+    unsigned asid_span = h->as16 ? 16384u : 64u;
+    h->asid_first = h->index * asid_span + 2u;
+    h->asid_next = h->asid_first;
+    h->asid_last = (h->index + 1u) * asid_span - 3u;
 
     hv_vcpu_set_trap_debug_exceptions(h->vcpu, true);
     hv_vcpu_set_sys_reg(h->vcpu, HV_SYS_REG_MAIR_EL1, 0xffu);
@@ -650,7 +796,7 @@ static X86HVF *x86_hvf_ensure(X86HVF **hp, X86Memory *mem)
                         28u | (1u << 8) | (1u << 10) | (3u << 12) | (1u << 23) | (UINT64_C(2) << 32) |
                         ((uint64_t)h->as16 << 36));
     hv_vcpu_set_sys_reg(h->vcpu, HV_SYS_REG_TTBR0_EL1,
-                        hvf_eng_ipa(h, hvf_slot_l1(h, 0)) | (UINT64_C(1) << 48));
+                        hvf_eng_ipa(h, hvf_slot_l1(h, 0)) | ((uint64_t)(h->asid_first - 1u) << 48));
     hv_vcpu_set_sys_reg(h->vcpu, HV_SYS_REG_VBAR_EL1, HVF_ENG_VA + HVF_O_VEC);
     hv_vcpu_set_sys_reg(h->vcpu, HV_SYS_REG_CPACR_EL1, 3u << 20); // Enable FP/NEON at EL1
     hv_vcpu_set_reg(h->vcpu, HV_REG_FPCR, 0);
@@ -670,9 +816,11 @@ static void x86_hvf_destroy(X86HVF *h)
     if (!h) return;
     if (h->vm_ok) {
         hv_vcpu_destroy(h->vcpu);
-        hv_vm_destroy();
+        hv_vm_unmap(h->ipa, HVF_ENG_SIZE);
+        hvf_vm_release(h->index);
     }
     if (h->eng && h->eng != MAP_FAILED) munmap(h->eng, HVF_ENG_SIZE);
+    free(h->pt_mark);
     free(h->block_data);
     free(h->alloc_order);
     free(h);
@@ -821,7 +969,7 @@ static int hvf_map_page(X86HVF *h, HVFSlot *sl, uint32_t va, uint64_t pa, bool w
         memset(l3, 0, 4096);
         l2[l2_idx] = hvf_eng_ipa(h, l3) | 3u;
     } else {
-        l3 = (uint64_t *)(h->eng + ((d2 & UINT64_C(0xfffffffff000)) - HVF_ENG_VA));
+        l3 = (uint64_t *)(h->eng + ((d2 & UINT64_C(0xfffffffff000)) - h->ipa));
     }
     // 4 KiB L3 leaf: UXN|PXN (3<<53), nG (1<<11), AF (1<<10), SH_IS (3<<8), AP (0=RW, 0x80=RO), VALID_L3 (3)
     uint64_t old_leaf = l3[l3_idx];

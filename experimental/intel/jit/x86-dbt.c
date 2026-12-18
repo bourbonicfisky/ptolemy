@@ -1572,6 +1572,14 @@ typedef struct {
     int64_t tlb_disp;
     uint32_t words[MAX_WORDS];
     bool overflow, recovery, flags_clean, fast_x87, hvf, smp;
+    // SMP stack policy (PT_XNU_SMP_STACK): 0 orders every guest access,
+    // 1 uses plain accesses for RSP-relative operands, 2 also for RBP
+    // frames within 2 KiB. plain marks the current instruction's operand.
+    uint8_t smp_stack;
+    // ordered: enforce x86 total store order on guest RAM (PT_XNU_SMP_ORDER).
+    // LOCK atomics, fences and REP barriers apply under SMP either way.
+    bool ordered, plain, vec_ordered;
+    bool hvf_tsc; // the hypervisor guest can compute the SMP clock itself
 } Emit;
 
 static void word(Emit *e, uint32_t w)
@@ -1675,7 +1683,7 @@ static void transfer(Emit *e, bool store, unsigned reg, unsigned base, unsigned 
     //     (~0.28 ns on Apple Silicon, 6.8x faster than DMB)
     //   - 2/4/8-byte unaligned slow path: ldr+dmb ishld / dmb ishst+str
     //     (100% safe across 16-byte and cache-line boundaries)
-    if (e->smp && (base==0 || base==1) && off==0) {
+    if (e->ordered && !e->plain && (base==0 || base==1) && off==0) {
         if (size==1) {
             word(e,(store ? 0x089ffc00u : 0x38bfc000u) | (base<<5) | reg);
             return;
@@ -1699,6 +1707,37 @@ static void transfer(Emit *e, bool store, unsigned reg, unsigned base, unsigned 
         return;
     }
     word(e,0x39000000u | (scale<<30) | (!store<<22) | ((off>>scale)<<10) | (base<<5) | reg);
+}
+
+// 16-byte vector load or store at [x0]. Under SMP an 8-byte aligned operand
+// uses two ordered 64-bit accesses. A barrier next to a store costs several
+// nanoseconds on Apple cores, so it is kept for unaligned operands only.
+static void vector16(Emit *e, bool store, unsigned v)
+{
+    if (!e->ordered || e->plain) {
+        word(e,(store ? 0x3d800000u : 0x3dc00000u) | v);
+        return;
+    }
+    word(e,0x92400811u); // and x17,x0,#7
+    word(e,0xb50000d1u); // cbnz x17,unaligned
+    if (store) {
+        word(e,0x9e660010u | (v<<5)); // fmov x16,d(v)
+        word(e,0x4e183c11u | (v<<5)); // umov x17,v.d[1]
+        word(e,0xd9000010u); // stlur x16,[x0]
+        word(e,0xd9008011u); // stlur x17,[x0,#8]
+        word(e,0x14000003u); // b done
+        word(e,0xd5033abfu); // dmb ishst
+        word(e,0x3d800000u | v); // str q(v),[x0]
+    } else {
+        word(e,0xd9400010u); // ldapur x16,[x0]
+        word(e,0xd9408011u); // ldapur x17,[x0,#8]
+        word(e,0x9e670200u | v); // fmov d(v),x16
+        word(e,0x4e181e20u | v); // ins v.d[1],x17
+        word(e,0x14000003u); // b done
+        word(e,0x3dc00000u | v); // ldr q(v),[x0]
+        word(e,0xd50339bfu); // dmb ishld
+        e->vec_ordered=true;
+    }
 }
 
 #define SLOT(n) (offsetof(X86System,frame.gpr)+(n)*8)
@@ -2833,6 +2872,7 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
     int64_t prev_tlb_disp=e->tlb_disp;
     e->nzcv=0;
     e->tlb_live=0;
+    e->plain=false;
     if (k==NOP) { e->nzcv=prev_nzcv; e->tlb_live=prev_tlb; e->tlb_base=prev_tlb_base; e->tlb_disp=prev_tlb_disp; return; }
     if (k==PORT_IO || k==SOFTWARE_INT) {
         mov(e,0,19);
@@ -3015,7 +3055,7 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
 #if defined(__aarch64__)
             uint64_t frq=0;
             __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
-            if (frq==1000000000ull) {
+            if (frq==1000000000ull && !e->hvf) {
                 transfer(e,false,1,19,offsetof(X86System,smp),8);
                 word(e,0xd53be040u); // mrs x0,cntvct_el0
                 transfer(e,false,2,1,offsetof(X86SMP,host_t0_cnt),8);
@@ -3028,6 +3068,22 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
                 return;
             }
 #endif
+            if (e->hvf && e->hvf_tsc) {
+                // x86_smp_now_ticks: (counter - t0) * 2 GHz / 24 MHz + offset
+                word(e,0xd53be040u); // mrs x0,cntvct_el0
+                word(e,0xf9440282u); // ldr x2,[x20,#2048] (host_t0_cnt)
+                word(e,0xf9440683u); // ldr x3,[x20,#2056] (tsc_offset)
+                word(e,0xcb020000u); // sub x0,x0,x2
+                word(e,0xd2801f42u); // mov x2,#250
+                word(e,0x9b027c00u); // mul x0,x0,x2
+                word(e,0xd2800062u); // mov x2,#3
+                word(e,0x9ac20800u); // udiv x0,x0,x2
+                word(e,0x8b030000u); // add x0,x0,x3
+                word(e,0xd360fc02u); // lsr x2,x0,#32
+                put(e,0,0,4);
+                put(e,2,2,4);
+                return;
+            }
             mov(e,0,19);
             invoke(e,offsetof(Helpers,rdtsc));
             word(e,0xd360fc02u); // lsr x2,x0,#32
@@ -3431,7 +3487,18 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
                 (w<16 && i->neon && i->lanes!=FROM_INT && (w==4 || w==8) && i->read==w) ||
                 (w==16 && i->read==16 && i->lanes!=HALF && i->lanes!=EXTRACT && i->lanes!=TO_GPR &&
                  i->lanes!=INSERT && i->lanes!=FROM_GPR && i->lanes!=LOW_QUAD && i->lanes!=INT_DOUBLE && i->lanes!=DUP_DOUBLE));
-            bool will_idx=!e->smp && (will_idx_mov || will_idx_ext || will_idx_push || will_idx_pop ||
+            // The thread's own stack needs no cross-CPU ordering and depends
+            // on store-to-load forwarding, which ordered accesses defeat.
+            e->plain=e->ordered && e->smp_stack && !i->locked &&
+                     (cur_base==SP || (e->smp_stack>=2 && cur_base==5 && cur_disp>=-2048 && cur_disp<=2048));
+            if (e->ordered && !e->plain) {
+                // The indexed forms below use plain loads and stores. Shared
+                // memory takes the generic path through transfer() instead.
+                will_idx_mov=will_idx_ext=will_idx_push=will_idx_pop=will_idx_vsimple=false;
+                will_idx_alu=will_idx_cmp_mem=will_idx_rmw=will_idx_cmov=will_idx_set_mem=false;
+                will_idx_imul=will_idx_vsse=false;
+            }
+            bool will_idx=(!e->ordered || e->plain) && (will_idx_mov || will_idx_ext || will_idx_push || will_idx_pop ||
                           will_idx_vsimple || will_idx_alu || will_idx_cmp_mem || will_idx_rmw ||
                           will_idx_cmov || will_idx_set_mem || will_idx_imul || will_idx_vsse);
             bool use_stack_tlb=(will_idx || e->smp) && (cur_base==SP || (cur_base==5 && cur_disp>=-2048 && cur_disp<=2048));
@@ -4270,7 +4337,8 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
     }
     if (k==VECTOR) {
         bool scalar_move_smp=e->smp && w<16 && !i->neon && i->lanes!=ROUND_FP && i->lanes!=PACK_RECIP;
-        if (e->smp && i->store && !scalar_move_smp) word(e,0xd5033abfu); // dmb ishst before vector store
+        // 16-byte stores order themselves in vector16() or transfer().
+        if (e->ordered && !e->plain && i->store && !scalar_move_smp && w<16) word(e,0xd5033abfu); // dmb ishst before vector store
         unsigned vd=16+i->dst, vs=16+i->src;
         if (i->lanes==ROUND_FP) {
             if (!e->recovery) {
@@ -4308,7 +4376,7 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
                     }
                     xmm_ins_lane(e,vd,0,0,0,is_dbl ? 8 : 4);
                 } else {
-                    if (i->load) word(e,0x3dc00000); // ldr q0,[x0]
+                    if (i->load) vector16(e,false,0); // ldr q0,[x0]
                     else xmm_mov_q(e,0,vs);
                     word(e,0x4e20e402 | sz); // fcmeq v2,v0,v0
                     word(e,0x6e31a842); // uminv b2,v2.16b
@@ -4376,7 +4444,7 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
             // Exact RSQRTPS/RCPPS (w==16) and RSQRTSS/RCPSS (w==4):
             // flushes subnormal inputs and outputs to signed zero, preserves FPSR/MXCSR.
             if (i->load) {
-                if (w==16) { if (!sse_preloaded) word(e,0x3dc00000u); } // ldr q0,[x0]
+                if (w==16) { if (!sse_preloaded) vector16(e,false,0); } // ldr q0,[x0]
                 else word(e,0xbd400000u); // ldr s0,[x0]
             } else {
                 if (w==16) xmm_mov_q(e,0,vs);
@@ -4470,7 +4538,7 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
                 word(e,0x0e617800); // fcvtl v0.2d,v0.2s
             } else {
                 // CVTPD2PS: 16-byte load, 2 doubles -> 2 floats (zeros upper 64 bits).
-                if (i->load) { if (!sse_preloaded) word(e,0x3dc00000); } // ldr q0,[x0]
+                if (i->load) { if (!sse_preloaded) vector16(e,false,0); } // ldr q0,[x0]
                 else xmm_mov_q(e,0,vs);
                 word(e,0x4e60e402); // fcmeq v2.2d,v0.2d,v0.2d
                 word(e,0x6e31a842); // uminv b2,v2.16b
@@ -4495,14 +4563,14 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
             return;
         }
         if (!i->lanes && !i->neon) {
-            if (i->store) { word(e,0x3d800000u | vs); if (e->hvf && !i->aligned) e->nzcv=prev_nzcv; }
-            else if (i->load) { word(e,0x3dc00000u | vd); if (e->hvf && !i->aligned) e->nzcv=prev_nzcv; }
+            if (i->store) { vector16(e,true,vs); if (e->hvf && !i->aligned) e->nzcv=prev_nzcv; }
+            else if (i->load) { vector16(e,false,vd); if (e->hvf && !i->aligned) e->nzcv=prev_nzcv; }
             else { if (vd!=vs) xmm_mov_q(e,vd,vs); e->tlb_live=prev_tlb; e->tlb_base=prev_tlb_base; e->nzcv=prev_nzcv; }
             return;
         }
         if ((!i->lanes || i->lanes==SATURATE) && i->neon && !i->store) {
             unsigned src_v=i->load ? 0u : vs;
-            if (i->load && !sse_preloaded) word(e,0x3dc00000); // ldr q0,[x0]
+            if (i->load && !sse_preloaded) vector16(e,false,0); // ldr q0,[x0]
             unsigned rn=((i->neon>>5)&31u)==1u ? vd : src_v;
             unsigned rm=((i->neon>>16)&31u)==1u ? vd : src_v;
             word(e,(i->neon&~0x001f03ffu) | (rm<<16) | (rn<<5) | vd);
@@ -4513,7 +4581,7 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
             ((i->imm&0xffu)==0x00u || (i->imm&0xffu)==0x55u ||
              (i->imm&0xffu)==0xaau || (i->imm&0xffu)==0xffu)) {
             unsigned src_v=i->load ? 0u : vs;
-            if (i->load && !sse_preloaded) word(e,0x3dc00000); // ldr q0,[x0]
+            if (i->load && !sse_preloaded) vector16(e,false,0); // ldr q0,[x0]
             word(e,0x4e040400u | (((unsigned)i->imm&3u)<<19) | (src_v<<5) | vd);
             if (!i->load) { e->tlb_live=prev_tlb; e->tlb_base=prev_tlb_base; e->nzcv=prev_nzcv; }
             return;
@@ -4529,7 +4597,7 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
             i->neon!=0x4e21d800 && (i->neon&~0x400000u)!=0x6ea1f800) {
             bool is_div=(i->neon&~0x400000u)==0x6e20fc20;
             unsigned src_v=i->load ? 0u : vs;
-            if (i->load && !sse_preloaded) word(e,0x3dc00000); // ldr q0,[x0]
+            if (i->load && !sse_preloaded) vector16(e,false,0); // ldr q0,[x0]
             word(e,0x4f215402u | (src_v<<5)); // shl v2.4s,v(src_v).4s,#1
             word(e,0x4f215403u | (vd<<5)); // shl v3.4s,v(vd).4s,#1
             if (is_div) {
@@ -4548,7 +4616,7 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
             word(e,(i->neon&~0x001f03ffu) | (src_v<<16) | (vd<<5) | vd);
             return;
         }
-        if (i->load) { if (!sse_preloaded) word(e,0x3dc00000); } // ldr q0,[x0]
+        if (i->load) { if (!sse_preloaded) vector16(e,false,0); } // ldr q0,[x0]
         else xmm_mov_q(e,0,vs);
         if (i->lanes==FLOAT_MASK) {
             word(e,i->cc ? 0x6f410400 : 0x6f210400); // ushr by 63 or 31
@@ -4731,7 +4799,7 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
             xmm_mov_q(e,1,vd);
             word(e,i->neon);
         }
-        if (i->store) word(e,0x3d800000); // str q0,[x0]
+        if (i->store) vector16(e,true,0); // str q0,[x0]
         else xmm_mov_q(e,vd,0);
         if (!i->load && !i->store && (i->lanes==SIMPLE || i->lanes==SHUFFLE || i->lanes==SHUFFLE_PAIR ||
             i->lanes==PACK_SHIFT || i->lanes==NARROW || i->lanes==SATURATE))
@@ -5056,6 +5124,20 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
             e->nzcv=1;
         else if (k==ADD || (k==ADC && w>=4)) e->nzcv=2;
         else if (k==INC || k==DEC) e->nzcv=3;
+    } else if (i->load && !i->store && (k==CMP || k==TEST) && !e->recovery && (w==1 || w>=4)) {
+        // The block pass drops the flag record of a memory compare whose
+        // only reader is the next branch. Leave that branch live NZCV.
+        uint32_t sf=w==8 ? 0x80000000u : 0;
+        if (k==TEST) {
+            word(e,sf | 0x0a020023u); // and x/w3,x/w1,x/w2
+            if (w==1) { word(e,0x53081c69u); word(e,0x7100013fu); } // lsl w9,w3,#24; cmp w9,#0
+            else word(e,sf | 0x7100007fu); // cmp x/w3,#0
+        } else if (w==1) {
+            word(e,0x53081c29u); // lsl w9,w1,#24
+            word(e,0x53081c51u); // lsl w17,w2,#24
+            word(e,0x6b11013fu); // cmp w9,w17
+        } else word(e,sf | 0x6b02003fu); // cmp x/w1,x/w2
+        e->nzcv=1;
     }
     if (skip && !e->overflow) e->words[skip]|=(e->len-skip)<<5;
 }
@@ -5134,6 +5216,12 @@ struct X86DBT {
     X86DBTReason reason;
 #endif
     bool coherent, watch_regions, fast_x87, smp;
+    uint8_t smp_stack, smp_order, smp_hvf;
+    uint64_t stats_reclaims;
+    // Cross-vCPU code invalidations received: [0] whole-cache, [1] per-bank,
+    // [2] bank flushes applied at slice entry, [3] mid-slice.
+    uint64_t xflush[4];
+    struct { uint32_t pfn, n; uint8_t role, whole; } xtop[64];
     X86SMP *smp_ptr;
     uint8_t apic_id;
     uint64_t last_tlb_flushes;
@@ -6139,6 +6227,12 @@ X86DBT *x86_dbt_create(void)
         return NULL;
     }
     wire_block_data(c);
+    const char *stack_env=getenv("PT_XNU_SMP_STACK");
+    c->smp_stack=stack_env ? (uint8_t)(atoi(stack_env)&3) : 2;
+    const char *order_env=getenv("PT_XNU_SMP_ORDER");
+    c->smp_order=order_env ? atoi(order_env)!=0 : 1;
+    const char *smp_hvf_env=getenv("PT_XNU_SMP_HVF");
+    c->smp_hvf=smp_hvf_env ? atoi(smp_hvf_env)!=0 : 0;
     tlb_init(&c->empty_tlb);
     l1_jc_init(&c->empty_l1);
     l2_jc_init(&c->empty_l2);
@@ -6155,6 +6249,20 @@ static void x86_dbt_smp_code_written(void *opaque, uint64_t pa, size_t len)
 {
     X86DBT *c=(X86DBT *)opaque;
     if (!c || !len || !c->coherent) return;
+#ifdef PT_X86_HVF
+    {
+        // A write to a page-table page this vCPU's shadow tables were built
+        // through: those slots are refilled before they run again.
+        X86HVF *h=__atomic_load_n(&c->hvf,__ATOMIC_ACQUIRE);
+        uint32_t *marks=h ? __atomic_load_n(&h->pt_mark,__ATOMIC_ACQUIRE) : NULL;
+        if (marks) {
+            for (uint64_t pfn=pa>>12;pfn<=((pa+len-1)>>12) && pfn<h->pt_mark_cap;pfn++) {
+                uint32_t m=__atomic_load_n(&marks[pfn],__ATOMIC_SEQ_CST);
+                if (m) __atomic_fetch_or(&h->ext_slots,m,__ATOMIC_SEQ_CST);
+            }
+        }
+    }
+#endif
     size_t cap=atomic_load_explicit(&c->page_role_cap_a,memory_order_acquire);
     if (!cap) return;
     uint64_t first=pa>>12, last=(pa+len-1)>>12;
@@ -6172,6 +6280,7 @@ static void x86_dbt_smp_code_written(void *opaque, uint64_t pa, size_t len)
         if ((v>>4)!=gen || !(v&(ROLE_CODE|ROLE_PT))) continue;
         if (atomic_load_explicit(&lgen[pfn],memory_order_acquire)!=gen) {
             atomic_store_explicit(&c->external_flush,1,memory_order_release);
+            c->xflush[0]++;
             return;
         }
         unsigned s0=(pfn==first) ? (unsigned)(pa&4095) : 0u;
@@ -6179,10 +6288,26 @@ static void x86_dbt_smp_code_written(void *opaque, uint64_t pa, size_t len)
         unsigned l0=s0>>6, l1=e0>>6;
         uint64_t lmask=l1==63 ? (~UINT64_C(0)<<l0) : (((UINT64_C(1)<<(l1-l0+1))-1u)<<l0);
         if (!(atomic_load_explicit(&clines[pfn],memory_order_acquire)&lmask)) continue;
-        fmask|=atomic_load_explicit(&cb[pfn],memory_order_relaxed) |
-               atomic_load_explicit(&cpb[pfn],memory_order_relaxed);
+        uint64_t pm=atomic_load_explicit(&cb[pfn],memory_order_relaxed) |
+                    atomic_load_explicit(&cpb[pfn],memory_order_relaxed);
+        fmask|=pm;
+        if (pm) {
+            unsigned slot=(unsigned)((pfn^(pfn>>6))&63u);
+            if (c->xtop[slot].pfn!=(uint32_t)pfn) {
+                if (c->xtop[slot].n) c->xtop[slot].n--;
+                if (!c->xtop[slot].n) c->xtop[slot].pfn=(uint32_t)pfn;
+            }
+            if (c->xtop[slot].pfn==(uint32_t)pfn) {
+                c->xtop[slot].n++;
+                c->xtop[slot].role=(uint8_t)(v&15u);
+                c->xtop[slot].whole=len>=4096;
+            }
+        }
     }
-    if (fmask) atomic_fetch_or_explicit(&c->external_flush_banks,fmask,memory_order_release);
+    if (fmask) {
+        atomic_fetch_or_explicit(&c->external_flush_banks,fmask,memory_order_release);
+        c->xflush[1]++;
+    }
 }
 
 void x86_dbt_destroy(X86DBT *c)
@@ -6269,6 +6394,83 @@ void x86_dbt_ram_written(X86DBT *c, uint64_t pa, size_t len)
 }
 
 X86DBTStats x86_dbt_stats(const X86DBT *c) { return c->stats; }
+
+// SMP view of the hypervisor path: steps, entries, filled, abort exits,
+// arena flushes, TSO on, peer page-table flushes, quiesces, quiesce timeouts.
+// The opcodes that most often ended a hypervisor run for want of a
+// translation: out[j] = count<<16 | second byte<<8 | first byte.
+unsigned x86_dbt_hvf_stops(const X86DBT *c, uint64_t *out, unsigned max, uint64_t totals[11])
+{
+#ifdef PT_X86_HVF
+    if (!c || !c->hvf) return 0;
+    const X86HVF *h=c->hvf;
+    totals[0]=h->stats_stop_untranslated; totals[1]=h->stats_stop_budget; totals[2]=h->stats_stop_state;
+    for (unsigned k=0;k<4;k++) totals[3+k]=h->stats_refused[k];
+    for (unsigned k=0;k<4;k++) {
+        unsigned best=0;
+        for (unsigned j=1;j<64;j++) if (h->refused_top[j].n>h->refused_top[best].n) best=j;
+        totals[7+k]=((uint64_t)h->refused_top[best].n<<32) | h->refused_top[best].vpn;
+        ((X86HVF *)h)->refused_top[best].n=0;
+    }
+    unsigned n=0;
+    for (unsigned k=0;k<65536;k++) {
+        uint64_t v=((uint64_t)h->stop_hist[k]<<16) | k;
+        if (!h->stop_hist[k]) continue;
+        unsigned j=n<max ? n++ : max;
+        while (j && out[j-1]<v) { if (j<max) out[j]=out[j-1]; j--; }
+        if (j<max) out[j]=v;
+    }
+    return n;
+#else
+    (void)c; (void)out; (void)max; (void)totals;
+    return 0;
+#endif
+}
+
+bool x86_dbt_hvf_smp_stats(const X86DBT *c, uint64_t out[11])
+{
+#ifdef PT_X86_HVF
+    if (!c || !c->hvf || !c->smp) return false;
+    const X86HVF *h=c->hvf;
+    out[0]=h->stats_steps; out[1]=h->stats_entries; out[2]=h->stats_faults_filled;
+    out[3]=h->stats_faults_exit; out[4]=h->stats_flushes; out[5]=h->tso;
+    out[6]=h->stats_ext_flushes; out[7]=h->stats_quiesce; out[8]=h->stats_quiesce_timeouts;
+    out[9]=c->stats_reclaims; out[10]=h->tsc_inline;
+    return true;
+#else
+    (void)c; (void)out;
+    return false;
+#endif
+}
+
+// Cross-vCPU code invalidations: out[0..3] counts (whole-cache requests,
+// per-bank requests, bank flushes at slice entry, mid-slice), then the four
+// pages that caused the most: count<<32 | whole-page<<28 | role<<24... pfn in
+// out[4+2k], count/role/whole in out[5+2k].
+void x86_dbt_hvf_limit_hist(const X86DBT *c, uint64_t out[65])
+{
+    for (unsigned k=0;k<65;k++) out[k]=0;
+#ifdef PT_X86_HVF
+    if (!c || !c->hvf) return;
+    for (unsigned k=0;k<32;k++) { out[k]=c->hvf->limit_hist[k]; out[32+k]=c->hvf->budget_hist[k]; }
+    out[64]=c->hvf->budget_zero_ran;
+#endif
+}
+
+void x86_dbt_xflush_stats(const X86DBT *c, uint64_t out[12])
+{
+    for (unsigned k=0;k<12;k++) out[k]=0;
+    if (!c) return;
+    for (unsigned k=0;k<4;k++) out[k]=c->xflush[k];
+    X86DBT *m=(X86DBT *)c;
+    for (unsigned k=0;k<4;k++) {
+        unsigned best=0;
+        for (unsigned j=1;j<64;j++) if (m->xtop[j].n>m->xtop[best].n) best=j;
+        out[4+2*k]=m->xtop[best].pfn;
+        out[5+2*k]=((uint64_t)m->xtop[best].n<<8) | ((uint64_t)m->xtop[best].whole<<4) | m->xtop[best].role;
+        m->xtop[best].n=0;
+    }
+}
 
 bool x86_dbt_hvf_stats(const X86DBT *c, uint64_t *steps, uint64_t *entries,
                        uint64_t *filled, uint64_t *exits, uint64_t *flushes)
@@ -6745,6 +6947,7 @@ static unsigned mem_run(Emit *e, const Ins *ins, unsigned start, unsigned end_li
     for (unsigned m=0;m<k;m++) if (ins[start+m].aligned) any_aligned=true;
     bool use_stack_tlb=index==NONE && (base==SP || (base==5 && min_d>=-2048 && max_end<=2048));
     if (use_stack_tlb && k<3) return 0;
+    if (e->ordered && !(use_stack_tlb && (base==SP || e->smp_stack>=2))) return 0;
     Address base_a={.base=base,.index=index,.scale=scale,.disp=(uint64_t)min_d,.gs=false,.narrow=narrow};
     effective(e,&base_a);
     unsigned br_idx2=0;
@@ -7104,7 +7307,9 @@ retry_emit:
         .direct_l2=(allow_direct && c->cur) ? &c->cur->l2_jc : NULL,
         .arena_base=c->arena,
         .fast_x87=c->fast_x87 && !recovery,
-        .smp=c->smp
+        .smp=c->smp,
+        .smp_stack=c->smp ? c->smp_stack : 0,
+        .ordered=c->smp && c->smp_order
     };
     if (ins[0].kind>=COPY) {
         unsigned width=ins[0].width;
@@ -7309,11 +7514,14 @@ retry_emit:
             emit_cmp_test_only(&e,&ins[j],ins[j+1].cc);
             continue;
         }
-        if (!recovery && !c->smp) {
+        e.plain=false;
+        e.vec_ordered=false;
+        if (!recovery && (!e.ordered || e.smp_stack)) {
             unsigned end_lim=count;
             for (unsigned k=j+1;k<count;k++) if (is_label[k]) { end_lim=k; break; }
             unsigned group=0;
-            if (wide && ins[j].kind==MOV && ins[j].load && ins[j].read==1)
+            // Under SMP only the stack runs are fused. They use plain accesses.
+            if (!e.ordered && wide && ins[j].kind==MOV && ins[j].load && ins[j].read==1)
                 group=byte_run(&e,ins,j,end_lim);
             if (!group) group=push_run(&e,ins,j,end_lim);
             if (!group) group=pop_run(&e,ins,j,end_lim);
@@ -7365,7 +7573,7 @@ retry_emit:
             emit_const_dispatch(&e,ins[j].next);
         } else {
             emit_one(&e,&ins[j],j);
-            if (c->smp && ins[j].kind==VECTOR && ins[j].load &&
+            if (e.ordered && !e.plain && !e.vec_ordered && ins[j].kind==VECTOR && ins[j].load &&
                 !(ins[j].width<16 && ins[j].lanes!=ROUND_FP && ins[j].lanes!=PACK_RECIP))
                 word(&e,0xd50339bfu); // dmb ishld after 16B/special vector load
         }
@@ -7731,7 +7939,9 @@ retry_hvf:
                     .direct_l2=sl->l2,
                     .hvf_code_va=HVF_ENG_VA+HVF_O_CODE,
                     .fast_x87=c->fast_x87,
-                    .hvf=true
+                    .hvf=true,
+                    .smp=c->smp,
+                    .hvf_tsc=h->tsc_inline
                 };
                 unsigned slow_br[6]={0}, nslow=0;
                 transfer(&e,false,9,19,offsetof(X86System,frame.rflags),8);
@@ -7959,7 +8169,9 @@ retry_hvf:
         .direct_l2=sl->l2,
         .hvf_code_va=HVF_ENG_VA+HVF_O_CODE,
         .fast_x87=c->fast_x87,
-        .hvf=true
+        .hvf=true,
+        .smp=c->smp, // LOCK atomics; store order comes from the vCPU's TSO mode
+        .hvf_tsc=h->tsc_inline
     };
     unsigned block_start=e.len;
     word(&e,0xf100018cu | (count<<10)); // subs x12,x12,#count
@@ -8258,10 +8470,74 @@ static HVFBlock *find_hvf(X86DBT *c, X86HVF *h, HVFSlot *sl, uint32_t pc, X86Mem
     return b;
 }
 
+// Under SMP, register the page-table pages of a walk before its result goes
+// into slot si's shadow tables. From then on a peer vCPU's write to one of
+// them invalidates the slot (x86_dbt_smp_code_written). True when a page was
+// new for the slot: the caller walks again, because a peer may have changed
+// an entry between the walk and the registration.
+static bool hvf_smp_track_path(X86DBT *c, X86HVF *h, unsigned si, const X86Path *path)
+{
+    X86SMP *smp=c->smp_ptr;
+    if (!smp || !h->pt_mark) return false;
+    bool fresh=false;
+    uint32_t bit=1u<<si;
+    for (unsigned j=0;j<path->count;j++) {
+        uint64_t pfn=path->slots[j]>>12;
+        if (pfn>=h->pt_mark_cap) continue;
+        if (__atomic_load_n(&h->pt_mark[pfn],__ATOMIC_RELAXED)&bit) continue;
+        __atomic_fetch_or(&h->pt_mark[pfn],bit,__ATOMIC_SEQ_CST);
+        x86_smp_mark_shadow_pt(smp,c->apic_id,pfn);
+        fresh=true;
+    }
+    if (fresh) {
+        h->stats_quiesce++;
+        if (!x86_smp_quiesce(smp,c->apic_id)) h->stats_quiesce_timeouts++;
+        // Peers saw this vCPU leave its slice. Make that true for its own
+        // writable translations as well.
+        if (__atomic_exchange_n(&smp->vcpu[c->apic_id].write_tlb_flush_req,0u,__ATOMIC_SEQ_CST)) {
+            flush_all_write_tlbs(c);
+            h->pt_dirty=true;
+        }
+    }
+    return fresh;
+}
+
+static X86Walk hvf_walk(X86DBT *c, X86HVF *h, unsigned si, X86Memory *mem, uint64_t va,
+                        X86Access access, bool ready, X86Path *path)
+{
+    for (unsigned tries=0;;tries++) {
+        X86Walk w=ready ? x86_walk_ready(mem,va,access,true,path) : x86_walk_traced(mem,va,access,true,path);
+        if (w.status!=X86_MAPPED || tries==7 || !hvf_smp_track_path(c,h,si,path)) return w;
+    }
+}
+
+// A page another vCPU executes from, walks through or monitors must not be
+// writable in the shadow tables: stores to it have to be announced.
+static bool hvf_smp_peer_sensitive(const X86DBT *c, uint64_t pfn)
+{
+    X86SMP *smp=c->smp_ptr;
+    if (!smp) return false;
+    uint8_t m=pfn<smp->code_pages_cap ? __atomic_load_n(&smp->code_pages[pfn],__ATOMIC_ACQUIRE) : 0;
+    if (((m | (m>>4)) & 0x0fu) & ~(1u<<c->apic_id)) return true;
+    for (unsigned vi=0;vi<smp->ncpu;vi++) {
+        if (__atomic_load_n(&smp->vcpu[vi].monitor_armed,__ATOMIC_RELAXED) &&
+            pfn==(__atomic_load_n(&smp->vcpu[vi].monitored_line,__ATOMIC_RELAXED)>>12)) return true;
+    }
+    return false;
+}
+
 static unsigned run_blocks_hvf(X86DBT *c, X86Memory *mem, X86System *s, unsigned limit)
 {
     X86HVF *h=x86_hvf_ensure(&c->hvf,mem);
     if (!h) return 0;
+    if (c->smp) {
+        if (!hvf_smp_setup(h,c->smp_ptr ? c->smp_ptr->cnt_freq : 0)) return 0;
+        uint32_t ext=__atomic_exchange_n(&h->ext_slots,0u,__ATOMIC_SEQ_CST);
+        if (ext) {
+            h->stats_ext_flushes++;
+            for (unsigned i=0;i<HVF_SLOTS;i++) if (ext&(1u<<i)) h->slots[i].pt_dirty=true;
+        }
+    }
     if (h->last_abort_pc==(uint32_t)s->frame.rip && h->last_abort_cr3==mem->cr3) {
         h->last_abort_pc=UINT64_MAX;
         return 0;
@@ -8296,6 +8572,7 @@ static unsigned run_blocks_hvf(X86DBT *c, X86Memory *mem, X86System *s, unsigned
     sl->lru=++h->slot_clock;
     unsigned si=(unsigned)(sl-h->slots);
     unsigned total_ran=0;
+    h->limit_hist[limit ? 31-__builtin_clz(limit) : 0]++;
     X86System *hsys=(X86System *)(h->eng+HVF_O_SYS);
     Slice *hs=(Slice *)(h->eng+HVF_O_SLICE);
     while (total_ran<limit) {
@@ -8304,10 +8581,19 @@ static unsigned run_blocks_hvf(X86DBT *c, X86Memory *mem, X86System *s, unsigned
         if (h->code_dirty) hvf_flush_all_code_now(h);
         uint32_t pc=(uint32_t)s->frame.rip;
         HVFBlock *b=find_hvf(c,h,sl,pc,mem);
-        if (!b || !b->count) break;
-        if (b->count>limit-total_ran) break;
+        if (!b || !b->count) {
+            h->stats_stop_untranslated++;
+            if (b) h->stop_hist[b->data->bytes[0] | ((unsigned)b->data->bytes[1]<<8)]++;
+            break;
+        }
+        if (b->count>limit-total_ran) {
+            h->stats_stop_budget++;
+            h->budget_hist[limit ? 31-__builtin_clz(limit) : 0]++;
+            if (!total_ran) h->budget_zero_ran++;
+            break;
+        }
         uint32_t bf=b->flags;
-        if ((bf&BF_SIMD) && (!(s->cr4&512) || (s->cr0&12))) break;
+        if ((bf&BF_SIMD) && (!(s->cr4&512) || (s->cr0&12))) { h->stats_stop_state++; break; }
         if (bf&BF_SCALAR) {
             if ((s->mxcsr&0x1f80)!=0x1f80) break;
             if ((bf&BF_MATH) && (s->mxcsr&0xe040)) break;
@@ -8317,9 +8603,19 @@ static unsigned run_blocks_hvf(X86DBT *c, X86Memory *mem, X86System *s, unsigned
         if (sl->valid_tag) hvf_patch_pending(h,sl->valid_tag,pc,b->data->arena_word);
         *hsys=*s;
         memset(hs,0,sizeof *hs);
-        uint64_t l1_va=hvf_eng_ipa(h,sl->l1->slots);
+        if (c->smp_ptr) {
+            // The offset only moves while every other vCPU is halted, so it
+            // is stable for as long as this one runs.
+#if defined(__aarch64__)
+            if (h->tsc_inline) hvf_align_counter(h,false);
+#endif
+            uint64_t *clock=(uint64_t *)(h->eng+HVF_O_SLICE+HVF_SLICE_CLOCK);
+            clock[0]=c->smp_ptr->host_t0_cnt;
+            clock[1]=__atomic_load_n(&c->smp_ptr->tsc_offset,__ATOMIC_RELAXED);
+        }
+        uint64_t l1_va=hvf_eng_va(h,sl->l1->slots);
         hs->jump_cache=(JumpSlot *)(uintptr_t)l1_va;
-        hs->l2_jc=(JumpSet *)(uintptr_t)hvf_eng_ipa(h,sl->l2->sets);
+        hs->l2_jc=(JumpSet *)(uintptr_t)hvf_eng_va(h,sl->l2->sets);
         hs->ticks_end=s->ticks+(uint64_t)limit;
         hs->xmm_mode=1;
         uint64_t rem_budget=(uint64_t)(limit-total_ran);
@@ -8431,11 +8727,36 @@ static unsigned run_blocks_hvf(X86DBT *c, X86Memory *mem, X86System *s, unsigned
                 if (da_ec==0x25u && far<(UINT64_C(4)<<30)) {
                     X86Path dpath;
                     bool near_end=(far&4095u)>=4080u;
-                    X86Walk dw=near_end ? x86_walk_ready(mem,far,wnr ? X86_WRITE : X86_READ,true,&dpath)
-                                        : x86_walk_traced(mem,far,wnr ? X86_WRITE : X86_READ,true,&dpath);
+                    X86Walk dw=hvf_walk(c,h,si,mem,far,wnr ? X86_WRITE : X86_READ,near_end,&dpath);
                     if (dw.status==X86_MAPPED) {
                         uint64_t pfn=dw.physical>>12;
                         uint8_t role=get_role(c,pfn)&(ROLE_CODE|ROLE_PT);
+                        bool peer=hvf_smp_peer_sensitive(c,pfn);
+                        if (wnr && (role || peer)) {
+                            uint8_t pm=c->smp_ptr && pfn<c->smp_ptr->code_pages_cap ? c->smp_ptr->code_pages[pfn] : 0;
+                            pm&=(uint8_t)~(0x11u<<c->apic_id);
+                            h->stats_refused[role ? 0 : (pm&0x0f) ? 1 : (pm&0xf0) ? 2 : 3]++;
+                            uint32_t vpn=(uint32_t)(far>>12);
+                            unsigned slot=(vpn^(vpn>>6))&63u;
+                            if (h->refused_top[slot].vpn!=vpn) {
+                                if (h->refused_top[slot].n) h->refused_top[slot].n--;
+                                if (!h->refused_top[slot].n) h->refused_top[slot].vpn=vpn;
+                            }
+                            if (h->refused_top[slot].vpn==vpn) h->refused_top[slot].n++;
+                            // A page that keeps refusing writes only for a
+                            // peer's mark is usually a recycled one. Ask the
+                            // peers to drop what they hold on it.
+                            uint32_t seen=h->refused_top[slot].vpn==vpn ? h->refused_top[slot].n : 0;
+                            if (!role && pm && (seen==16 || (seen && !(seen&4095u)))) {
+                                for (unsigned vi=0;vi<c->smp_ptr->ncpu;vi++) {
+                                    uint64_t none=0;
+                                    if ((pm&(0x11u<<vi)) && vi!=c->apic_id)
+                                        __atomic_compare_exchange_n(&c->smp_ptr->vcpu[vi].reclaim_pfn,&none,pfn+1,false,
+                                                                    __ATOMIC_ACQ_REL,__ATOMIC_RELAXED);
+                                }
+                            }
+                        }
+                        if (peer) role|=ROLE_CODE;
                         if (!wnr || !role) {
                             bool pt_conflict=mark_pt_path(c,&dpath);
                             bool map_rw=wnr ? true : (dw.writable && dw.dirty && !role);
@@ -8449,10 +8770,11 @@ static unsigned run_blocks_hvf(X86DBT *c, X86Memory *mem, X86System *s, unsigned
                                 uint32_t nva=base_va+(pg<<12);
                                 if (nva==((uint32_t)far & ~UINT32_C(4095))) continue;
                                 X86Path npath;
-                                X86Walk nw=x86_walk_ready(mem,nva,X86_READ,true,&npath);
+                                X86Walk nw=hvf_walk(c,h,si,mem,nva,X86_READ,true,&npath);
                                 if (nw.status!=X86_MAPPED) continue;
                                 uint64_t npfn=nw.physical>>12;
                                 uint8_t nrole=get_role(c,npfn)&(ROLE_CODE|ROLE_PT);
+                                if (hvf_smp_peer_sensitive(c,npfn)) nrole|=ROLE_CODE;
                                 bool nconf=mark_pt_path(c,&npath);
                                 if (nconf || h->pt_dirty) {
                                     hvf_flush_all_pt_now(h);
@@ -8616,6 +8938,9 @@ static unsigned run_blocks(X86DBT *c, X86Memory *mem, X86System *s, unsigned bud
     bool want_smp=s->smp!=NULL;
     if (c->smp!=want_smp) {
         x86_dbt_flush(c);
+#ifdef PT_X86_HVF
+        hvf_mark_arena_dirty(c->hvf);
+#endif
         c->smp=want_smp;
     }
     c->smp_ptr=s->smp;
@@ -8632,7 +8957,29 @@ static unsigned run_blocks(X86DBT *c, X86Memory *mem, X86System *s, unsigned bud
     } else if (s->smp && c->last_tlb_flushes!=s->tlb_flushes) {
         flush_all_banks_smp(c,s->tlb_flushes);
     }
-    if (s->smp && __atomic_exchange_n(&s->smp->vcpu[s->apic_id].write_tlb_flush_req,0u,__ATOMIC_ACQ_REL)) {
+    if (s->smp && __atomic_load_n(&s->smp->vcpu[s->apic_id].reclaim_pfn,__ATOMIC_RELAXED)) {
+        // Give a page back to a peer that keeps writing it: treat it as
+        // overwritten, which drops every translation and shadow table of
+        // this vCPU that depends on it, then clear this vCPU's marks. A
+        // later use marks it again.
+        uint64_t pfn=__atomic_exchange_n(&s->smp->vcpu[s->apic_id].reclaim_pfn,0u,__ATOMIC_ACQ_REL)-1u;
+        if (pfn<s->smp->code_pages_cap) {
+#ifdef PT_X86_HVF
+            if (c->hvf && c->hvf->pt_mark && pfn<c->hvf->pt_mark_cap) {
+                uint32_t m=__atomic_exchange_n(&c->hvf->pt_mark[pfn],0u,__ATOMIC_SEQ_CST);
+                if (m) __atomic_fetch_or(&c->hvf->ext_slots,m,__ATOMIC_SEQ_CST);
+            }
+#endif
+            x86_dbt_smp_code_written(c,pfn<<12,4096);
+            __atomic_fetch_and(&s->smp->code_pages[pfn],(uint8_t)~(0x11u<<s->apic_id),__ATOMIC_SEQ_CST);
+            c->stats_reclaims++;
+        }
+    }
+    if (s->smp && __atomic_exchange_n(&s->smp->vcpu[s->apic_id].write_tlb_flush_req,0u,__ATOMIC_SEQ_CST)) {
+#ifdef PT_X86_HVF
+        // The shadow tables' writable leaves are this vCPU's write TLB too.
+        if (c->hvf) c->hvf->pt_dirty=true;
+#endif
         flush_all_write_tlbs(c);
     }
     if (c->fast_x87!=s->fast_x87) {
@@ -8654,6 +9001,7 @@ static unsigned run_blocks(X86DBT *c, X86Memory *mem, X86System *s, unsigned bud
             flush_slice_caches(c);
         } else {
             uint64_t fmask=atomic_exchange_explicit(&c->external_flush_banks,0,memory_order_acq_rel);
+            if (fmask) c->xflush[2]++;
             while (fmask) {
                 unsigned bi=(unsigned)__builtin_ctzll(fmask);
                 fmask&=fmask-1;
@@ -8716,7 +9064,7 @@ static unsigned run_blocks(X86DBT *c, X86Memory *mem, X86System *s, unsigned bud
     CacheBank *bk=c->cur;
     bool hvf_fallback=false;
 #ifdef PT_X86_HVF
-    if (!c->smp && c->coherent && compat && user && paging && !recovery && !watch &&
+    if ((!c->smp || c->smp_hvf) && c->coherent && compat && user && paging && !recovery && !watch &&
         !s->shadow && !s->monitor_armed && limit>0) {
         unsigned hn=run_blocks_hvf(c,mem,s,limit);
         if (hn) return hn;
@@ -9129,6 +9477,7 @@ exec_block:
                         } else {
                             uint64_t fmask=atomic_exchange_explicit(&c->external_flush_banks,0,memory_order_acq_rel);
                             if (fmask) {
+                                c->xflush[3]++;
                                 unsigned cur_bi=(unsigned)(bk-c->banks);
                                 if (fmask&(UINT64_C(1)<<cur_bi)) {
                                     page=NULL;
@@ -9389,10 +9738,24 @@ exec_block:
     return ran;
 }
 
+// Every translated slice runs between two increments of the vCPU's slice
+// counter, which x86_smp_quiesce watches.
+static unsigned run_slice(X86DBT *c,X86Memory *mem,X86System *s,unsigned budget,
+                          const uint8_t watch[65536],bool recovery)
+{
+    X86SMP *smp=s->smp;
+    unsigned id=s->apic_id;
+    if (!smp) return run_blocks(c,mem,s,budget,watch,recovery);
+    __atomic_add_fetch(&smp->vcpu[id].slice_seq,1u,__ATOMIC_SEQ_CST);
+    unsigned n=run_blocks(c,mem,s,budget,watch,recovery);
+    __atomic_add_fetch(&smp->vcpu[id].slice_seq,1u,__ATOMIC_SEQ_CST);
+    return n;
+}
+
 unsigned x86_dbt_run(X86DBT *c,X86Memory *mem,X86System *s,unsigned budget,
                      const uint8_t watch[65536])
 {
-    return run_blocks(c,mem,s,budget,watch,false);
+    return run_slice(c,mem,s,budget,watch,false);
 }
 
 unsigned x86_dbt_dispatch(X86DBT *c,X86Memory *mem,X86System *s,unsigned budget,
@@ -9400,5 +9763,5 @@ unsigned x86_dbt_dispatch(X86DBT *c,X86Memory *mem,X86System *s,unsigned budget,
 {
     unsigned n=x86_dbt_run(c,mem,s,budget,watch);
     if (n || !budget) return n;
-    return run_blocks(c,mem,s,1,watch,true);
+    return run_slice(c,mem,s,1,watch,true);
 }

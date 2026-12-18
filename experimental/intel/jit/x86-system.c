@@ -927,6 +927,9 @@ static X86Step segment(Decode *d, unsigned which, uint16_t selector)
     return OK;
 }
 
+// Guest ticks the single-CPU deterministic clock jumped over while idle.
+uint64_t x86_idle_skipped_ticks;
+
 static X86Step idle(Decode *d, bool break_masked)
 {
     X86System *s = d->cpu;
@@ -953,6 +956,7 @@ static X86Step idle(Decode *d, bool break_masked)
         if (when && (!wake || when < wake)) wake = when;
         if (wake <= s->ticks) STOP;
         // Delivery still observes IF, routing and TPR.
+        x86_idle_skipped_ticks += wake - 1 - s->ticks;
         s->ticks = wake - 1;
     }
     ++s->idle_waits;
@@ -1270,7 +1274,7 @@ static X86Step alu(Decode *d, unsigned kind, Operand dst, uint64_t b, unsigned s
         } else {
             os_unfair_lock_lock(&s->smp->platform_lock);
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
-            TRY(access_op(d, dst, size, &a, false));
+            { X86Step rd_ = access_op(d, dst, size, &a, false); if (rd_.status) { os_unfair_lock_unlock(&s->smp->platform_lock); return rd_; } }
             switch (kind) {
             case 0: value = a + b + cin; break;
             case 1: value = a | b; break;
@@ -2699,10 +2703,22 @@ static X86Step x87_operand(Decode *d,unsigned op,unsigned m,Operand rm,uint64_t 
         uint16_t a,b;
         memcpy(&x,s->st[top],8); memcpy(&a,s->st[top]+8,2);
         memcpy(&y,s->st[other],8); memcpy(&b,s->st[other]+8,2);
-        if ((a&32767)==32767 || (b&32767)==32767) STOP;
+        // Infinities order like any other value. A NaN makes the result
+        // unordered: ZF, PF and CF all set. FCOMI flags any NaN as invalid,
+        // FUCOMI only a signalling one; an unmasked invalid is not modelled.
+        bool nan_a = (a&32767)==32767 && (x<<1), nan_b = (b&32767)==32767 && (y<<1);
+        bool unordered = nan_a || nan_b;
+        if (unordered) {
+            bool signalling = (nan_a && !(x&(UINT64_C(1)<<62))) || (nan_b && !(y&(UINT64_C(1)<<62)));
+            if ((m&0xf8)==0xf0 || signalling) {
+                if (!(s->fcw&1)) STOP;
+                s->fsw |= 1;
+            }
+        }
         bool equal = (a==b && x==y) || (!x && !y);
         bool less = (a^b)&32768 ? a>>15 : (a<b || (a==b && x<y)) ^ (a>>15);
-        s->frame.rflags = (s->frame.rflags & ~UINT64_C(0x8d5)) | (equal ? ZF : less ? CF : 0);
+        s->frame.rflags = (s->frame.rflags & ~UINT64_C(0x8d5)) |
+                          (unordered ? (ZF|PF|CF) : equal ? ZF : less ? CF : 0);
         if (op==0xdf) {
             s->ftw &= ~(1u<<top);
             s->fsw = (s->fsw & ~0x3800) | (((top+1)&7)<<11);
@@ -3508,7 +3524,7 @@ static X86Step execute(Decode *d)
             } else {
                 os_unfair_lock_lock(&s->smp->platform_lock);
                 __atomic_thread_fence(__ATOMIC_SEQ_CST);
-                TRY(access_op(d, rm, size, &a, false));
+                { X86Step rd_ = access_op(d, rm, size, &a, false); if (rd_.status) { os_unfair_lock_unlock(&s->smp->platform_lock); return rd_; } }
                 uint64_t nv = kind == 5 ? (a | mask) : (a & ~mask);
                 X86Step wr = access_op(d, rm, size, &nv, true);
                 __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -3564,7 +3580,7 @@ static X86Step execute(Decode *d)
                 } else {
                     os_unfair_lock_lock(&s->smp->platform_lock);
                     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-                    TRY(access_op(d, rm, 8, &a, false));
+                    { X86Step rd_ = access_op(d, rm, 8, &a, false); if (rd_.status) { os_unfair_lock_unlock(&s->smp->platform_lock); return rd_; } }
                     match = a == exp64;
                     b = match ? new64 : a;
                     X86Step wr = access_op(d, rm, 8, &b, true);
@@ -3617,7 +3633,7 @@ static X86Step execute(Decode *d)
             }
             os_unfair_lock_lock(&s->smp->platform_lock);
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
-            TRY(access_op(d, rm, size, &a, false));
+            { X86Step rd_ = access_op(d, rm, size, &a, false); if (rd_.status) { os_unfair_lock_unlock(&s->smp->platform_lock); return rd_; } }
             if (op >= 0x1c0) {
                 uint64_t sum = a + b;
                 X86Step wr = access_op(d, rm, size, &sum, true);
@@ -3709,7 +3725,7 @@ static X86Step execute(Decode *d)
             }
             os_unfair_lock_lock(&s->smp->platform_lock);
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
-            TRY(access_op(d, rm, size, &a, false));
+            { X86Step rd_ = access_op(d, rm, size, &a, false); if (rd_.status) { os_unfair_lock_unlock(&s->smp->platform_lock); return rd_; } }
             X86Step wr = access_op(d, rm, size, &b, true);
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
             os_unfair_lock_unlock(&s->smp->platform_lock);

@@ -30,9 +30,17 @@ typedef struct {
     uint32_t halted;
     uint32_t code_flush_req;
     uint32_t write_tlb_flush_req;
+    // Odd while the vCPU is inside a translated slice (see x86_smp_quiesce).
+    uint32_t slice_seq;
+    // A peer keeps being refused writes to this page (pfn + 1) because of
+    // this vCPU's code or page-table mark on it. See dbt_reclaim_page.
+    uint64_t reclaim_pfn;
     void *dbt;
     uint64_t monitored_line;
     uint32_t monitor_armed;
+    // Diagnostics, written only by the owning vCPU thread (relaxed atomics).
+    uint64_t steps, idle_ns, idle_sleeps, idle_spins;
+    uint64_t wait_deadline; // atomic: timer deadline while halted (0 = none)
     pthread_mutex_t wake_mu;
     pthread_cond_t wake_cv;
 } X86SMPVCPU;
@@ -44,6 +52,15 @@ typedef struct X86SMP {
     uint64_t host_t0_cnt;
     uint64_t cnt_freq;
     uint64_t tsc_offset;
+    // Idle warp: when every vCPU is halted, advance the clock to the next
+    // timer or device deadline instead of sleeping (as the one-CPU clock does).
+    os_unfair_lock warp_lock;
+    bool warp;
+    // Ticks a vCPU keeps polling for a wake before it sleeps, while another
+    // vCPU is running (PT_XNU_SMP_SPIN_US).
+    uint64_t spin_ticks;
+    uint64_t device_next_ticks; // atomic: next device frame deadline (0 = none)
+    uint64_t warps, warped_ticks;
     // Shared platform devices (protected by platform_lock).
     uint32_t io_select, io_id, routes[48];
     uint64_t hpet_count, hpet_epoch, hpet_match[3];
@@ -75,6 +92,11 @@ static inline bool x86_smp_init(X86SMP *smp, unsigned ncpu, size_t ram_size)
     if (ncpu < 1 || ncpu > X86_MAX_VCPUS) return false;
     smp->ncpu = ncpu;
     smp->platform_lock = OS_UNFAIR_LOCK_INIT;
+    smp->warp_lock = OS_UNFAIR_LOCK_INIT;
+    const char *warp_env = getenv("PT_XNU_SMP_WARP");
+    smp->warp = !warp_env || atoi(warp_env) != 0;
+    const char *spin_env = getenv("PT_XNU_SMP_SPIN_US");
+    smp->spin_ticks = (spin_env ? strtoull(spin_env, NULL, 10) : 0) * 2000u;
     uint64_t cnt = 0, frq = 0;
 #if defined(__aarch64__)
     __asm__ volatile("mrs %0, cntfrq_el0\n\tmrs %1, cntvct_el0" : "=r"(frq), "=r"(cnt));
@@ -228,6 +250,46 @@ static inline void x86_smp_mark_code_pt_page(X86SMP *smp, unsigned self, uint64_
     x86_smp_mark_code_bits(smp, self, pfn, (uint8_t)(16u << self));
 }
 
+// vCPU self's shadow page tables now depend on guest page-table page pfn.
+// Peers stop caching it as writable and report every write to it.
+static inline void x86_smp_mark_shadow_pt(X86SMP *smp, unsigned self, uint64_t pfn)
+{
+    if (!smp || pfn >= smp->code_pages_cap) return;
+    uint8_t bit = (uint8_t)(16u << self);
+    if (__atomic_load_n(&smp->code_pages[pfn], __ATOMIC_SEQ_CST) & bit) return;
+    __atomic_fetch_or(&smp->code_pages[pfn], bit, __ATOMIC_SEQ_CST);
+    for (unsigned i = 0; i < smp->ncpu; i++) {
+        if (i != self) __atomic_store_n(&smp->vcpu[i].write_tlb_flush_req, 1u, __ATOMIC_SEQ_CST);
+    }
+}
+
+// Wait until every other vCPU has left the translated slice it was in when
+// this was called. A slice announces a write before it stores, and holds
+// writable translations only until its next entry, so afterwards no peer can
+// store to a page marked before the call without announcing it. The caller
+// must not be between an announcement and a store itself; it is counted as
+// outside its slice while it waits, so two vCPUs cannot wait on each other.
+static inline bool x86_smp_quiesce(X86SMP *smp, unsigned self)
+{
+    bool clean = true;
+    uint32_t mine = __atomic_load_n(&smp->vcpu[self].slice_seq, __ATOMIC_RELAXED);
+    if (mine & 1u) __atomic_store_n(&smp->vcpu[self].slice_seq, mine + 1u, __ATOMIC_SEQ_CST);
+    for (unsigned i = 0; i < smp->ncpu; i++) {
+        if (i == self) continue;
+        uint32_t q = __atomic_load_n(&smp->vcpu[i].slice_seq, __ATOMIC_SEQ_CST);
+        if (!(q & 1u)) continue;
+        uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        while (__atomic_load_n(&smp->vcpu[i].slice_seq, __ATOMIC_SEQ_CST) == q) {
+            if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0 > 20000000ull) { clean = false; break; }
+#if defined(__aarch64__)
+            __asm__ volatile("isb");
+#endif
+        }
+    }
+    if (mine & 1u) __atomic_store_n(&smp->vcpu[self].slice_seq, mine + 2u, __ATOMIC_SEQ_CST);
+    return clean;
+}
+
 static inline void x86_smp_notify_write(X86SMP *smp, unsigned self, uint64_t pa, size_t len)
 {
     if (!smp || !len) return;
@@ -280,23 +342,114 @@ static inline void x86_smp_notify_dma(X86SMP *smp, uint64_t pa, size_t len)
     }
 }
 
+// Called by a halted vCPU holding its wake mutex with a timer deadline.
+// Returns true when the wait is over without sleeping.
+static inline bool x86_smp_try_warp(X86SMP *smp, unsigned self, uint64_t deadline_ticks)
+{
+    bool done = false;
+    os_unfair_lock_lock(&smp->warp_lock);
+    uint64_t target = deadline_ticks;
+    bool all_idle = true;
+    for (unsigned c = 0; c < smp->ncpu && all_idle; c++) {
+        if (c == self) continue;
+        X86SMPVCPU *o = &smp->vcpu[c];
+        if (c && __atomic_load_n(&o->ap_state, __ATOMIC_ACQUIRE) != X86_AP_RUNNING) {
+            // A parked AP only leaves on INIT/SIPI from a running vCPU.
+            if (__atomic_load_n(&o->ap_state, __ATOMIC_ACQUIRE) == X86_AP_START_SIPI) all_idle = false;
+            continue;
+        }
+        if (!__atomic_load_n(&o->halted, __ATOMIC_SEQ_CST) || x86_smp_highest_bit(o->irr) ||
+            __atomic_load_n(&o->nmi_pending, __ATOMIC_ACQUIRE)) {
+            all_idle = false;
+            break;
+        }
+        uint64_t d = __atomic_load_n(&o->wait_deadline, __ATOMIC_ACQUIRE);
+        if (d && d < target) target = d;
+    }
+    if (all_idle) {
+        uint64_t dev = __atomic_load_n(&smp->device_next_ticks, __ATOMIC_ACQUIRE);
+        if (dev && dev < target) target = dev;
+        uint64_t now = x86_smp_now_ticks(smp);
+        if (target > now) {
+            __atomic_fetch_add(&smp->tsc_offset, target - now, __ATOMIC_ACQ_REL);
+            smp->warps++;
+            smp->warped_ticks += target - now;
+        }
+        done = true;
+        for (unsigned c = 0; c < smp->ncpu; c++) {
+            if (c == self) continue;
+            X86SMPVCPU *o = &smp->vcpu[c];
+            uint64_t d = __atomic_load_n(&o->wait_deadline, __ATOMIC_ACQUIRE);
+            // A missed signal costs at most the 1 ms wait cap.
+            if (d && d <= target) pthread_cond_signal(&o->wake_cv);
+        }
+    }
+    os_unfair_lock_unlock(&smp->warp_lock);
+    return done;
+}
+
 static inline void x86_smp_wait(X86SMP *smp, unsigned self, uint64_t deadline_ticks, bool check_monitor)
 {
     X86SMPVCPU *v = &smp->vcpu[self];
     uint64_t now = x86_smp_now_ticks(smp);
     uint64_t wait_ns = 1000000u; // 1 ms cap so external PCI/USB IRQs stay crisp
     if (deadline_ticks) {
-        if (deadline_ticks <= now) return;
+        if (deadline_ticks <= now) {
+            __atomic_store_n(&v->idle_spins, v->idle_spins + 1, __ATOMIC_RELAXED);
+            return;
+        }
         uint64_t delta_ns = (deadline_ticks - now) / 2u;
         if (delta_ns < wait_ns) wait_ns = delta_ns;
     }
-    if (wait_ns < 5000u) return; // <5 us: don't pay condvar overhead
+    if (wait_ns < 5000u) { // <5 us: don't pay condvar overhead
+        __atomic_store_n(&v->idle_spins, v->idle_spins + 1, __ATOMIC_RELAXED);
+        return;
+    }
+    if (smp->spin_ticks) {
+        // A sleeping host thread takes tens of microseconds to resume. While
+        // a peer is running the wake usually comes from it and soon, so poll
+        // first. With every peer halted, go straight to the warp below.
+        bool peer_running = false;
+        for (unsigned c = 0; c < smp->ncpu; c++) {
+            if (c == self) continue;
+            X86SMPVCPU *o = &smp->vcpu[c];
+            if ((!c || __atomic_load_n(&o->ap_state, __ATOMIC_ACQUIRE) == X86_AP_RUNNING) &&
+                !__atomic_load_n(&o->halted, __ATOMIC_SEQ_CST)) peer_running = true;
+        }
+        if (peer_running) {
+            uint64_t spin_end = now + smp->spin_ticks;
+            if (deadline_ticks && deadline_ticks < spin_end) spin_end = deadline_ticks;
+            for (;;) {
+                if (__atomic_load_n(&smp->stop, __ATOMIC_ACQUIRE) || x86_smp_highest_bit(v->irr) ||
+                    __atomic_load_n(&v->nmi_pending, __ATOMIC_ACQUIRE) ||
+                    (check_monitor && !__atomic_load_n(&v->monitor_armed, __ATOMIC_ACQUIRE))) {
+                    uint64_t t = x86_smp_now_ticks(smp);
+                    __atomic_store_n(&v->idle_ns, v->idle_ns + (t > now ? (t - now) / 2u : 0), __ATOMIC_RELAXED);
+                    __atomic_store_n(&v->idle_spins, v->idle_spins + 1, __ATOMIC_RELAXED);
+                    return;
+                }
+                if (x86_smp_now_ticks(smp) >= spin_end) break;
+#if defined(__aarch64__)
+                __asm__ volatile("yield");
+#endif
+            }
+            if (deadline_ticks && deadline_ticks <= spin_end) {
+                __atomic_store_n(&v->idle_spins, v->idle_spins + 1, __ATOMIC_RELAXED);
+                return;
+            }
+        }
+    }
     pthread_mutex_lock(&v->wake_mu);
     __atomic_store_n(&v->halted, 1u, __ATOMIC_SEQ_CST);
     bool woke = __atomic_load_n(&smp->stop, __ATOMIC_ACQUIRE) != 0 ||
                 x86_smp_highest_bit(v->irr) != 0 ||
                 __atomic_load_n(&v->nmi_pending, __ATOMIC_ACQUIRE) != 0 ||
                 (check_monitor && !__atomic_load_n(&v->monitor_armed, __ATOMIC_ACQUIRE));
+    bool warped = false;
+    if (!woke && smp->warp && deadline_ticks) {
+        __atomic_store_n(&v->wait_deadline, deadline_ticks, __ATOMIC_RELEASE);
+        warped = woke = x86_smp_try_warp(smp, self, deadline_ticks);
+    }
     if (!woke) {
         struct timeval tv;
         gettimeofday(&tv, NULL);
@@ -305,6 +458,11 @@ static inline void x86_smp_wait(X86SMP *smp, unsigned self, uint64_t deadline_ti
                                .tv_nsec = (long)(abs_ns % 1000000000ull) };
         pthread_cond_timedwait(&v->wake_cv, &v->wake_mu, &ts);
     }
+    __atomic_store_n(&v->wait_deadline, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&v->halted, 0u, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&v->wake_mu);
+    if (warped) return;
+    uint64_t after = x86_smp_now_ticks(smp);
+    __atomic_store_n(&v->idle_ns, v->idle_ns + (after > now ? (after - now) / 2u : 0), __ATOMIC_RELAXED);
+    __atomic_store_n(&v->idle_sleeps, v->idle_sleeps + 1, __ATOMIC_RELAXED);
 }
