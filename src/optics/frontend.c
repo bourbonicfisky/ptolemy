@@ -3732,6 +3732,21 @@ int pt_radeon_vram(PtRadeon *d, uint32_t off, uint8_t *b, unsigned n, int wr) {
     /* The checked copy: no GPU writer may remain, a write invalidates watched GPU copies (versions), lanes per aperture. */
     unsigned x = cpu_xor(d, ap1, off, wr);
     PtR2IoResult r = wr ? pt_r2_io_cpu_write(d->io, off, b, n, x) : pt_r2_io_cpu_read(d->io, off, b, n, x);
+    if (r == PT_R2_IO_BUSY) {
+        /* GPU ownership is per 4 KiB page, the export above per byte range: a surface that only shares the first or
+         * last page of this access still owns it. Its results go back as for a read (the surface stays), then the
+         * access is repeated. */
+        uint64_t lo = off & ~UINT64_C(4095), hi = ((uint64_t)off + n + 4095) & ~UINT64_C(4095);
+        if (hi > d->vram_bytes)
+            hi = d->vram_bytes;
+        int failed_export = own_check(d, lo, hi - lo, 0);
+        if (!failed_export)
+            r = wr ? pt_r2_io_cpu_write(d->io, off, b, n, x) : pt_r2_io_cpu_read(d->io, off, b, n, x);
+        static unsigned shown;
+        if (shown++ < 8)
+            fprintf(stderr, "optics-frontend: VRAM %s at %#x+%u shared a page with a GPU surface: %s\n",
+                    wr ? "write" : "read", off, n, failed_export ? "export failed" : pt_r2_io_result(r));
+    }
     d->stats.cpu_vram_accesses++;
     d->stats.cpu_vram_bytes += n;
     if (wr && x != aperture_xor(d, ap1)) {
