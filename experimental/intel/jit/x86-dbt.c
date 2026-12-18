@@ -59,9 +59,18 @@ typedef struct {
     uint64_t imm, next;
     Address addr;
     uint32_t neon, fp;
-    enum { SIMPLE, FP_COMPARE, FP_SELECT, ROUND_FP, FROM_INT, TO_INT, FLOAT_MASK, PACK_COMPARE, PACK_SELECT, PACK_CAST, INT_DOUBLE, DUP_DOUBLE, WORD_SHUFFLE, PACK_MATH, CAST_FP, CMP_MASK, SHUFFLE_PAIR, NARROW, PACK_SHIFT, VARIABLE_SHIFT, ALIGN_BYTES, BYTE_MASK, EXTRACT, INSERT, TO_GPR, FROM_GPR, LOW_QUAD, HALF, SATURATE, SHUFFLE, MUL_EVEN, MADD, HIGH_SIGNED, HIGH_UNSIGNED } lanes;
+    enum { SIMPLE, FP_COMPARE, FP_SELECT, ROUND_FP, FROM_INT, TO_INT, FLOAT_MASK, PACK_COMPARE, PACK_SELECT, PACK_CAST, PACK_RECIP, INT_DOUBLE, DUP_DOUBLE, WORD_SHUFFLE, PACK_MATH, CAST_FP, CMP_MASK, SHUFFLE_PAIR, NARROW, PACK_SHIFT, VARIABLE_SHIFT, ALIGN_BYTES, BYTE_MASK, EXTRACT, INSERT, TO_GPR, FROM_GPR, LOW_QUAD, HALF, SATURATE, SHUFFLE, MUL_EVEN, MADD, HIGH_SIGNED, HIGH_UNSIGNED } lanes;
     bool load, store, preserve, aligned, variable, call, immediate_product, keep_nzcv, keep_cf;
 } Ins;
+static inline bool is_x87_cw(const Ins *i)
+{
+    return i->kind==X87_OP && (i->imm>>8)==0xd9 && (i->load || i->store) &&
+           (((i->imm>>3)&7)==5 || ((i->imm>>3)&7)==7);
+}
+static inline bool is_mxcsr_op(const Ins *i)
+{
+    return i->kind==FX_MEMORY && (i->imm==2 || i->imm==3);
+}
 typedef struct {
     const uint8_t *p;
     unsigned pos, end;
@@ -406,18 +415,25 @@ static bool decode(Reader *r, uint64_t pc, bool wide, Ins *i)
             i->cc=field==1 ? X87_FISTTP : field==2 ? X87_FIST : X87_FISTP;
             i->width=op==0xdd || field==7 ? 8 : op==0xdb ? 4 : 2;
         } else if (mem && ((op==0xdb && (!field || field==5 || field==7)) ||
+                    (op==0xdf && field==5) ||
                     ((op==0xdd || op==0xd9) && (!field || field==2 || field==3)))) {
             i->kind=X87_TRANSFER;
             i->load=!field || field==5;
             i->store=!i->load;
-            i->cc=i->load ? (op==0xdb && !field ? X87_INTEGER : X87_LOAD) :
+            i->cc=i->load ? (((op==0xdb && !field) || (op==0xdf && field==5)) ? X87_INTEGER : X87_LOAD) :
                             (field==2 ? X87_STORE : X87_POP);
-            i->width=op==0xdd ? 8 : field>=5 ? 10 : 4;
+            i->width=(op==0xdd || (op==0xdf && field==5)) ? 8 : field>=5 ? 10 : 4;
         } else if ((op==0xd8 || op==0xdc || (op==0xde && !mem)) &&
                    (field==0 || field==1 || field>=4)) {
             i->kind=X87_ARITH;
             i->load=mem;
             i->width=op==0xdc ? 8 : 4;
+            i->imm=(op<<8)|m;
+        } else if (op==0xd9 && !small && mem && (field==5 || field==7)) {
+            i->kind=X87_OP;
+            i->width=2;
+            i->load=(field==5);
+            i->store=(field==7);
             i->imm=(op<<8)|m;
         } else if (((op==0xd8 || op==0xdc || op==0xde || (op==0xda && mem)) &&
                     (field<2 || field>=4)) ||
@@ -447,6 +463,15 @@ static bool decode(Reader *r, uint64_t pc, bool wide, Ins *i)
             i->aligned=small;
             i->cc=small;
             i->neon=small ? 0x0e616800 : 0x0e617800; // fcvtn / fcvtl
+            i->dst=reg;
+            i->src=rm;
+            i->load=mem;
+        } else if (!scalar && !small && !f2 && (op==0x152 || op==0x153)) {
+            i->kind=VECTOR;
+            i->lanes=PACK_RECIP;
+            i->width=repeat ? 4 : 16;
+            i->aligned=!repeat;
+            i->cc=(op==0x152 ? 1 : 0);
             i->dst=reg;
             i->src=rm;
             i->load=mem;
@@ -624,6 +649,11 @@ static bool decode(Reader *r, uint64_t pc, bool wide, Ins *i)
                    ((wide && field<=1) || field==2 || field==3 || field==7)) {
             i->kind=FX_MEMORY;
             i->imm=field;
+            if (field==2 || field==3) {
+                i->width=4;
+                i->load=(field==2);
+                i->store=(field==3);
+            }
         } else if (op==0x1ae && !small && (m==0xe8 || m==0xf0 || m==0xf8)) {
             // Same single-owner ordering as the interpreter. Never fold
             // memory forms (MXCSR, state save/restore, CLFLUSH) into fences.
@@ -1472,12 +1502,13 @@ typedef struct {
     uint32_t direct_vtag;
     const FastL2JC *direct_l2;
     const uint32_t *arena_base;
+    uint64_t hvf_code_va;
     unsigned block_count;
     int nzcv, tlb_live;
     unsigned tlb_base;
     int64_t tlb_disp;
     uint32_t words[MAX_WORDS];
-    bool overflow, recovery, flags_clean, fast_x87;
+    bool overflow, recovery, flags_clean, fast_x87, hvf;
 } Emit;
 
 static void word(Emit *e, uint32_t w)
@@ -1511,6 +1542,7 @@ static void emit_tramp(Emit *e, uint8_t target, bool link)
 
 static void invoke(Emit *e, unsigned offset)
 {
+    if (e->hvf) { e->overflow=true; return; }
     word(e,0xf9400e90); // ldr x16,[x20,#24] (slice->helpers)
     word(e,0xf9400210 | ((offset/8)<<10)); // ldr x16,[x16,#offset]
     emit_tramp(e,TRAMP_SYNC,true);
@@ -1518,6 +1550,7 @@ static void invoke(Emit *e, unsigned offset)
 
 static void invoke_nosimd(Emit *e, unsigned offset)
 {
+    if (e->hvf) { e->overflow=true; return; }
     word(e,0xf9400e90); // ldr x16,[x20,#24] (slice->helpers)
     word(e,0xf9400210 | ((offset/8)<<10)); // ldr x16,[x16,#offset]
     emit_tramp(e,TRAMP_NOSIMD,true);
@@ -1543,7 +1576,8 @@ static void emit_const_dispatch(Emit *e, uint64_t target_pc)
     if (e->allow_direct && e->edge_count<MAX_EDGES) {
         void *ent=l2_jc_lookup(e->direct_l2,target_pc);
         if (ent) {
-            uint32_t tw=(uint32_t)((const uint32_t *)ent-e->arena_base);
+            uint32_t tw=e->hvf ? (uint32_t)(((uintptr_t)ent-e->hvf_code_va)/4u)
+                               : (uint32_t)((const uint32_t *)ent-e->arena_base);
             e->edges[e->edge_count++]=(DirectEdge){.target_pc=target_pc,.target_word=tw,.pos=(uint16_t)e->len,.resolved=true};
             word(e,0x14000000u); // b target_word (patched in publish)
             return;
@@ -2060,11 +2094,12 @@ static void scalar_math(Emit *e, const Ins *i, unsigned n, bool preloaded)
     xmm_ins_lane(e,vd,0,0,0,result);
 }
 
-typedef struct { unsigned pos[8], n; } FailBr;
+typedef struct { unsigned pos[16], n; } FailBr;
 
 static inline void fail_br(Emit *e, FailBr *fb, uint32_t ins)
 {
-    if (fb->n<8) fb->pos[fb->n++]=e->len;
+    if (fb->n<16) fb->pos[fb->n++]=e->len;
+    else e->overflow=true;
     word(e,ins);
 }
 
@@ -2138,8 +2173,44 @@ static void emit_x87_fast_transfer(Emit *e, const Ins *i, unsigned n)
         word(e,0x6a09009fu); // tst w4,w9
         fail_br(e,&fb,0x54000001u); // b.ne fail (stack overflow)
         if (action==X87_INTEGER) {
-            word(e,0xb9400002u); // ldr w2,[x0]
-            word(e,0x1e620040u); // scvtf d0,w2
+            if (w==8) {
+                word(e,0xf9400002u); // ldr x2,[x0]
+                word(e,0x9374fc41u); // asr x1,x2,#52
+                word(e,0x91000421u); // add x1,x1,#1
+                word(e,0xf100083fu); // cmp x1,#2 (require |x2| < 2^52 => exact in FP64)
+                fail_br(e,&fb,0x54000002u); // b.hs fail
+                word(e,0x9e620040u); // scvtf d0,x2
+            } else {
+                word(e,0xb9400002u); // ldr w2,[x0]
+                word(e,0x1e620040u); // scvtf d0,w2
+            }
+        } else if (w==10) {
+            // Exact FP64 fast path for 80-bit extended values representable losslessly in FP64.
+            word(e,0xf9400001u); // ldr x1,[x0] (64-bit significand)
+            word(e,0x79401002u); // ldrh w2,[x0,#8] (16-bit exp_sign)
+            word(e,0x1200384bu); // and w11,w2,#0x7fff
+            word(e,0x530f7c42u); // lsr w2,w2,#15
+            word(e,0xd3410042u); // lsl x2,x2,#63
+            unsigned not_zero=e->len;
+            word(e,0x3500000bu); // cbnz w11,not_zero
+            fail_br(e,&fb,0xb5000001u); // cbnz x1,fail (subnormal)
+            word(e,0x9e670040u); // fmov d0,x2
+            unsigned done_ld10=e->len;
+            word(e,0x14000000u); // b done_ld10
+            if (!e->overflow) e->words[not_zero]|=((e->len-not_zero)&0x7ffffu)<<5;
+            fail_br(e,&fb,0xb6f80001u); // tbz x1,#63,fail (unnormal)
+            word(e,0xf240283fu); // tst x1,#0x7ff (require lossless FP64!)
+            fail_br(e,&fb,0x54000001u); // b.ne fail (true 80-bit precision -> exact fallback)
+            literal(e,10,15360);
+            word(e,0x4b0a016bu); // sub w11,w11,w10
+            word(e,0x5100056au); // sub w10,w11,#1
+            word(e,0x711ff55fu); // cmp w10,#2045
+            fail_br(e,&fb,0x54000008u); // b.hi fail
+            word(e,0xd34bf82au); // ubfx x10,x1,#11,#52
+            word(e,0xaa0bd042u); // orr x2,x2,x11,lsl #52
+            word(e,0xaa0a0042u); // orr x2,x2,x10
+            word(e,0x9e670040u); // fmov d0,x2
+            if (!e->overflow) e->words[done_ld10]|=(e->len-done_ld10)&0x3ffffffu;
         } else if (w==4) {
             word(e,0xbd400001u); // ldr s1,[x0]
             word(e,0x1e22c020u); // fcvt d0,s1
@@ -2157,6 +2228,7 @@ static void emit_x87_fast_transfer(Emit *e, const Ins *i, unsigned n)
         transfer(e,true,16,19,offsetof(X86System,st_fp64_mask),1);
         word(e,0x331508e3u); // bfi w3,w7,#11,#3
         transfer(e,true,3,19,offsetof(X86System,fsw),2);
+        if (e->hvf) { emit_fail_tail(e,&fb,n); return; }
         unsigned skip=emit_slow_begin(e,&fb);
         mov(e,1,0);
         mov(e,0,19);
@@ -2184,6 +2256,7 @@ static void emit_x87_fast_transfer(Emit *e, const Ins *i, unsigned n)
     if (is_int) {
         word(e,0x1e602000u); // fcmp d0,d0
         fail_br(e,&fb,0x54000006u); // b.vs fail (NaN)
+        word(e,0xd53b442au); // mrs x10,fpsr
         if (action==X87_FISTTP) {
             word(e,0x9e780002u); // fcvtzs x2,d0
         } else {
@@ -2217,12 +2290,52 @@ static void emit_x87_fast_transfer(Emit *e, const Ins *i, unsigned n)
                 e->words[done_rd]|=(e->len-done_rd)&0x3ffffffu;
             }
         }
-        word(e,w==4 ? 0x93407c41u : 0x93403c41u); // sxtw/sxth x1,w2
-        word(e,0xeb01005fu); // cmp x2,x1
-        fail_br(e,&fb,0x54000001u); // b.ne fail (overflow/Inf)
-        word(e,w==4 ? 0xb9000002u : 0x79000002u); // str/strh w2,[x0]
+        word(e,0xd51b442au); // msr fpsr,x10
+        if (w==8) {
+            word(e,0x9e660001u); // fmov x1,d0
+            word(e,0xd374f821u); // ubfx x1,x1,#52,#11
+            word(e,0xf110d03fu); // cmp x1,#1076 (|d0| < 2^53 => exact int64)
+            fail_br(e,&fb,0x54000002u); // b.hs fail
+            word(e,0xf9000002u); // str x2,[x0]
+        } else {
+            word(e,w==4 ? 0x93407c41u : 0x93403c41u); // sxtw/sxth x1,w2
+            word(e,0xeb01005fu); // cmp x2,x1
+            fail_br(e,&fb,0x54000001u); // b.ne fail (overflow/Inf)
+            word(e,w==4 ? 0xb9000002u : 0x79000002u); // str/strh w2,[x0]
+        }
+    } else if (w==10) {
+        // Lossless bit-exact FP64 -> 80-bit extended store!
+        if (e->hvf) {
+            word(e,0x92402c0au); // and x10,x0,#4095
+            word(e,0xf13fd95fu); // cmp x10,#4086
+            fail_br(e,&fb,0x54000008u); // b.hi fail (page boundary -> host)
+        }
+        emit_x87_finite_d0(e,&fb);
+        word(e,0x9e660001u); // fmov x1,d0
+        word(e,0xd37ffc22u); // lsr x2,x1,#63
+        word(e,0x53114042u); // lsl w2,w2,#15
+        word(e,0xd374f82bu); // ubfx x11,x1,#52,#11
+        unsigned nz_st10=e->len;
+        word(e,0x3500000bu); // cbnz w11,nz_st10
+        word(e,0xd37ff82au); // lsl x10,x1,#1
+        fail_br(e,&fb,0xb500000au); // cbnz x10,fail (subnormal)
+        word(e,0xf900001fu); // str xzr,[x0]
+        word(e,0x79001002u); // strh w2,[x0,#8]
+        unsigned done_st10=e->len;
+        word(e,0x14000000u); // b done_st10
+        if (!e->overflow) e->words[nz_st10]|=((e->len-nz_st10)&0x7ffffu)<<5;
+        literal(e,10,15360);
+        word(e,0x0b0a016bu); // add w11,w11,w10
+        word(e,0x2a02016bu); // orr w11,w11,w2
+        word(e,0xd375d021u); // lsl x1,x1,#11
+        word(e,0xb2410021u); // orr x1,x1,#(1ULL<<63)
+        word(e,0xf9000001u); // str x1,[x0]
+        word(e,0x7900100bu); // strh w11,[x0,#8]
+        if (!e->overflow) e->words[done_st10]|=(e->len-done_st10)&0x3ffffffu;
     } else if (w==4) {
+        word(e,0xd53b442au); // mrs x10,fpsr
         word(e,0x1e624000u); // fcvt s0,d0
+        word(e,0xd51b442au); // msr fpsr,x10
         word(e,0x1e260001u); // fmov w1,s0
         word(e,0x53177821u); // ubfx w1,w1,#23,#8
         word(e,0x7103fc3fu); // cmp w1,#0xff
@@ -2244,6 +2357,7 @@ static void emit_x87_fast_transfer(Emit *e, const Ins *i, unsigned n)
         word(e,0x331508e3u); // bfi w3,w7,#11,#3
         transfer(e,true,3,19,offsetof(X86System,fsw),2);
     }
+    if (e->hvf) { emit_fail_tail(e,&fb,n); return; }
     unsigned skip=emit_slow_begin(e,&fb);
     mov(e,1,0);
     mov(e,0,19);
@@ -2295,10 +2409,12 @@ static void emit_x87_fast_arith(Emit *e, const Ins *i, unsigned n)
             word(e,0xfc6b7901u); // ldr d1,[x8,x11,lsl #3] (other=idx)
         }
     }
+    word(e,0xd53b442au); // mrs x10,fpsr
     if (field==0) word(e,0x1e612800u); // fadd d0,d0,d1
     else if (field==1) word(e,0x1e610800u); // fmul d0,d0,d1
     else if (field==4 || field==5) word(e,reverse ? 0x1e603820u : 0x1e613800u); // fsub
     else word(e,reverse ? 0x1e601820u : 0x1e611800u); // fdiv
+    word(e,0xd51b442au); // msr fpsr,x10
     emit_x87_finite_d0(e,&fb);
     word(e,dest_i ? 0xfc2b7900u : 0xfc277900u); // str d0,[x8,x(dst),lsl #3]
     if (op==0xde) {
@@ -2311,7 +2427,9 @@ static void emit_x87_fast_arith(Emit *e, const Ins *i, unsigned n)
         word(e,0x331508e3u); // bfi w3,w7,#11,#3
         transfer(e,true,3,19,offsetof(X86System,fsw),2);
     }
-    if (field<6) {
+    if (e->hvf) {
+        emit_fail_tail(e,&fb,n);
+    } else if (field<6) {
         unsigned skip=emit_slow_begin(e,&fb);
         if (mem) mov(e,1,0);
         else word(e,0xd2800001u); // mov x1,#0
@@ -2339,6 +2457,7 @@ static void emit_x87_fast_arith(Emit *e, const Ins *i, unsigned n)
 
 static void emit_x87_reg_slow(Emit *e, FailBr *fb, const Ins *i, unsigned n)
 {
+    if (e->hvf) { emit_fail_tail(e,fb,n); return; }
     unsigned skip=emit_slow_begin(e,fb);
     mov(e,0,19);
     literal(e,1,i->imm);
@@ -2351,8 +2470,45 @@ static void emit_x87_reg_slow(Emit *e, FailBr *fb, const Ins *i, unsigned n)
 static bool emit_x87_fast_reg(Emit *e, const Ins *i, unsigned n)
 {
     unsigned op=(unsigned)(i->imm>>8), m=(unsigned)(i->imm&255);
-    if ((op==0xda || op==0xdb) && m<0xe0) return false; // FCMOV* uses stack_register
     FailBr fb={0};
+    if ((op==0xda || op==0xdb) && m<0xe0) {
+        // Inline FCMOVB/E/BE/U (0xda) / FCMOVNB/NE/NBE/NU (0xdb)
+        emit_flush_flags(e);
+        emit_x87_guard(e,&fb,false,true);
+        transfer(e,false,3,19,offsetof(X86System,fsw),2);
+        word(e,0x530b3467u); // ubfx w7,w3,#11,#3 (top)
+        transfer(e,false,4,19,offsetof(X86System,ftw),1);
+        transfer(e,false,16,19,offsetof(X86System,st_fp64_mask),1);
+        word(e,0x5280002au); // movz w10,#1
+        word(e,0x1ac72149u); // lsl w9,w10,w7 (1<<top)
+        word(e,0x6a09009fu); // tst w4,w9
+        fail_br(e,&fb,0x54000000u); // b.eq fail (top empty)
+        unsigned off=m&7;
+        if (off) {
+            word(e,0x110000ebu | (off<<10)); // add w11,w7,#off
+            word(e,0x1200096bu); // and w11,w11,#7 (src)
+        } else {
+            word(e,0x2a0703ebu); // mov w11,w7
+        }
+        word(e,0x0a100091u); // and w17,w4,w16
+        word(e,0x1acb2141u); // lsl w1,w10,w11 (1<<src)
+        word(e,0x6a01023fu); // tst w17,w1
+        fail_br(e,&fb,0x54000000u); // b.eq fail (src empty or 80-bit)
+        static const unsigned masks[]={1,64,65,4};
+        transfer(e,false,2,19,offsetof(X86System,frame.rflags),4);
+        literal(e,1,masks[(m>>3)&3]);
+        word(e,0x6a01005fu); // tst w2,w1
+        unsigned skip_mv=e->len;
+        word(e,op==0xdb ? 0x54000001u : 0x54000000u); // b.ne / b.eq skip_mv
+        word(e,0x91000268u | ((uint32_t)offsetof(X86System,st_fp64)<<10)); // add x8,x19,#st_fp64
+        word(e,0xfc6b7900u); // ldr d0,[x8,x11,lsl #3]
+        word(e,0xfc277900u); // str d0,[x8,x7,lsl #3]
+        word(e,0x2a090210u); // orr w16,w16,w9
+        transfer(e,true,16,19,offsetof(X86System,st_fp64_mask),1);
+        if (!e->overflow) e->words[skip_mv]|=((e->len-skip_mv)&0x7ffffu)<<5;
+        emit_x87_reg_slow(e,&fb,i,n);
+        return true;
+    }
     bool is_fcomi=(op==0xdb || op==0xdf) && m>=0xe8;
     if (is_fcomi) emit_flush_flags(e);
     emit_x87_guard(e,&fb,false,true);
@@ -2483,9 +2639,12 @@ static void emit_x87_fast_sqrt(Emit *e, unsigned n)
     word(e,0xfc677900u); // ldr d0,[x8,x7,lsl #3]
     word(e,0x1e602008u); // fcmp d0,#0.0
     fail_br(e,&fb,0x5400000bu); // b.lt fail (negative or NaN)
+    word(e,0xd53b442au); // mrs x10,fpsr
     word(e,0x1e61c000u); // fsqrt d0,d0
+    word(e,0xd51b442au); // msr fpsr,x10
     emit_x87_finite_d0(e,&fb);
     word(e,0xfc277900u); // str d0,[x8,x7,lsl #3]
+    if (e->hvf) { emit_fail_tail(e,&fb,n); return; }
     unsigned skip=emit_slow_begin(e,&fb);
     mov(e,0,19);
     transfer(e,false,1,20,offsetof(Slice,mem),8);
@@ -2495,6 +2654,67 @@ static void emit_x87_fast_sqrt(Emit *e, unsigned n)
     invoke(e,offsetof(Helpers,x87_op));
     e->retry[n]=e->len;
     word(e,0x34000000u); // cbz w0,retry
+    emit_slow_end(e,skip);
+}
+
+static void emit_x87_fast_fprem(Emit *e, unsigned n)
+{
+    FailBr fb={0};
+    emit_x87_guard(e,&fb,true,false);
+    transfer(e,false,3,19,offsetof(X86System,fsw),2);
+    word(e,0x530b3467u); // ubfx w7,w3,#11,#3 (top)
+    transfer(e,false,4,19,offsetof(X86System,ftw),1);
+    transfer(e,false,16,19,offsetof(X86System,st_fp64_mask),1);
+    word(e,0x0a100091u); // and w17,w4,w16
+    word(e,0x5280002au); // movz w10,#1
+    word(e,0x1ac72149u); // lsl w9,w10,w7 (1<<top)
+    word(e,0x6a09023fu); // tst w17,w9
+    fail_br(e,&fb,0x54000000u); // b.eq fail
+    word(e,0x110004ebu); // add w11,w7,#1
+    word(e,0x1200096bu); // and w11,w11,#7 (st1)
+    word(e,0x1acb2141u); // lsl w1,w10,w11 (1<<st1)
+    word(e,0x6a01023fu); // tst w17,w1
+    fail_br(e,&fb,0x54000000u); // b.eq fail
+    word(e,0x91000268u | ((uint32_t)offsetof(X86System,st_fp64)<<10)); // add x8,x19,#st_fp64
+    word(e,0xfc677900u); // ldr d0,[x8,x7,lsl #3] (st0)
+    word(e,0xfc6b7901u); // ldr d1,[x8,x11,lsl #3] (st1)
+    word(e,0x1e602028u); // fcmp d1,#0.0
+    fail_br(e,&fb,0x54000000u); // b.eq fail (div0)
+    fail_br(e,&fb,0x54000006u); // b.vs fail (NaN)
+    word(e,0xd53b442au); // mrs x10,fpsr
+    word(e,0x1e611802u); // fdiv d2,d0,d1
+    word(e,0x1e65c043u); // frintz d3,d2
+    word(e,0x9e780062u); // fcvtzs x2,d3
+    word(e,0x1f418060u); // fmsub d0,d3,d1,d0
+    word(e,0xd51b442au); // msr fpsr,x10
+    word(e,0x9e660041u); // fmov x1,d2
+    word(e,0xd374f821u); // ubfx x1,x1,#52,#11
+    word(e,0xf110cc3fu); // cmp x1,#1075 (|q| >= 2^52 or Inf/NaN -> exact fallback)
+    fail_br(e,&fb,0x54000002u); // b.hs fail
+    emit_x87_finite_d0(e,&fb);
+    word(e,0x1e602008u); // fcmp d0,#0.0
+    fail_br(e,&fb,0x54000000u); // b.eq fail (exact zero remainder -> exact signed zero fallback)
+    word(e,0xfc277900u); // str d0,[x8,x7,lsl #3]
+    word(e,0xf100005fu); // cmp x2,#0
+    word(e,0xda82a442u); // cneg x2,x2,lt (|q|)
+    literal(e,1,0x4700);
+    word(e,0x0a210063u); // bic w3,w3,w1 (clear C3,C2,C1,C0)
+    word(e,0x33170043u); // bfi w3,w2,#9,#1 (C1 = q&1)
+    word(e,0x53017c42u); // lsr w2,w2,#1
+    word(e,0x33120043u); // bfi w3,w2,#14,#1 (C3 = (q>>1)&1)
+    word(e,0x53017c42u); // lsr w2,w2,#1
+    word(e,0x33180043u); // bfi w3,w2,#8,#1 (C0 = (q>>2)&1)
+    transfer(e,true,3,19,offsetof(X86System,fsw),2);
+    if (e->hvf) { emit_fail_tail(e,&fb,n); return; }
+    unsigned skip=emit_slow_begin(e,&fb);
+    mov(e,0,19);
+    transfer(e,false,1,20,offsetof(Slice,mem),8);
+    literal(e,2,0);
+    literal(e,3,0xd9f8);
+    word(e,0x91000284u | (offsetof(Slice,failure)<<10));
+    invoke(e,offsetof(Helpers,x87_op));
+    e->retry[n]=e->len;
+    word(e,0x34000000u);
     emit_slow_end(e,skip);
 }
 
@@ -2520,6 +2740,21 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
         } else invoke(e,offsetof(Helpers,port));
         e->retry[n]=e->len;
         word(e,0x34000000);
+        return;
+    }
+    if (k==X87_OP && i->imm==0x9b) {
+        // Inline FWAIT: matches x86_wait_vector(s)==0 ((cr0&10)!=10 && !(fsw&128)), preserving NZCV & TLB.
+        transfer(e,false,9,19,offsetof(X86System,cr0),1);
+        word(e,0x53027d2au); // lsr w10,w9,#2 (bit 3 TS -> bit 1)
+        word(e,0x0a0a0129u); // and w9,w9,w10 (bit 1 = MP & TS)
+        word(e,0x121f0129u); // and w9,w9,#2
+        transfer(e,false,10,19,offsetof(X86System,fsw),1);
+        word(e,0x1219014au); // and w10,w10,#128 (ES)
+        word(e,0x2a0a0129u); // orr w9,w9,w10
+        e->retry[n]=e->len;
+        word(e,0x35000009u); // cbnz w9,retry
+        e->nzcv=prev_nzcv;
+        e->tlb_live=prev_tlb; e->tlb_base=prev_tlb_base; e->tlb_disp=prev_tlb_disp;
         return;
     }
     if (k==X87_OP && i->imm==0xdfe0) {
@@ -2554,7 +2789,28 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
         emit_x87_fast_sqrt(e,n);
         return;
     }
-    if (k==X87_OP || k==FP_HELPER) {
+    if (k==X87_OP && i->imm==0xd9f8 && e->fast_x87) {
+        emit_x87_fast_fprem(e,n);
+        return;
+    }
+    if (k==X87_OP && e->hvf && e->fast_x87 && ((i->imm>>8)==0xd9) &&
+        ((i->imm&255)==0xf0 || (i->imm&255)==0xf1 || (i->imm&255)==0xf3 ||
+         (i->imm&255)==0xf9 || (i->imm&255)>=0xfc)) {
+        literal(e,0,i->imm);
+        word(e,0xd4200040u); // brk #2 (in-place HVF transcendental!)
+        e->nzcv=prev_nzcv;
+        return;
+    }
+    if (is_x87_cw(i)) {
+        // Inline FLDCW/FNSTCW: check #NM / uninitialized FPU BEFORE memory access!
+        transfer(e,false,9,19,offsetof(X86System,cr0),1);
+        word(e,0x121e0529u); // and w9,w9,#12 (EM|TS)
+        transfer(e,false,11,19,offsetof(X86System,fpu_initialized),1);
+        word(e,0x5200016bu); // eor w11,w11,#1
+        word(e,0x2a0b0129u); // orr w9,w9,w11
+        e->retry[n]=e->len;
+        word(e,0x35000009u); // cbnz w9,retry
+    } else if (k==X87_OP || k==FP_HELPER) {
         mov(e,0,19);
         transfer(e,false,1,20,offsetof(Slice,mem),8);
         if (k==FP_HELPER ? (i->fp&(1u<<24))!=0 : i->load) effective(e,&i->addr);
@@ -2585,7 +2841,7 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
         return;
     }
     if (k==IRET64 || k==FAR_RETURN || k==SEG_LOAD || k==TABLE_LOAD ||
-        k==FX_MEMORY || k==MSR || k==MONITOR_WAIT) {
+        (k==FX_MEMORY && !(e->hvf && is_mxcsr_op(i))) || k==MSR || k==MONITOR_WAIT) {
         mov(e,0,19);
         if (k==MSR) {
             literal(e,1,i->imm);
@@ -2997,7 +3253,15 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
         } else effective(e,&i->addr);
         bool dynamic_store=i->variable && i->store && k>=SHL && k<=ROR;
         bool is_last=(n+1==e->block_count);
-        if (!e->recovery && !dynamic_store && i->read>=1 && i->read<=16) {
+        if (e->hvf) {
+            if (i->addr.gs) word(e,0x2a0203e2u); // mov w2,w2 (32-bit linear wrap)
+            if (i->aligned) {
+                word(e,0xf2400c5fu); // tst x2,#15
+                e->fail[n]=e->len;
+                word(e,0x54000001u); // b.ne fail[n]
+            }
+            mov(e,0,2); // x0 = 32-bit guest VA (hardware EL1 shadow MMU)
+        } else if (!e->recovery && !dynamic_store && i->read>=1 && i->read<=16) {
             // Inline direct-mapped TLB check: 7 ARM64 instructions using x13/x14 directly.
             SlowMiss *m=&e->slow[n];
             m->active=true;
@@ -3458,8 +3722,20 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
             e->fail[n]=e->len;
             word(e,0xb4000000); // cbz x0, retry this instruction
         }
-        if (k==PROBE_READ) return;
+        if (k==PROBE_READ) {
+            if (e->hvf) {
+                transfer(e,false,2,0,0,i->read);
+                e->nzcv=prev_nzcv;
+            }
+            return;
+        }
         if (k==DESCRIPTOR) {
+            if (e->hvf) {
+                word(e,0x92402c09u); // and x9,x0,#4095
+                word(e,0xf100013fu | ((4096u-w)<<10)); // cmp x9,#(4096-w)
+                e->fail[n]=e->len;
+                word(e,0x54000008u); // b.hi fail[n] (page boundary -> host)
+            }
             transfer(e,false,1,19,i->cc ? offsetof(X86System,idt_limit) : offsetof(X86System,gdt_limit),2);
             transfer(e,true,1,0,0,2);
             word(e,0x91000800); // add x0,x0,#2
@@ -3475,7 +3751,7 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
             return;
         }
         if (k==X87_TRANSFER) {
-            if (e->fast_x87 && w!=10 && !(i->cc>=X87_FIST && w==8)) {
+            if (e->fast_x87) {
                 emit_x87_fast_transfer(e,i,n);
                 return;
             }
@@ -3503,15 +3779,26 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
         }
         if (k==MOV && !i->store && i->dst<8 && w>=4) {
             transfer(e,false,21+i->dst,0,0,i->read);
+            if (e->hvf && !i->aligned) e->nzcv=prev_nzcv;
             return;
         }
         if (k==MOV && i->store && !i->load && i->src<8) {
             transfer(e,true,21+i->src,0,0,w);
+            if (e->hvf && !i->aligned) e->nzcv=prev_nzcv;
             return;
         }
         if (i->load && k!=VECTOR) transfer(e,false,2,0,0,i->read);
     }
     if (k==SET) {
+        if (e->hvf && !i->aligned) {
+            int cond=arm_cond(i->cc,prev_nzcv);
+            if (cond>=0) {
+                word(e,0x1a9f07e3u | (((unsigned)cond^1u)<<12)); // cset w3,cond
+                transfer(e,true,3,0,0,1);
+                e->nzcv=prev_nzcv;
+                return;
+            }
+        }
         mov(e,1,0);
         check(e,i->cc);
         transfer(e,true,0,1,0,1);
@@ -3543,6 +3830,36 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
         transfer(e,false,2,19,offsetof(X86System,segment)+2*i->imm,2);
         if (i->store) transfer(e,true,2,0,0,2);
         else put(e,2,i->dst,w);
+        if (!i->store || e->hvf) e->nzcv=prev_nzcv;
+        return;
+    }
+    if (is_x87_cw(i)) {
+        if (i->store) {
+            transfer(e,false,2,19,offsetof(X86System,fcw),2);
+            transfer(e,true,2,0,0,2);
+        } else {
+            transfer(e,true,2,19,offsetof(X86System,fcw),2);
+        }
+        if (e->hvf) e->nzcv=prev_nzcv;
+        return;
+    }
+    if (e->hvf && is_mxcsr_op(i)) {
+        if (i->store) {
+            transfer(e,false,2,19,offsetof(X86System,mxcsr),4);
+            word(e,0xd53b4429u); // mrs x9,fpsr
+            word(e,0x121f0d29u); // and w9,w9,#0x1e
+            word(e,0x2a090442u); // orr w2,w2,w9,lsl #1
+            transfer(e,true,2,0,0,4);
+        } else {
+            transfer(e,false,9,19,offsetof(X86System,mxcsr),4);
+            word(e,0x4a090049u); // eor w9,w2,w9
+            word(e,0x53067d29u); // lsr w9,w9,#6 (control/reserved bits diff?)
+            e->retry[n]=e->len;
+            word(e,0x35000009u); // cbnz w9,retry
+            transfer(e,true,2,19,offsetof(X86System,mxcsr),4);
+            word(e,0xd51b443fu); // msr fpsr,xzr
+        }
+        e->nzcv=prev_nzcv;
         return;
     }
     if (k==XCHG) {
@@ -3778,6 +4095,12 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
                     e->words[slow_mxcsr]|=(e->len-slow_mxcsr)<<5;
                     e->words[slow_nan]|=(e->len-slow_nan)<<5;
                 }
+                if (e->hvf) {
+                    e->retry[n]=e->len;
+                    word(e,0x5400000eu); // b.al retry[n]
+                    if (!e->overflow) e->words[done_round]|=e->len-done_round;
+                    return;
+                }
                 if (i->load) mov(e,1,0);
                 else {
                     word(e,0x91000269 | (offsetof(X86System,xmm)<<10));
@@ -3805,6 +4128,36 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
             word(e,0x34000000);
             return;
         }
+        if (i->lanes==PACK_RECIP) {
+            // Exact RSQRTPS/RCPPS (w==16) and RSQRTSS/RCPSS (w==4):
+            // flushes subnormal inputs and outputs to signed zero, preserves FPSR/MXCSR.
+            if (i->load) {
+                if (w==16) { if (!sse_preloaded) word(e,0x3dc00000u); } // ldr q0,[x0]
+                else word(e,0xbd400000u); // ldr s0,[x0]
+            } else {
+                if (w==16) xmm_mov_q(e,0,vs);
+                else word(e,0x1e204000u | (vs<<5)); // fmov s0,s(vs)
+            }
+            word(e,0xd53b442bu); // mrs x11,fpsr
+            word(e,0x52aff009u); // movz w9,#0x7f80,lsl #16 (exponent mask)
+            word(e,0x52b0000au); // movz w10,#0x8000,lsl #16 (sign mask)
+            word(e,0x4e040d22u); // dup v2.4s,w9
+            word(e,0x4e040d44u); // dup v4.4s,w10
+            word(e,0x4ea28c03u); // cmtst v3.4s,v0.4s,v2.4s
+            word(e,0x4ea41c63u); // orr v3.16b,v3.16b,v4.16b
+            word(e,0x4e231c00u); // and v0.16b,v0.16b,v3.16b
+            word(e,0x4f03f601u); // fmov v1.4s,#1.0
+            if (i->cc&1) word(e,0x6ea1f800u); // fsqrt v0.4s,v0.4s
+            word(e,0x6e20fc20u); // fdiv v0.4s,v1.4s,v0.4s
+            word(e,0x4ea28c03u); // cmtst v3.4s,v0.4s,v2.4s
+            word(e,0x4ea41c63u); // orr v3.16b,v3.16b,v4.16b
+            word(e,0x4e231c00u); // and v0.16b,v0.16b,v3.16b
+            word(e,0xd51b442bu); // msr fpsr,x11
+            if (w==16) xmm_mov_q(e,vd,0);
+            else xmm_ins_lane(e,vd,0,0,0,4);
+            if (!i->load) { e->tlb_live=prev_tlb; e->tlb_base=prev_tlb_base; e->nzcv=prev_nzcv; }
+            return;
+        }
         if (w<16) {
             if (i->neon) {
                 scalar_math(e,i,n,sse_preloaded);
@@ -3813,8 +4166,8 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
             }
             // Scalar moves copy raw bits. Only a memory load clears the
             // upper lanes. Register copies preserve them, even for NaNs.
-            if (i->load) word(e,(w==4 ? 0xbd400000u : 0xfd400000u) | vd); // ldr s/d(vd),[x0]
-            else if (i->store) word(e,(w==4 ? 0xbd000000u : 0xfd000000u) | vs); // str s/d(vs),[x0]
+            if (i->load) { word(e,(w==4 ? 0xbd400000u : 0xfd400000u) | vd); if (e->hvf && !i->aligned) e->nzcv=prev_nzcv; }
+            else if (i->store) { word(e,(w==4 ? 0xbd000000u : 0xfd000000u) | vs); if (e->hvf && !i->aligned) e->nzcv=prev_nzcv; }
             else { xmm_ins_lane(e,vd,0,vs,0,w); e->tlb_live=prev_tlb; e->tlb_base=prev_tlb_base; e->nzcv=prev_nzcv; }
             return;
         }
@@ -3884,8 +4237,8 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
             return;
         }
         if (!i->lanes && !i->neon) {
-            if (i->store) word(e,0x3d800000u | vs); // str q(vs),[x0]
-            else if (i->load) word(e,0x3dc00000u | vd); // ldr q(vd),[x0]
+            if (i->store) { word(e,0x3d800000u | vs); if (e->hvf && !i->aligned) e->nzcv=prev_nzcv; }
+            else if (i->load) { word(e,0x3dc00000u | vd); if (e->hvf && !i->aligned) e->nzcv=prev_nzcv; }
             else { if (vd!=vs) xmm_mov_q(e,vd,vs); e->tlb_live=prev_tlb; e->tlb_base=prev_tlb_base; e->nzcv=prev_nzcv; }
             return;
         }
@@ -4128,6 +4481,13 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
         return;
     }
     if (k==PUSH_MEMORY) {
+        if (e->hvf) {
+            word(e,0x51001323u); // sub w3,w25,#4 (zero-extended 32-bit stack VA)
+            word(e,0xb9000062u); // str w2,[x3] (faults before mutating ESP)
+            word(e,0x2a0303f9u); // mov w25,w3
+            e->nzcv=prev_nzcv;
+            return;
+        }
         transfer(e,true,2,20,offsetof(Slice,tmp),8);
         mov(e,0,20);
         mov(e,1,19);
@@ -4145,6 +4505,15 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
     if (k==INDIRECT) {
         if (!i->load) get(e,2,i->src,w);
         if (i->call) {
+            if (e->hvf) {
+                mov(e,7,2);          // save target PC
+                word(e,0x51001322u); // sub w2,w25,#4 (zero-extended 32-bit stack VA)
+                literal(e,1,i->next);
+                word(e,0xb9000041u); // str w1,[x2] (faults before mutating ESP)
+                word(e,0x2a0203f9u); // mov w25,w2
+                mov(e,2,7);          // restore target PC for dispatch
+                return;
+            }
             if (!e->recovery) {
                 // Fast inline write_tlb path for CALL reg / CALL [mem] (no C call_stack!).
                 unsigned slow_canon=0;
@@ -4254,10 +4623,11 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
             word(e,0x35000003); // cbnz w3,irq_exit
         }
         if (k!=RET && k!=CALL && i->load && k!=POPFLAGS) put(e,2,i->dst,w);
+        if (e->hvf && (k==PUSH || k==POP || k==LEAVE)) e->nzcv=prev_nzcv;
         return;
     }
     if (k==CMOV) {
-        int cond=!i->load ? arm_cond(i->cc,prev_nzcv) : -1;
+        int cond=(!i->load || (e->hvf && !i->aligned)) ? arm_cond(i->cc,prev_nzcv) : -1;
         if (!i->load) get(e,2,i->src,w);
         get(e,1,i->dst,w);
         if (cond>=0) {
@@ -4279,6 +4649,7 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
     else if (!i->load || (i->dst==NONE && k!=NEG && k!=INVERT)) literal(e,2,i->imm);
     if (i->store && !i->load) {
         transfer(e,true,2,0,0,w);
+        if (e->hvf && !i->aligned) e->nzcv=prev_nzcv;
         return;
     }
     if (k==NEG) {
@@ -4312,7 +4683,7 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
         if (k==EXTEND) word(e,0x93400042 | ((i->read*8-1)<<10)); // sbfx
         if (i->store) transfer(e,true,2,0,0,w);
         else put(e,2,i->dst,w);
-        if (!i->load && !i->store) e->nzcv=prev_nzcv;
+        if ((!i->load && !i->store) || (e->hvf && !i->aligned)) e->nzcv=prev_nzcv;
         return;
     }
     if (k==IMUL) {
@@ -4477,6 +4848,8 @@ typedef struct {
     uint32_t valid_tag;
 } PendingLink;
 
+struct X86HVF;
+
 struct X86DBT {
     uint32_t *arena;
     unsigned used, scratch_used;
@@ -4486,6 +4859,9 @@ struct X86DBT {
     X86DBTReason reason;
 #endif
     bool coherent, watch_regions, fast_x87;
+#ifdef PT_X86_HVF
+    struct X86HVF *hvf;
+#endif
     uint64_t bank_clock;
     uint32_t bank_tag_gen;
     CacheBank *cur;
@@ -4511,6 +4887,8 @@ struct X86DBT {
     Block single[SINGLE_SLOTS], recovery[4096];
     Block blocks[SETS][WAYS];
 };
+
+#include "x86-hvf.h"
 
 static void bank_init(CacheBank *bk)
 {
@@ -4567,6 +4945,9 @@ static inline void bank_clear(CacheBank *bk)
 static __attribute__((noinline)) PT_NO_SIMD void flush_all_write_tlbs(X86DBT *c)
 {
     for (unsigned i=0;i<CACHE_BANKS;i++) tlb_flush(&c->banks[i].write_tlb);
+#ifdef PT_X86_HVF
+    hvf_mark_pt_dirty(c->hvf);
+#endif
 }
 
 static inline void flush_all_code_caches(X86DBT *c)
@@ -5453,6 +5834,9 @@ X86DBT *x86_dbt_create(void)
 void x86_dbt_destroy(X86DBT *c)
 {
     if (!c) return;
+#ifdef PT_X86_HVF
+    x86_hvf_destroy(c->hvf);
+#endif
     free(c->page_role);
     free(c->code_lines);
     free(c->code_banks);
@@ -5470,6 +5854,9 @@ static inline void flush_slice_caches(X86DBT *c)
 {
     for (unsigned i=0;i<CACHE_BANKS;i++) bank_clear(&c->banks[i]);
     clear_roles(c);
+#ifdef PT_X86_HVF
+    hvf_mark_all_dirty(c->hvf);
+#endif
 }
 
 
@@ -5526,6 +5913,23 @@ void x86_dbt_ram_written(X86DBT *c, uint64_t pa, size_t len)
 }
 
 X86DBTStats x86_dbt_stats(const X86DBT *c) { return c->stats; }
+
+bool x86_dbt_hvf_stats(const X86DBT *c, uint64_t *steps, uint64_t *entries,
+                       uint64_t *filled, uint64_t *exits, uint64_t *flushes)
+{
+#ifdef PT_X86_HVF
+    if (!c || !c->hvf || !c->hvf->vm_ok) return false;
+    if (steps) *steps=c->hvf->stats_steps;
+    if (entries) *entries=c->hvf->stats_entries;
+    if (filled) *filled=c->hvf->stats_faults_filled;
+    if (exits) *exits=c->hvf->stats_faults_exit;
+    if (flushes) *flushes=c->hvf->stats_flushes;
+    return true;
+#else
+    (void)c; (void)steps; (void)entries; (void)filled; (void)exits; (void)flushes;
+    return false;
+#endif
+}
 
 static void publish(X86DBT *c, Block *b, Emit *e, const uint8_t *code,
                     unsigned length, unsigned count, bool is_main)
@@ -6186,7 +6590,7 @@ retry_emit:
         bool state=i->kind==PORT_IO || i->kind==SEG_LOAD || fx_ctrl || i->kind==MSR ||
                    i->kind==TABLE_LOAD || i->kind==CPU_ID || i->kind==MONITOR_WAIT ||
                    i->kind==INVALIDATE_CACHE;
-        bool single_only=i->kind==PUSH_MEMORY || i->kind==FP_HELPER || (i->kind==X87_OP && i->load) ||
+        bool single_only=i->kind==PUSH_MEMORY || i->kind==FP_HELPER || (i->kind==X87_OP && i->load && !is_x87_cw(i)) ||
                          x87_write || i->kind==FX_MEMORY;
         if (count && (state || single_only || i->kind>=SOFTWARE_INT)) break;
         if (!count) {
@@ -6217,7 +6621,7 @@ retry_emit:
             b->flags|=BF_FLUSH_AFTER;
         if (i->kind==POPFLAGS) b->flags|=BF_SHADOW_BLOCK;
         if (i->kind==VECTOR || i->kind==FP_HELPER) b->flags|=BF_SIMD;
-        if (i->kind==VECTOR && (i->width<16 || i->lanes==PACK_MATH || i->lanes==PACK_SELECT || i->lanes==PACK_CAST)) {
+        if (i->kind==VECTOR && i->lanes!=PACK_RECIP && (i->width<16 || i->lanes==PACK_MATH || i->lanes==PACK_SELECT || i->lanes==PACK_CAST)) {
             b->flags|=BF_SCALAR;
             if (i->neon) b->flags|=BF_MATH;
         }
@@ -6905,6 +7309,931 @@ X86DBTReason x86_dbt_reason(const X86DBT *c) { return c->reason; }
 #define DBT_STOP(reasonCode) break
 #endif
 
+#ifdef PT_X86_HVF
+static inline bool matches_hvf(const HVFBlock *b, const uint8_t *code)
+{
+    unsigned n=b->len;
+    const uint8_t *bytes=b->data->bytes;
+    if (n>=8 && n<=16)
+        return !memcmp(code,bytes,8) && !memcmp(code+n-8,bytes+n-8,8);
+    if (n>=4 && n<8)
+        return !memcmp(code,bytes,4) && !memcmp(code+n-4,bytes+n-4,4);
+    if (n<4) return *code==bytes[0] && (n==1 || !memcmp(code+n-2,bytes+n-2,2));
+    uint8x16_t diff=veorq_u8(vld1q_u8(code),vld1q_u8(bytes));
+    for (unsigned off=16; off<n-16; off+=16)
+        diff=vorrq_u8(diff,veorq_u8(vld1q_u8(code+off),vld1q_u8(bytes+off)));
+    diff=vorrq_u8(diff,veorq_u8(vld1q_u8(code+n-16),vld1q_u8(bytes+n-16)));
+    return vmaxvq_u8(diff)==0;
+}
+
+static void compile_hvf(X86DBT *c, X86HVF *h, HVFSlot *sl, HVFBlock *b,
+                        const uint8_t *code, unsigned available)
+{
+#ifdef PT_XNU_PROFILE
+    uint64_t t0=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#endif
+    unsigned room=4096u-(unsigned)(b->pc&4095u);
+    unsigned max_count=MAX_INS;
+retry_hvf:
+    b->flags=0;
+    b->count=0;
+    Reader r={.p=code,.end=available<MAX_BYTES ? available : MAX_BYTES};
+    Ins ins[MAX_INS];
+    unsigned count=0, length=0, max_fwd_pos=0;
+    unsigned lim_end=room<MAX_BYTES ? room : MAX_BYTES;
+    uint32_t pc_base=(uint32_t)b->pc;
+    while (count<max_count && r.pos<r.end) {
+        if (count && r.pos>=room) break;
+        if (count && r.end>room) r.end=room;
+        Ins *i=&ins[count];
+        if (!decode(&r,b->pc,false,i)) break;
+        if (!hvf_can_emit_ins(i,c->fast_x87)) {
+            if (!count && ((!i->cc && (i->kind==FILL || i->kind==COPY)) || i->kind==CMPS || i->kind==SCAS)) {
+                // Inline hardware-MMU REP STOS / REP MOVS / REPE|REPNE CMPS / SCAS (exact mid-loop abort recovery!).
+                bool is_cmps=(i->kind==CMPS);
+                bool is_scas=(i->kind==SCAS);
+                bool is_copy=(i->kind==COPY || is_cmps);
+                unsigned width=i->width;
+                unsigned shift=(unsigned)__builtin_ctz(width);
+                uint32_t next_pc=(uint32_t)(b->pc+r.pos);
+                Emit e={
+                    .block_count=1,
+                    .allow_direct=(r.pos<=room && sl->valid_tag!=0),
+                    .direct_vtag=sl->valid_tag,
+                    .direct_l2=sl->l2,
+                    .hvf_code_va=HVF_ENG_VA+HVF_O_CODE,
+                    .fast_x87=c->fast_x87,
+                    .hvf=true
+                };
+                unsigned slow_br[6]={0}, nslow=0;
+                transfer(&e,false,9,19,offsetof(X86System,frame.rflags),8);
+                slow_br[nslow++]=e.len;
+                word(&e,0x37500009u); // tbnz w9,#10,slow_rep (DF=1)
+                word(&e,0x2a1603e2u); // mov w2,w22 (ECX zero-extended)
+                unsigned nz_br=e.len;
+                word(&e,0xb5000002u); // cbnz x2,non_zero
+                // ECX == 0: retire 1 step and chain to next_pc!
+                word(&e,0xf100058cu); // subs x12,x12,#1
+                unsigned bud0_br=e.len;
+                word(&e,0x5400000bu); // b.lt exit_budget_0
+                emit_const_dispatch(&e,next_pc);
+                // non_zero:
+                if (!e.overflow) e.words[nz_br]|=(e.len-nz_br)<<5;
+                word(&e,0xeb02019fu); // cmp x12,x2
+                slow_br[nslow++]=e.len;
+                word(&e,0x5400000bu); // b.lt slow_rep (count > budget)
+                word(&e,0x2a1c03fcu); // mov w28,w28 (EDI 32-bit zero-extended)
+                if (is_copy) word(&e,0x2a1b03fbu); // mov w27,w27 (ESI 32-bit zero-extended)
+                if (shift) word(&e,0xd3400043u | (((64u-shift)&63u)<<16) | ((63u-shift)<<10)); // lsl x3,x2,#shift
+                else mov(&e,3,2);
+                // Guard against 32-bit address wraparound (x28 + bytes >= 4 GiB -> host).
+                word(&e,0x8b030389u); // add x9,x28,x3
+                word(&e,0xd360fd29u); // lsr x9,x9,#32
+                slow_br[nslow++]=e.len;
+                word(&e,0xb5000009u); // cbnz x9,slow_rep
+                if (is_copy) {
+                    word(&e,0x8b030369u); // add x9,x27,x3
+                    word(&e,0xd360fd29u); // lsr x9,x9,#32
+                    slow_br[nslow++]=e.len;
+                    word(&e,0xb5000009u); // cbnz x9,slow_rep
+                }
+                if (is_scas) {
+                    if (width==4) word(&e,0x2a1503eau); // mov w10,w21
+                    else word(&e,0x530002aau | ((width*8u-1u)<<10)); // uxtb/uxth w10,w21
+                }
+                // Element loop: memory access faults BEFORE mutating EDI/ESI/ECX/x12!
+                unsigned lp=e.len;
+                if (is_cmps || is_scas) {
+                    if (is_cmps) word(&e,0x3940036au | (shift<<30)); // ldr(b/h/w) w10,[x27]
+                    word(&e,0x3940038bu | (shift<<30)); // ldr(b/h/w) w11,[x28]
+                    if (is_cmps) word(&e,0x1100037bu | (width<<10)); // add w27,w27,#w
+                    word(&e,0x1100039cu | (width<<10)); // add w28,w28,#w
+                    word(&e,0xd100058cu);               // sub x12,x12,#1
+                    word(&e,0x510006d6u);               // sub w22,w22,#1
+                    word(&e,0x6b0b015fu);               // cmp w10,w11
+                    unsigned stop_br=e.len;
+                    word(&e,i->cc ? 0x54000001u : 0x54000000u); // REPE(cc=1): b.ne stop; REPNE(cc=0): b.eq stop
+                    word(&e,0x35000016u | (((lp-e.len)&0x7ffffu)<<5)); // cbnz w22,lp
+                    if (!e.overflow) e.words[stop_br]|=((e.len-stop_br)&0x7ffffu)<<5;
+                    // Materialize lazy CMP flags (fl_a=x10, fl_b=x11, fl_res=x10-x11, fl_op=(3<<2)|shift)!
+                    word(&e,0xa9052e8au); // stp x10,x11,[x20,#80]
+                    word(&e,0x4b0b0143u); // sub w3,w10,w11
+                    if (width<4) word(&e,0x53000063u | ((width*8u-1u)<<10)); // uxtb/uxth w3,w3
+                    word(&e,0x52800009u | (((3u<<2)|shift)<<5));
+                    word(&e,0xa9062683u); // stp x3,x9,[x20,#96]
+                } else {
+                    if (is_copy) {
+                        word(&e,0x3940036au | (shift<<30)); // ldr(b/h/w) w10,[x27]
+                        word(&e,0x3900038au | (shift<<30)); // str(b/h/w) w10,[x28]
+                        word(&e,0x1100037bu | (width<<10)); // add w27,w27,#w
+                    } else {
+                        word(&e,0x39000395u | (shift<<30)); // str(b/h/w) w21,[x28]
+                    }
+                    word(&e,0x1100039cu | (width<<10)); // add w28,w28,#w
+                    word(&e,0xd100058cu);               // sub x12,x12,#1
+                    word(&e,0x710006d6u);               // subs w22,w22,#1
+                    word(&e,0x54000001u | (((lp-e.len)&0x7ffffu)<<5)); // b.ne lp
+                }
+                emit_const_dispatch(&e,next_pc);
+                // exit_budget_0:
+                if (!e.overflow) e.words[bud0_br]|=(e.len-bud0_br)<<5;
+                word(&e,0x9100058cu); // add x12,x12,#1
+                literal(&e,2,b->pc);
+                emit_tramp(&e,TRAMP_BUDGET,false);
+                // slow_rep (exit_reason=2, w16=0 -> x12 untouched -> host run_string!):
+                for (unsigned sk=0;sk<nslow;sk++)
+                    if (!e.overflow) e.words[slow_br[sk]]|=(e.len-slow_br[sk])<<5;
+                literal(&e,1,0);
+                literal(&e,4,0);
+                literal(&e,2,b->pc);
+                literal(&e,3,(uint64_t)(uintptr_t)b);
+                literal(&e,16,0);
+                emit_tramp(&e,TRAMP_FAIL,false);
+                if (!e.overflow) {
+                    uint32_t base=h->code_used;
+                    h->code_used+=e.len;
+                    for (unsigned pj=0;pj<e.patch_count;pj++) {
+                        TrampPatch p=e.patches[pj];
+                        int32_t delta=(int32_t)h->tramp[p.target]-(int32_t)(base+p.pos);
+                        e.words[p.pos]=(p.link ? 0x94000000u : 0x14000000u) | ((uint32_t)delta & 0x3ffffffu);
+                    }
+                    for (unsigned ej=0;ej<e.edge_count;ej++) {
+                        if (e.edges[ej].resolved) {
+                            int32_t delta=(int32_t)e.edges[ej].target_word-(int32_t)(base+e.edges[ej].pos);
+                            e.words[e.edges[ej].pos]=0x14000000u | ((uint32_t)delta & 0x3ffffffu);
+                        }
+                    }
+                    memcpy(h->code+base,e.words,4u*e.len);
+                    sys_icache_invalidate(h->code+base,4u*e.len);
+                    for (unsigned ej=0;ej<e.edge_count;ej++) {
+                        if (!e.edges[ej].resolved)
+                            hvf_record_pending(h,sl->valid_tag,e.edges[ej].target_pc,base+e.edges[ej].pos);
+                    }
+                    if (h->alloc_count==h->alloc_cap) {
+                        unsigned ncap=h->alloc_cap*2u;
+                        HVFAllocEntry *na=realloc(h->alloc_order,(size_t)ncap*sizeof(HVFAllocEntry));
+                        if (na) { h->alloc_order=na; h->alloc_cap=ncap; }
+                    }
+                    if (h->alloc_count<h->alloc_cap) {
+                        HVFAllocEntry *ae=&h->alloc_order[h->alloc_count++];
+                        ae->start_word=base;
+                        ae->end_word=base+e.len;
+                        ae->pc=(uint32_t)b->pc;
+                        ae->count=0; // string op: x12/EDI/ESI/ECX already exact on abort!
+                    }
+                    memcpy(b->data->bytes,code,r.pos);
+                    b->data->arena_word=base;
+                    b->data->arena_words=e.len;
+                    b->entry_va=HVF_ENG_VA+HVF_O_CODE+4u*(uint64_t)base;
+                    b->len=(uint8_t)r.pos;
+                    b->count=1;
+                    if (e.edge_count) b->flags|=BF_DIRECT;
+                    c->stats.compiled++;
+                }
+                goto done_hvf;
+            }
+            r.pos=length;
+            break;
+        }
+        if (count && count+1==max_count &&
+            (i->kind==CMP || i->kind==TEST || (i->kind==VECTOR && i->lanes==FP_COMPARE))) {
+            r.pos=length;
+            break;
+        }
+        if (i->kind==VECTOR || is_mxcsr_op(i)) b->flags|=BF_SIMD;
+        if (i->kind==VECTOR && i->lanes!=PACK_RECIP && (i->width<16 || i->lanes==PACK_MATH || i->lanes==PACK_SELECT || i->lanes==PACK_CAST)) {
+            b->flags|=BF_SCALAR;
+            if (i->neon) b->flags|=BF_MATH;
+        }
+        if (i->kind==JCC && i->imm>pc_base+r.pos && i->imm-pc_base<lim_end) {
+            unsigned tpos=(unsigned)(i->imm-pc_base);
+            if (tpos>max_fwd_pos) max_fwd_pos=tpos;
+        }
+        b->data->offsets[count++]=(uint8_t)length;
+        length=r.pos;
+        bool fold_jmp=i->kind==JMP && r.pos<max_fwd_pos;
+        if (i->kind>=CALL && i->kind!=JCC && !fold_jmp) break;
+    }
+    if (!count) goto done_hvf;
+    uint8_t fwd_target[MAX_INS]={0};
+    bool is_label[MAX_INS]={false};
+    unsigned ins_pos[MAX_INS]={0};
+    for (unsigned j=0;j+1<count;j++) {
+        if (ins[j].kind!=JCC && ins[j].kind!=JMP) continue;
+        for (unsigned t=j+1;t<count;t++) {
+            uint32_t tpc=(uint32_t)(b->pc+b->data->offsets[t]);
+            if (ins[j].imm==tpc) {
+                fwd_target[j]=(uint8_t)t;
+                is_label[t]=true;
+                break;
+            }
+        }
+    }
+    for (unsigned j=0;j+1<count;j++) {
+        if (ins[j].kind!=JMP) continue;
+        bool reachable=false;
+        for (unsigned t=j+1;t<count;t++) if (is_label[t]) { reachable=true; break; }
+        if (!reachable) {
+            length=b->data->offsets[j+1];
+            count=j+1;
+            break;
+        }
+    }
+    bool live=true, live_cf=true, want_nzcv=false;
+    bool live_before[MAX_INS]={false}, live_after[MAX_INS]={false};
+    bool live_cf_before[MAX_INS]={false};
+    for (unsigned j=count;j--;) {
+        Ins *i=&ins[j];
+        if (is_label[j]) { live=true; live_cf=true; want_nzcv=false; }
+        live_after[j]=live;
+        i->keep_nzcv=want_nzcv;
+        i->keep_cf=live_cf;
+        if (i->kind==JCC || i->kind==SET || i->kind==CMOV ||
+            ((i->kind==ADC || i->kind==SBB) && i->width>=4 && !i->load && !i->store))
+            want_nzcv=true;
+        else if (i->kind<=ROR || i->kind==NEG || i->kind==CMPXCHG || i->kind==XADD ||
+                 i->kind==IMUL || i->kind==BIT || i->kind==BSF || i->kind==BSR ||
+                 i->kind==SHRD || i->kind==SHLD || i->kind==JMP ||
+                 i->kind==CALL || i->kind==RET || (i->kind==VECTOR && i->lanes==FP_COMPARE))
+            want_nzcv=false;
+        if (i->kind<=ROR) {
+            i->preserve=live;
+            live=i->kind==ADC || i->kind==SBB || i->kind==ROL || i->kind==ROR || i->variable || i->kind==INC || i->kind==DEC;
+            if (i->kind==ADC || i->kind==SBB) live_cf=true;
+            else if (i->kind==ADD || i->kind==SUB || i->kind==CMP || i->kind==AND || i->kind==OR || i->kind==XOR || i->kind==TEST) live_cf=false;
+            else if (!i->variable && (i->kind==SHL || i->kind==SHR || i->kind==SAR) && (i->imm&(i->width==8 ? 63u : 31u))!=0) live_cf=false;
+            else if (i->kind!=INC && i->kind!=DEC) live_cf=true;
+        }
+        if (i->kind==NEG) { i->preserve=live; live=false; live_cf=false; }
+        if (i->kind==IMUL) { i->preserve=live; }
+        if (i->kind==VECTOR && i->lanes==FP_COMPARE) { i->preserve=live; }
+        if (i->kind==VECTOR && (i->width<16 || i->lanes==PACK_MATH || i->lanes==PACK_SELECT || i->lanes==PACK_CAST) && i->neon) { live=true; live_cf=true; }
+        if (i->kind==DIV32 || i->kind==IDIV32) { live=true; live_cf=true; }
+        if (i->load || i->store || i->kind==X87_REG || i->kind==X87_OP || i->kind==X87_ARITH ||
+            i->kind==INDIRECT || i->kind==JMP || i->kind==PUSHFLAGS || i->kind==CALL || i->kind==RET) {
+            live=true; live_cf=true;
+        }
+        if (i->kind==SET || i->kind==CMOV) {
+            live=true;
+            if (i->cc==2 || i->cc==3 || i->cc==6 || i->cc==7) live_cf=true;
+        }
+        if (i->kind==JCC) {
+            live=true;
+            if (!fwd_target[j] || live_cf_before[fwd_target[j]] || i->cc==2 || i->cc==3 || i->cc==6 || i->cc==7) live_cf=true;
+        }
+        live_before[j]=live;
+        live_cf_before[j]=live_cf;
+    }
+    Emit e={
+        .block_count=count,
+        .allow_direct=(length<=room && sl->valid_tag!=0),
+        .direct_vtag=sl->valid_tag,
+        .direct_l2=sl->l2,
+        .hvf_code_va=HVF_ENG_VA+HVF_O_CODE,
+        .fast_x87=c->fast_x87,
+        .hvf=true
+    };
+    unsigned block_start=e.len;
+    word(&e,0xf100018cu | (count<<10)); // subs x12,x12,#count
+    unsigned budget_br=e.len;
+    word(&e,0x5400000bu); // b.lt exit_budget
+    bool terminal_jcc_loop=(ins[count-1].kind==JCC && ins[count-1].imm==b->pc);
+    uint8_t defer_cmp[MAX_INS]={0};
+    for (unsigned j=0;j+1<count;j++) {
+        Ins *ci=&ins[j];
+        const Ins *ji=&ins[j+1];
+        if (ji->kind!=JCC || is_label[j+1]) continue;
+        if (ci->kind==VECTOR && ci->lanes==FP_COMPARE && arm_cond(ji->cc,4)>=0) {
+            if (fwd_target[j+1]) {
+                if (!live_after[j+1] && !live_before[fwd_target[j+1]]) ci->preserve=false;
+            } else if (!live_after[j+1] && !(terminal_jcc_loop && j+1==count-1)) {
+                ci->preserve=false;
+                defer_cmp[j]=3;
+            }
+            continue;
+        }
+        if ((ci->kind!=CMP && ci->kind!=TEST) || ci->store || ci->load || arm_cond(ji->cc,1)<0) continue;
+        if (ci->width<4 || ci->dst>=8 || (ci->src>=8 && ci->src!=NONE)) continue;
+        if (fwd_target[j+1]) {
+            if (!live_after[j+1] && !live_before[fwd_target[j+1]]) defer_cmp[j]=1;
+        } else if (!live_after[j+1] && !(terminal_jcc_loop && j+1==count-1)) {
+            defer_cmp[j]=2;
+        }
+    }
+    for (unsigned j=0;j<count;j++) {
+        b->data->arm_off[j]=(uint16_t)e.len;
+        ins_pos[j]=e.len;
+        if (is_label[j]) { e.nzcv=0; e.flags_clean=false; }
+        if (defer_cmp[j]==1 || defer_cmp[j]==2) {
+            emit_cmp_test_only(&e,&ins[j],ins[j+1].cc);
+            continue;
+        }
+        if (ins[j].kind==JMP && j+1<count) {
+            if (fwd_target[j]) {
+                unsigned skipped=fwd_target[j]-(j+1);
+                if (skipped) word(&e,0x9100018cu | (skipped<<10));
+                e.taken[j]=e.len;
+                word(&e,0x14000000u);
+            } else {
+                unsigned rem=count-(j+1);
+                if (rem) word(&e,0x9100018cu | (rem<<10));
+                if (ins[j].imm==b->pc)
+                    word(&e,0x14000000u | ((block_start-e.len)&0x3ffffffu));
+                else
+                    emit_const_dispatch(&e,ins[j].imm);
+            }
+            e.nzcv=0;
+        } else if (ins[j].kind==JCC && (j+1<count || !terminal_jcc_loop)) {
+            int cond=arm_cond(ins[j].cc,e.nzcv);
+            if (cond>=0) {
+                e.taken[j]=e.len;
+                word(&e,0x54000000u | (unsigned)cond);
+            } else {
+                check(&e,ins[j].cc);
+                e.nzcv=0;
+                e.taken[j]=e.len;
+                word(&e,0xb5000000u);
+            }
+        } else if (terminal_jcc_loop && j+1==count) {
+            int cond=arm_cond(ins[j].cc,e.nzcv);
+            if (cond>=0) {
+                word(&e,0x54000000u | (((block_start-e.len)&0x7ffffu)<<5) | (unsigned)cond);
+            } else {
+                check(&e,ins[j].cc);
+                word(&e,0xb5000000u | (((block_start-e.len)&0x7ffffu)<<5));
+            }
+            emit_const_dispatch(&e,ins[j].next);
+        } else {
+            emit_one(&e,&ins[j],j);
+        }
+    }
+    b->data->arm_off[count]=(uint16_t)e.len;
+    if (!terminal_jcc_loop) {
+        Kind last_k=ins[count-1].kind;
+        if (last_k==JMP && ins[count-1].imm==b->pc) {
+            word(&e,0x14000000u | ((block_start-e.len)&0x3ffffffu));
+        } else if (last_k==RET || last_k==INDIRECT) {
+            emit_jc_dispatch(&e);
+        } else {
+            uint64_t target_pc=(last_k==JMP || last_k==CALL) ? ins[count-1].imm : ins[count-1].next;
+            emit_const_dispatch(&e,target_pc);
+        }
+    }
+    if (!e.overflow) e.words[budget_br]|=(e.len-budget_br)<<5;
+    word(&e,0x9100018cu | (count<<10));
+    literal(&e,2,b->pc);
+    emit_tramp(&e,TRAMP_BUDGET,false);
+    unsigned fail_tail_br[MAX_INS]={0}, fail_tail_count=0;
+    for (unsigned j=0;j<count;j++) if (e.fail[j] || e.retry[j]) {
+        if (!e.overflow) {
+            if (e.retry[j]) e.words[e.retry[j]]|=(e.len-e.retry[j])<<5;
+            if (e.fail[j]) e.words[e.fail[j]]|=(e.len-e.fail[j])<<5;
+        }
+        literal(&e,1,j);
+        literal(&e,4,b->data->offsets[j]);
+        fail_tail_br[fail_tail_count++]=e.len;
+        word(&e,0x14000000u);
+    }
+    if (fail_tail_count) {
+        e.len--;
+        fail_tail_count--;
+        for (unsigned k=0;k<fail_tail_count;k++)
+            if (!e.overflow) e.words[fail_tail_br[k]]|=(e.len-fail_tail_br[k])&0x3ffffffu;
+        literal(&e,2,b->pc);
+        literal(&e,3,(uint64_t)(uintptr_t)b);
+        literal(&e,16,count);
+        emit_tramp(&e,TRAMP_FAIL,false);
+    }
+    for (unsigned j=0;j<count;j++) if (e.taken[j]) {
+        if (fwd_target[j]) {
+            unsigned t=fwd_target[j];
+            if (ins[j].kind==JMP) {
+                if (!e.overflow) e.words[e.taken[j]]|=(ins_pos[t]-e.taken[j])&0x3ffffffu;
+                continue;
+            }
+            unsigned skipped=t-(j+1);
+            if (!skipped) {
+                if (!e.overflow) e.words[e.taken[j]]|=((ins_pos[t]-e.taken[j])&0x7ffffu)<<5;
+            } else {
+                if (!e.overflow) e.words[e.taken[j]]|=(e.len-e.taken[j])<<5;
+                word(&e,0x9100018cu | (skipped<<10));
+                word(&e,0x14000000u | ((ins_pos[t]-e.len)&0x3ffffffu));
+            }
+            continue;
+        }
+        if (!e.overflow) e.words[e.taken[j]]|=(e.len-e.taken[j])<<5;
+        if (j>0 && defer_cmp[j-1]==2) emit_cmp_test_lazy(&e,&ins[j-1]);
+        else if (j>0 && defer_cmp[j-1]==3) {
+            e.flags_clean=false;
+            emit_clear_lazy_flags(&e);
+            word(&e,0x1a9f27ebu);
+            word(&e,0x1a9f17e7u);
+            transfer(&e,false,10,19,offsetof(X86System,frame.rflags),8);
+            literal(&e,8,0x8d5);
+            word(&e,0x8a28014au);
+            word(&e,0xaa0b014au);
+            word(&e,0xaa07194au);
+            transfer(&e,true,10,19,offsetof(X86System,frame.rflags),8);
+        }
+        unsigned rem=count-(j+1);
+        if (rem) word(&e,0x9100018cu | (rem<<10));
+        if (ins[j].imm==b->pc)
+            word(&e,0x14000000u | ((block_start-e.len)&0x3ffffffu));
+        else
+            emit_const_dispatch(&e,ins[j].imm);
+    }
+    if (e.overflow) {
+        if (count>1) { max_count=count/2; goto retry_hvf; }
+        goto done_hvf;
+    }
+    uint32_t base=h->code_used;
+    h->code_used+=e.len;
+    for (unsigned j=0;j<e.patch_count;j++) {
+        TrampPatch p=e.patches[j];
+        int32_t delta=(int32_t)h->tramp[p.target]-(int32_t)(base+p.pos);
+        e.words[p.pos]=(p.link ? 0x94000000u : 0x14000000u) | ((uint32_t)delta & 0x3ffffffu);
+    }
+    for (unsigned j=0;j<e.edge_count;j++) {
+        if (e.edges[j].resolved) {
+            int32_t delta=(int32_t)e.edges[j].target_word-(int32_t)(base+e.edges[j].pos);
+            e.words[e.edges[j].pos]=0x14000000u | ((uint32_t)delta & 0x3ffffffu);
+        }
+    }
+    memcpy(h->code+base,e.words,4u*e.len);
+    sys_icache_invalidate(h->code+base,4u*e.len);
+    for (unsigned j=0;j<e.edge_count;j++) {
+        if (!e.edges[j].resolved)
+            hvf_record_pending(h,sl->valid_tag,e.edges[j].target_pc,base+e.edges[j].pos);
+    }
+    if (h->alloc_count==h->alloc_cap) {
+        unsigned ncap=h->alloc_cap*2u;
+        HVFAllocEntry *na=realloc(h->alloc_order,(size_t)ncap*sizeof(HVFAllocEntry));
+        if (na) { h->alloc_order=na; h->alloc_cap=ncap; }
+    }
+    if (h->alloc_count<h->alloc_cap) {
+        HVFAllocEntry *ae=&h->alloc_order[h->alloc_count++];
+        ae->start_word=base;
+        ae->end_word=base+e.len;
+        ae->pc=(uint32_t)b->pc;
+        ae->count=(uint8_t)count;
+        memcpy(ae->offsets,b->data->offsets,count);
+        memcpy(ae->arm_off,b->data->arm_off,(count+1u)*sizeof(uint16_t));
+    }
+    memcpy(b->data->bytes,code,length);
+    b->data->arena_word=base;
+    b->data->arena_words=e.len;
+    b->entry_va=HVF_ENG_VA+HVF_O_CODE+4u*(uint64_t)base;
+    b->len=(uint8_t)length;
+    b->count=(uint8_t)count;
+    if (e.edge_count) b->flags|=BF_DIRECT;
+    c->stats.compiled++;
+done_hvf:
+#ifdef PT_XNU_PROFILE
+    c->stats.compile_ns+=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-t0;
+#else
+    (void)0;
+#endif
+}
+
+static HVFBlock *find_hvf(X86DBT *c, X86HVF *h, HVFSlot *sl, uint32_t pc, X86Memory *mem)
+{
+    uint64_t cur_vpn=(uint64_t)pc>>12;
+    CacheBank *bk=c->cur;
+    const uint8_t *found_page=NULL;
+    FetchEntry *fe=&bk->fetch_cache[(cur_vpn^(cur_vpn>>8))&FETCH_MASK];
+    if (fe->gen==bk->fetch_gen && fe->vpn==cur_vpn) {
+        found_page=fe->page;
+    } else {
+        X86Path fpath;
+        X86Walk fw=x86_walk_traced(mem,pc,X86_FETCH,true,&fpath);
+        if (fw.status!=X86_MAPPED) return NULL;
+        uint64_t code_pfn=fw.physical>>12;
+        found_page=mem->ram+(code_pfn<<12);
+        mark_code_and_path(c,code_pfn,&fpath);
+        fetch_insert(bk,cur_vpn,found_page);
+        if (h->pt_dirty) hvf_flush_all_pt_now(h);
+    }
+    const uint8_t *code=found_page+(pc&4095u);
+    unsigned page_room=4096u-(pc&4095u);
+    unsigned room=page_room;
+    uint8_t window[15];
+    if (room<15 && pc<=UINT32_MAX-15u) {
+        X86Walk next=x86_walk_ready(mem,(uint64_t)pc+room,X86_FETCH,true,NULL);
+        if (next.status==X86_MAPPED) {
+            memcpy(window,code,room);
+            memcpy(window+room,mem->ram+next.physical,15u-room);
+            code=window;
+            room=15;
+        }
+    }
+    if (h->code_used+MAX_WORDS>HVF_ARENA_WORDS) hvf_flush_arena_now(h);
+    unsigned hash=(unsigned)(((uint64_t)pc*UINT64_C(0x9e3779b97f4a7c15))>>48);
+    HVFBlock *row=h->blocks[hash], *b=NULL, *empty_way=NULL, *stale_direct=NULL;
+    for (unsigned j=0;j<HVF_WAYS;j++) {
+        if (!row[j].heat) { if (!empty_way) empty_way=&row[j]; continue; }
+        if (row[j].pc==pc) {
+            HVFBlock *cand=&row[j];
+            if (cand->count && cand->valid_gen==sl->valid_tag && cand->len<=page_room)
+                return cand;
+            if (cand->flags&BF_DIRECT) {
+                bool live_other=false;
+                for (unsigned si=0;si<HVF_SLOTS;si++) {
+                    if (h->slots[si].valid && h->slots[si].valid_tag==cand->valid_gen) { live_other=true; break; }
+                }
+                if (!live_other && !stale_direct) stale_direct=cand;
+                continue;
+            }
+            if (cand->len>room || (!cand->count && cand->len<15 && cand->len<room) || !matches_hvf(cand,code)) {
+                c->stats.invalidated++;
+                b=cand;
+                break;
+            }
+            if (cand->count && cand->len<=page_room) cand->valid_gen=sl->valid_tag;
+            return cand;
+        }
+    }
+    if (!b) b=empty_way ? empty_way : (stale_direct ? stale_direct : &row[(pc>>2)&(HVF_WAYS-1)]);
+    HVFBlockData *d=b->data;
+    *b=(HVFBlock){.pc=pc,.data=d,.heat=3,.len=(uint8_t)(room<15 ? room : 15)};
+    memcpy(b->data->bytes,code,b->len);
+    compile_hvf(c,h,sl,b,code,room);
+    if (b->count) {
+        uint64_t pfn1=(uint64_t)(found_page-mem->ram)>>12;
+        if (b->len<=page_room) {
+            mark_code_lines(c,pfn1,pc&4095u,b->len);
+            b->valid_gen=sl->valid_tag;
+        } else if (cur_vpn+1<(UINT64_C(1)<<20)) {
+            uint64_t vpn2=cur_vpn+1;
+            const uint8_t *page2=NULL;
+            FetchEntry *fe2=&bk->fetch_cache[(vpn2^(vpn2>>8))&FETCH_MASK];
+            if (fe2->gen==bk->fetch_gen && fe2->vpn==vpn2) {
+                page2=fe2->page;
+            } else {
+                X86Path path2;
+                X86Walk w2=x86_walk_traced(mem,vpn2<<12,X86_FETCH,true,&path2);
+                if (w2.status==X86_MAPPED) {
+                    uint64_t pfn2=w2.physical>>12;
+                    page2=mem->ram+(pfn2<<12);
+                    mark_code_and_path(c,pfn2,&path2);
+                    fetch_insert(bk,vpn2,page2);
+                    if (h->pt_dirty) hvf_flush_all_pt_now(h);
+                }
+            }
+            if (!page2) { b->count=0; return b; }
+            mark_code_lines(c,pfn1,pc&4095u,page_room);
+            mark_code_lines(c,(uint64_t)(page2-mem->ram)>>12,0,b->len-page_room);
+            b->valid_gen=sl->valid_tag;
+        } else {
+            b->count=0;
+        }
+    }
+    return b;
+}
+
+static unsigned run_blocks_hvf(X86DBT *c, X86Memory *mem, X86System *s, unsigned limit)
+{
+    X86HVF *h=x86_hvf_ensure(&c->hvf,mem);
+    if (!h) return 0;
+    if (h->last_abort_pc==(uint32_t)s->frame.rip && h->last_abort_cr3==mem->cr3) {
+        h->last_abort_pc=UINT64_MAX;
+        return 0;
+    }
+    h->last_abort_pc=UINT64_MAX;
+    if (h->arena_dirty) hvf_flush_arena_now(h);
+    if (h->pt_dirty) hvf_flush_all_pt_now(h);
+    if (h->code_dirty) hvf_flush_all_code_now(h);
+    uint32_t mxcsr_ctl=s->mxcsr&0xffc0u;
+    HVFSlot *sl=NULL, *empty=NULL, *oldest=&h->slots[0];
+    for (unsigned i=0;i<HVF_SLOTS;i++) {
+        HVFSlot *cand=&h->slots[i];
+        if (!cand->valid) { if (!empty) empty=cand; continue; }
+        if (cand->lru<oldest->lru) oldest=cand;
+        if (cand->cr3==mem->cr3 && cand->cr0==s->cr0 && cand->cr4==s->cr4 &&
+            cand->efer==s->efer && cand->mxcsr_ctl==mxcsr_ctl) {
+            sl=cand;
+            break;
+        }
+    }
+    if (!sl) {
+        sl=empty ? empty : oldest;
+        sl->valid=true;
+        hvf_slot_clear_pt(h,sl);
+        hvf_slot_clear_code(h,sl);
+        sl->cr3=mem->cr3; sl->cr0=s->cr0; sl->cr4=s->cr4;
+        sl->efer=s->efer; sl->mxcsr_ctl=mxcsr_ctl;
+    } else {
+        if (sl->pt_dirty) hvf_slot_clear_pt(h,sl);
+        if (sl->code_dirty) hvf_slot_clear_code(h,sl);
+    }
+    sl->lru=++h->slot_clock;
+    unsigned si=(unsigned)(sl-h->slots);
+    unsigned total_ran=0;
+    X86System *hsys=(X86System *)(h->eng+HVF_O_SYS);
+    Slice *hs=(Slice *)(h->eng+HVF_O_SLICE);
+    while (total_ran<limit) {
+        if (h->arena_dirty) hvf_flush_arena_now(h);
+        if (h->pt_dirty) hvf_flush_all_pt_now(h);
+        if (h->code_dirty) hvf_flush_all_code_now(h);
+        uint32_t pc=(uint32_t)s->frame.rip;
+        HVFBlock *b=find_hvf(c,h,sl,pc,mem);
+        if (!b || !b->count) break;
+        if (b->count>limit-total_ran) break;
+        uint32_t bf=b->flags;
+        if ((bf&BF_SIMD) && (!(s->cr4&512) || (s->cr0&12))) break;
+        if (bf&BF_SCALAR) {
+            if ((s->mxcsr&0x1f80)!=0x1f80) break;
+            if ((bf&BF_MATH) && (s->mxcsr&0xe040)) break;
+        }
+        jc_insert(sl->l1,sl->l2,pc,(void *)(uintptr_t)b->entry_va);
+        if (bf&BF_MATH) sl->jc_has_math=true;
+        if (sl->valid_tag) hvf_patch_pending(h,sl->valid_tag,pc,b->data->arena_word);
+        *hsys=*s;
+        memset(hs,0,sizeof *hs);
+        uint64_t l1_va=hvf_eng_ipa(h,sl->l1->slots);
+        hs->jump_cache=(JumpSlot *)(uintptr_t)l1_va;
+        hs->l2_jc=(JumpSet *)(uintptr_t)hvf_eng_ipa(h,sl->l2->sets);
+        hs->ticks_end=s->ticks+(uint64_t)limit;
+        hs->xmm_mode=1;
+        uint64_t rem_budget=(uint64_t)(limit-total_ran);
+        hs->remaining=(int64_t)rem_budget;
+        hs->exit_block=(Block *)(uintptr_t)b->entry_va;
+        uint64_t ttbr=hvf_eng_ipa(h,hvf_slot_l1(h,si)) | ((uint64_t)sl->asid<<48);
+        if (ttbr!=h->last_ttbr) {
+            hv_vcpu_set_sys_reg(h->vcpu,HV_SYS_REG_TTBR0_EL1,ttbr);
+            h->last_ttbr=ttbr;
+        }
+        if (l1_va!=h->last_x15) {
+            hv_vcpu_set_reg(h->vcpu,HV_REG_X15,l1_va);
+            h->last_x15=l1_va;
+        }
+        hv_vcpu_set_reg(h->vcpu,HV_REG_PC,HVF_ENG_VA+HVF_O_CODE+4u*h->tramp[TRAMP_ENTER]);
+        hv_vcpu_set_reg(h->vcpu,HV_REG_CPSR,0x3c5);
+        bool track_fpsr=((bf&BF_MATH) || sl->jc_has_math);
+        h->stats_entries++;
+        bool keep_looping=false;
+        for (;;) {
+            if (hv_vcpu_run(h->vcpu)!=HV_SUCCESS) {
+                h->disabled=true;
+                goto exit_hvf;
+            }
+            if (h->exit->reason==HV_EXIT_REASON_CANCELED) continue;
+            if (h->exit->reason!=HV_EXIT_REASON_EXCEPTION) {
+                h->disabled=true;
+                goto exit_hvf;
+            }
+            uint64_t syn=h->exit->exception.syndrome;
+            uint32_t ec=(uint32_t)(syn>>26);
+            uint32_t imm=(uint32_t)(syn&0xffffu);
+            if (ec==0x3cu && imm==0u) {
+                *s=*hsys;
+                s->frame.rip=(uint32_t)s->frame.rip;
+                if (hs->fl_op) flush_lazy_flags(s,hs);
+                unsigned step_ran=(unsigned)(rem_budget-(uint64_t)hs->remaining);
+                if (track_fpsr && step_ran) {
+                    uint64_t fpsr=0;
+                    hv_vcpu_get_reg(h->vcpu,HV_REG_FPSR,&fpsr);
+                    s->mxcsr|=(uint32_t)((fpsr&0x1eu)<<1);
+                }
+                total_ran+=step_ran;
+                c->stats.blocks++;
+                if (hs->exit_reason==2) {
+                    h->last_abort_pc=s->frame.rip;
+                    h->last_abort_cr3=mem->cr3;
+                }
+                keep_looping=(hs->exit_reason==0 && total_ran<limit);
+                break;
+            }
+            if (ec==0x3cu && imm==2u) {
+                uint64_t op_imm=0, pc_v=0;
+                hv_vcpu_get_reg(h->vcpu,HV_REG_X0,&op_imm);
+                hv_vcpu_get_reg(h->vcpu,HV_REG_PC,&pc_v);
+                if (hvf_exec_x87_trans(hsys,(unsigned)op_imm)) {
+                    hv_vcpu_set_reg(h->vcpu,HV_REG_PC,pc_v+4u);
+                    continue;
+                }
+                // Fall back cleanly to host at this instruction via exact block lookup!
+                uint64_t code_va=HVF_ENG_VA+HVF_O_CODE;
+                uint32_t woff=(pc_v>=code_va && pc_v<code_va+(uint64_t)h->code_used*4u)
+                              ? (uint32_t)((pc_v-code_va)>>2) : UINT32_MAX;
+                const HVFAllocEntry *ae=woff!=UINT32_MAX ? hvf_lookup_abort_block(h,woff) : NULL;
+                if (!ae || !ae->count) { h->disabled=true; goto exit_hvf; }
+                uint32_t rel=woff-ae->start_word;
+                unsigned ins_idx=ae->count;
+                for (unsigned j=0;j<ae->count;j++) {
+                    if (rel>=ae->arm_off[j] && rel<ae->arm_off[j+1]) { ins_idx=j; break; }
+                }
+                if (ins_idx>=ae->count) { h->disabled=true; goto exit_hvf; }
+                *s=*hsys;
+                for (unsigned g=0;g<8;g++) {
+                    uint64_t gv=0;
+                    hv_vcpu_get_reg(h->vcpu,(hv_reg_t)(HV_REG_X21+g),&gv);
+                    s->frame.gpr[g]=gv;
+                }
+                for (unsigned q=0;q<8;q++) {
+                    hv_simd_fp_uchar16_t qv={0};
+                    hv_vcpu_get_simd_fp_reg(h->vcpu,(hv_simd_fp_reg_t)(HV_SIMD_FP_REG_Q16+q),&qv);
+                    memcpy(s->xmm[q],&qv,16);
+                }
+                if (hs->fl_op) flush_lazy_flags(s,hs);
+                uint64_t x12=0;
+                hv_vcpu_get_reg(h->vcpu,HV_REG_X12,&x12);
+                int64_t rem_after=(int64_t)x12+(int64_t)(ae->count-ins_idx);
+                unsigned step_ran=(unsigned)((int64_t)rem_budget-rem_after);
+                if (track_fpsr && step_ran) {
+                    uint64_t fpsr=0;
+                    hv_vcpu_get_reg(h->vcpu,HV_REG_FPSR,&fpsr);
+                    s->mxcsr|=(uint32_t)((fpsr&0x1eu)<<1);
+                }
+                s->frame.rip=(uint32_t)(ae->pc+ae->offsets[ins_idx]);
+                h->last_abort_pc=s->frame.rip;
+                h->last_abort_cr3=mem->cr3;
+                total_ran+=step_ran;
+                c->stats.blocks++;
+                keep_looping=false;
+                break;
+            }
+            if (ec==0x3cu && imm==20u) {
+                uint64_t far=0, esr=0, elr=0, spsr=0;
+                hv_vcpu_get_sys_reg(h->vcpu,HV_SYS_REG_FAR_EL1,&far);
+                hv_vcpu_get_sys_reg(h->vcpu,HV_SYS_REG_ESR_EL1,&esr);
+                hv_vcpu_get_sys_reg(h->vcpu,HV_SYS_REG_ELR_EL1,&elr);
+                hv_vcpu_get_sys_reg(h->vcpu,HV_SYS_REG_SPSR_EL1,&spsr);
+                uint32_t da_ec=(uint32_t)(esr>>26);
+                bool wnr=((esr>>6)&1u)!=0;
+                if (da_ec==0x25u && far<(UINT64_C(4)<<30)) {
+                    X86Path dpath;
+                    bool near_end=(far&4095u)>=4080u;
+                    X86Walk dw=near_end ? x86_walk_ready(mem,far,wnr ? X86_WRITE : X86_READ,true,&dpath)
+                                        : x86_walk_traced(mem,far,wnr ? X86_WRITE : X86_READ,true,&dpath);
+                    if (dw.status==X86_MAPPED) {
+                        uint64_t pfn=dw.physical>>12;
+                        uint8_t role=get_role(c,pfn)&(ROLE_CODE|ROLE_PT);
+                        if (!wnr || !role) {
+                            bool pt_conflict=mark_pt_path(c,&dpath);
+                            bool map_rw=wnr ? true : (dw.writable && dw.dirty && !role);
+                            if (map_rw) mark_role(c,pfn,ROLE_WRITABLE);
+                            unsigned prev_asid=sl->asid;
+                            if (pt_conflict || h->pt_dirty) hvf_flush_all_pt_now(h);
+                            int mres=hvf_map_page(h,sl,(uint32_t)far,dw.physical,map_rw);
+                            // Ready-page 64 KiB neighbor pre-fill (zero A/D side effects!)
+                            uint32_t base_va=(uint32_t)far & ~UINT32_C(0xffff);
+                            for (unsigned pg=0;pg<16;pg++) {
+                                uint32_t nva=base_va+(pg<<12);
+                                if (nva==((uint32_t)far & ~UINT32_C(4095))) continue;
+                                X86Path npath;
+                                X86Walk nw=x86_walk_ready(mem,nva,X86_READ,true,&npath);
+                                if (nw.status!=X86_MAPPED) continue;
+                                uint64_t npfn=nw.physical>>12;
+                                uint8_t nrole=get_role(c,npfn)&(ROLE_CODE|ROLE_PT);
+                                bool nconf=mark_pt_path(c,&npath);
+                                if (nconf || h->pt_dirty) {
+                                    hvf_flush_all_pt_now(h);
+                                    hvf_map_page(h,sl,(uint32_t)far,dw.physical,map_rw);
+                                    mres=2;
+                                    break;
+                                }
+                                bool nrw=nw.writable && nw.dirty && !nrole;
+                                if (nrw) mark_role(c,npfn,ROLE_WRITABLE);
+                                if (hvf_map_page(h,sl,nva,nw.physical,nrw)==2) {
+                                    hvf_map_page(h,sl,(uint32_t)far,dw.physical,map_rw);
+                                    mres=2;
+                                    break;
+                                }
+                            }
+                            if (mres==2 || sl->asid!=prev_asid) {
+                                ttbr=hvf_eng_ipa(h,hvf_slot_l1(h,si)) | ((uint64_t)sl->asid<<48);
+                                hv_vcpu_set_sys_reg(h->vcpu,HV_SYS_REG_TTBR0_EL1,ttbr);
+                                h->last_ttbr=ttbr;
+                            } else if (mres==1) {
+                                hvf_tlbi_va(h,sl->asid,(uint32_t)far);
+                            }
+                            h->stats_faults_filled++;
+                            hv_vcpu_set_reg(h->vcpu,HV_REG_PC,elr);
+                            hv_vcpu_set_reg(h->vcpu,HV_REG_CPSR,spsr);
+                            continue;
+                        }
+                    }
+#ifdef PT_XNU_PRIMARY
+                    else if (dw.status==X86_FALLBACK && s->bus && s->bus->video) {
+                        uint64_t cva=HVF_ENG_VA+HVF_O_CODE;
+                        if (elr>=cva && elr<cva+(uint64_t)h->code_used*4u) {
+                            uint32_t insn=h->code[(elr-cva)>>2];
+                            bool is_gpr=(insn&0x3fbffc00u)==0x39000000u;
+                            bool is_s=(insn&0xffbffc00u)==0xbd000000u;
+                            bool is_d=(insn&0xffbffc00u)==0xfd000000u;
+                            bool is_q=(insn&0xffbffc00u)==0x3d800000u;
+                            if (is_gpr || is_s || is_d || is_q) {
+                                unsigned vsize=is_gpr ? (1u<<(insn>>30)) : is_s ? 4u : is_d ? 8u : 16u;
+                                bool is_ld=((insn>>22)&1u)!=0;
+                                unsigned rt=insn&31u;
+                                if (is_ld==!wnr && (far&4095u)<=4096u-vsize) {
+                                    X86Walk vw=x86_video_walk(mem,far,wnr ? X86_WRITE : X86_READ,true);
+                                    if (vw.status==X86_MAPPED) {
+                                        uint8_t vbuf[16]={0};
+                                        if (wnr) {
+                                            if (is_gpr) {
+                                                uint64_t gv=0;
+                                                if (rt<31u) hv_vcpu_get_reg(h->vcpu,(hv_reg_t)(HV_REG_X0+rt),&gv);
+                                                memcpy(vbuf,&gv,vsize);
+                                            } else {
+                                                hv_simd_fp_uchar16_t qv={0};
+                                                hv_vcpu_get_simd_fp_reg(h->vcpu,(hv_simd_fp_reg_t)(HV_SIMD_FP_REG_Q0+rt),&qv);
+                                                memcpy(vbuf,&qv,vsize);
+                                            }
+                                        }
+                                        if (s->bus->video(s->bus,vw.physical,vbuf,vsize,wnr)) {
+                                            if (!wnr) {
+                                                if (is_gpr) {
+                                                    uint64_t gv=0;
+                                                    memcpy(&gv,vbuf,vsize);
+                                                    if (rt<31u) hv_vcpu_set_reg(h->vcpu,(hv_reg_t)(HV_REG_X0+rt),gv);
+                                                } else {
+                                                    hv_simd_fp_uchar16_t qv={0};
+                                                    memcpy(&qv,vbuf,vsize);
+                                                    hv_vcpu_set_simd_fp_reg(h->vcpu,(hv_simd_fp_reg_t)(HV_SIMD_FP_REG_Q0+rt),qv);
+                                                }
+                                            }
+                                            hv_vcpu_set_reg(h->vcpu,HV_REG_PC,elr+4u);
+                                            hv_vcpu_set_reg(h->vcpu,HV_REG_CPSR,spsr);
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+#endif
+                }
+                uint64_t code_va=HVF_ENG_VA+HVF_O_CODE;
+                uint32_t woff=(elr>=code_va && elr<code_va+(uint64_t)h->code_used*4u)
+                              ? (uint32_t)((elr-code_va)>>2) : UINT32_MAX;
+                const HVFAllocEntry *ae=woff!=UINT32_MAX ? hvf_lookup_abort_block(h,woff) : NULL;
+                if (!ae) {
+                    h->disabled=true;
+                    goto exit_hvf;
+                }
+                unsigned ins_idx=0;
+                if (ae->count) {
+                    uint32_t rel=woff-ae->start_word;
+                    ins_idx=ae->count;
+                    for (unsigned j=0;j<ae->count;j++) {
+                        if (rel>=ae->arm_off[j] && rel<ae->arm_off[j+1]) {
+                            ins_idx=j;
+                            break;
+                        }
+                    }
+                    if (ins_idx>=ae->count) {
+                        h->disabled=true;
+                        goto exit_hvf;
+                    }
+                }
+                *s=*hsys;
+                for (unsigned g=0;g<8;g++) {
+                    uint64_t gv=0;
+                    hv_vcpu_get_reg(h->vcpu,(hv_reg_t)(HV_REG_X21+g),&gv);
+                    s->frame.gpr[g]=gv;
+                }
+                for (unsigned q=0;q<8;q++) {
+                    hv_simd_fp_uchar16_t qv={0};
+                    hv_vcpu_get_simd_fp_reg(h->vcpu,(hv_simd_fp_reg_t)(HV_SIMD_FP_REG_Q16+q),&qv);
+                    memcpy(s->xmm[q],&qv,16);
+                }
+                if (hs->fl_op) flush_lazy_flags(s,hs);
+                uint64_t x12=0;
+                hv_vcpu_get_reg(h->vcpu,HV_REG_X12,&x12);
+                int64_t rem_after=(int64_t)x12+(int64_t)(ae->count ? (ae->count-ins_idx) : 0);
+                unsigned step_ran=(unsigned)((int64_t)rem_budget-rem_after);
+                if (track_fpsr && step_ran) {
+                    uint64_t fpsr=0;
+                    hv_vcpu_get_reg(h->vcpu,HV_REG_FPSR,&fpsr);
+                    s->mxcsr|=(uint32_t)((fpsr&0x1eu)<<1);
+                }
+                s->frame.rip=(uint32_t)(ae->pc+(ae->count ? ae->offsets[ins_idx] : 0));
+                h->last_abort_pc=s->frame.rip;
+                h->last_abort_cr3=mem->cr3;
+                total_ran+=step_ran;
+                c->stats.blocks++;
+                h->stats_faults_exit++;
+                keep_looping=false;
+                break;
+            }
+            h->disabled=true;
+            goto exit_hvf;
+        }
+        if (!keep_looping) break;
+    }
+exit_hvf:
+    if (total_ran) {
+        s->ticks+=total_ran;
+        c->stats.instructions+=total_ran;
+        c->stats.user+=total_ran;
+        c->stats.compat+=total_ran;
+        h->stats_steps+=total_ran;
+    }
+    return total_ran;
+}
+#endif
+
 static unsigned run_blocks(X86DBT *c, X86Memory *mem, X86System *s, unsigned budget,
                            const uint8_t watch[65536],bool recovery)
 {
@@ -6918,6 +8247,9 @@ static unsigned run_blocks(X86DBT *c, X86Memory *mem, X86System *s, unsigned bud
     if (paging && !recovery) ensure_role_cap(c,mem->size);
     if (c->fast_x87!=s->fast_x87) {
         x86_dbt_flush(c);
+#ifdef PT_X86_HVF
+        hvf_mark_arena_dirty(c->hvf);
+#endif
         c->fast_x87=s->fast_x87;
     }
     const uint8_t *page=NULL;
@@ -6935,7 +8267,13 @@ static unsigned run_blocks(X86DBT *c, X86Memory *mem, X86System *s, unsigned bud
             while (fmask) {
                 unsigned bi=(unsigned)__builtin_ctzll(fmask);
                 fmask&=fmask-1;
-                if (bi<CACHE_BANKS) bank_clear(&c->banks[bi]);
+                if (bi<CACHE_BANKS) {
+#ifdef PT_X86_HVF
+                    if (c->banks[bi].valid) hvf_mark_cr3_dirty(c->hvf,c->banks[bi].cr3,true);
+                    else hvf_mark_all_dirty(c->hvf);
+#endif
+                    bank_clear(&c->banks[bi]);
+                }
             }
         }
         if (paging) {
@@ -6986,11 +8324,20 @@ static unsigned run_blocks(X86DBT *c, X86Memory *mem, X86System *s, unsigned bud
         c->cur=&c->banks[0];
     }
     CacheBank *bk=c->cur;
+    bool hvf_fallback=false;
+#ifdef PT_X86_HVF
+    if (c->coherent && compat && user && paging && !recovery && !watch &&
+        !s->shadow && !s->monitor_armed && limit>0) {
+        unsigned hn=run_blocks_hvf(c,mem,s,limit);
+        if (hn) return hn;
+        if (c->hvf && c->hvf->vm_ok && !c->hvf->disabled) hvf_fallback=true;
+    }
+#endif
     Slice slice={
         .read_tlb=bk->read_tlb.entries,
         .write_tlb=s->monitor_armed ? c->empty_tlb.entries : bk->write_tlb.entries,
-        .jump_cache=bk->l1_jc.slots,
-        .l2_jc=bk->l2_jc.sets,
+        .jump_cache=hvf_fallback ? c->empty_l1.slots : bk->l1_jc.slots,
+        .l2_jc=hvf_fallback ? c->empty_l2.sets : bk->l2_jc.sets,
         .helpers=&helpers,
         .ticks_end=s->ticks+limit,
         .dbt=c,
@@ -7209,6 +8556,7 @@ static unsigned run_blocks(X86DBT *c, X86Memory *mem, X86System *s, unsigned bud
             }
             ran+=n;
             c->stats.blocks++;
+            if (hvf_fallback) break;
             continue;
         }
         if (recovery) {
@@ -7400,11 +8748,17 @@ exec_block:
                                 while (fmask) {
                                     unsigned bi=(unsigned)__builtin_ctzll(fmask);
                                     fmask&=fmask-1;
-                                    if (bi<CACHE_BANKS) bank_clear(&c->banks[bi]);
+                                    if (bi<CACHE_BANKS) {
+#ifdef PT_X86_HVF
+                                        if (c->banks[bi].valid) hvf_mark_cr3_dirty(c->hvf,c->banks[bi].cr3,true);
+                                        else hvf_mark_all_dirty(c->hvf);
+#endif
+                                        bank_clear(&c->banks[bi]);
+                                    }
                                 }
                             }
                         }
-                        if (cur_flushed) break;
+                        if (cur_flushed || hvf_fallback) break;
                         if ((c->coherent || ran>1) && (!ds || is_vram) && (prev_hpet || !s->hpet_accesses) &&
                             (!s->bus || !s->bus->levels || s->pending || s->in_service)) continue;
                         break;
@@ -7430,6 +8784,7 @@ exec_block:
                         }
                         ran+=n;
                         c->stats.blocks++;
+                        if (hvf_fallback) break;
                         continue;
                     }
                 }
@@ -7490,6 +8845,10 @@ exec_block:
                         for (unsigned bi=0;bi<CACHE_BANKS;bi++) {
                             if (!(bmask&(UINT64_C(1)<<bi))) continue;
                             CacheBank *cb=&c->banks[bi];
+#ifdef PT_X86_HVF
+                            if (cb->valid) hvf_mark_cr3_dirty(c->hvf,cb->cr3,true);
+                            else hvf_mark_all_dirty(c->hvf);
+#endif
                             recent_flush(cb);
                             fetch_flush(cb);
                             l1_jc_flush(&cb->l1_jc);
@@ -7553,6 +8912,10 @@ exec_block:
                         uint64_t bit=UINT64_C(1)<<bi;
                         if (!(bmask&bit)) continue;
                         CacheBank *cb=&c->banks[bi];
+#ifdef PT_X86_HVF
+                        if (cb->valid) hvf_mark_cr3_dirty(c->hvf,cb->cr3,(cmask&bit)!=0);
+                        else hvf_mark_all_dirty(c->hvf);
+#endif
                         if (cmask&bit) {
                             if (bi==cur_bi) {
                                 tlb_flush(&cb->read_tlb);
@@ -7605,7 +8968,7 @@ exec_block:
             slice.written_sensitive=false;
             slice.written=NULL;
         }
-        if (slice.exit_reason==3 || !has_path) break;
+        if (slice.exit_reason==3 || !has_path || (hvf_fallback && ran)) break;
     }
     if (slice.fl_op) {
         flush_lazy_flags(s,&slice);

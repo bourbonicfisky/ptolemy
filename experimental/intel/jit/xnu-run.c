@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #define _DARWIN_C_SOURCE
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -579,7 +580,8 @@ int main(int argc, char **argv)
     uint8_t *image = read_image(argv[first], &n);
     uint8_t *drivers = archive ? read_image(argv[first+1], &bytes) : NULL;
     size_t size = disk ? XNU_DESKTOP_RAM : XNU_RAM;
-    X86Memory mem = { .size = size, .ram = calloc(1, size) };
+    void *ram_map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    X86Memory mem = { .size = size, .ram = ram_map == MAP_FAILED ? NULL : (uint8_t *)ram_map };
     X86System cpu;
     bool valid = (!archive || drivers) && xnu_load(image, n, drivers, bytes, &mem, &cpu, symbols);
     cpu.fast_x87 = !getenv("PT_XNU_EXACT_X87");
@@ -703,6 +705,12 @@ int main(int argc, char **argv)
                " invalidated=%" PRIu64 " exits=%" PRIu64 " flushes=%" PRIu64 "\n",
                t.instructions,steps,steps ? (double)(((__uint128_t)t.instructions*10000)/steps)/100 : 0, steps-t.instructions,
                t.user,t.compat,t.blocks,t.compiled,t.invalidated,t.exits,t.flushes);
+        {
+            uint64_t hs=0, he=0, hf=0, hx=0, hfl=0;
+            if (x86_dbt_hvf_stats(dbt,&hs,&he,&hf,&hx,&hfl))
+                printf("HVF compat32 steps=%" PRIu64 " entries=%" PRIu64 " filled=%" PRIu64
+                       " abort_exits=%" PRIu64 " flushes=%" PRIu64 "\n",hs,he,hf,hx,hfl);
+        }
 #ifdef PT_XNU_PROFILE
         report_profile();
         for (unsigned w=0;w<2;w++) for (unsigned f=0;f<8;f++)
@@ -799,6 +807,6 @@ int main(int argc, char **argv)
 #endif
         if (!snow_detach(board)) saveFailed=true;
     }
-    free(mem.ram);
+    if (mem.ram) munmap(mem.ram, mem.size);
     return saveFailed ? 73 : status;
 }

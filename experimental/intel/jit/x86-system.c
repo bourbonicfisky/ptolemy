@@ -1799,6 +1799,20 @@ static PT_NO_SIMD void extended_from_int32(uint8_t out[10], int32_t v)
     memcpy(out+8,&exponent,2);
 }
 
+static PT_NO_SIMD void extended_from_int64(uint8_t out[10], int64_t v)
+{
+    uint64_t mantissa = 0;
+    uint16_t exponent = 0;
+    if (v) {
+        uint64_t mag = v < 0 ? 0u - (uint64_t)v : (uint64_t)v;
+        unsigned lz = (unsigned)__builtin_clzll(mag);
+        mantissa = mag << lz;
+        exponent = (uint16_t)((16383 + 63 - lz) | (v < 0 ? 32768u : 0u));
+    }
+    memcpy(out,&mantissa,8);
+    memcpy(out+8,&exponent,2);
+}
+
 static PT_NO_SIMD bool extended_to_double(uint64_t *bits, const uint8_t in[10])
 {
     uint16_t exponent;
@@ -2031,7 +2045,11 @@ PT_NO_SIMD bool x86_stack_transfer(X86System *s, uint8_t *ram, unsigned width, u
         top=(top+7)&7;
         if (s->ftw&(1u<<top)) return false;
         if (width==10) memcpy(s->st[top],ram,10);
-        else if (width==8) {
+        else if (action==X87_INTEGER && width==8) {
+            int64_t i;
+            memcpy(&i,ram,8);
+            extended_from_int64(s->st[top],i);
+        } else if (width==8) {
             uint64_t bits;
             memcpy(&bits,ram,8);
             extended_from_double(s->st[top],bits);
@@ -2517,16 +2535,16 @@ bool x86_block_x87(X86System *s,X86Memory *mem,uint64_t va,unsigned encoding, X8
         // Keep unchanged FP64 shadow slots hot across read-only / single-slot x87 ops.
         bool is_cmp=((op==0xd8 || op==0xdc || (op==0xdd && !mem_op)) && (field==2 || field==3)) ||
                     (op==0xde && m==0xd9) || (op==0xd9 && (m==0xe4 || m==0xe5));
-        bool is_fild16=(op==0xdf && mem_op && !field);
+        bool is_fild=(op==0xdf && mem_op && (!field || field==5));
         bool is_fiarith=((op==0xda || op==0xde) && mem_op && (field==0 || field==1 || field>=4));
-        bool is_trans=(op==0xd9 && !mem_op && (m==0xf0 || m==0xf1 || m==0xf3 || m==0xf9 || m==0xfa || m>=0xfc));
+        bool is_trans=(op==0xd9 && !mem_op && (m==0xf0 || m==0xf1 || m==0xf3 || m==0xf8 || m==0xf9 || m==0xfa || m>=0xfc));
         if (is_cmp) {
             s->st_fp64_mask=saved_mask & s->ftw;
-        } else if (is_fild16 || is_fiarith) {
+        } else if (is_fild || is_fiarith || is_trans) {
             unsigned top=(s->fsw>>11)&7;
             uint64_t bits=0;
             uint8_t keep=saved_mask & s->ftw & (uint8_t)~(1u<<top);
-            if ((is_fild16 || (saved_mask&(1u<<top))) && extended_to_double(&bits,s->st[top])) {
+            if ((is_fild || is_trans || (saved_mask&(1u<<top))) && extended_to_double(&bits,s->st[top])) {
                 double dv;
                 memcpy(&dv,&bits,8);
                 if (isfinite(dv)) {
@@ -2535,9 +2553,6 @@ bool x86_block_x87(X86System *s,X86Memory *mem,uint64_t va,unsigned encoding, X8
                 }
             }
             s->st_fp64_mask=keep;
-        } else if (is_trans) {
-            unsigned top=(s->fsw>>11)&7;
-            s->st_fp64_mask=(saved_mask & s->ftw & (uint8_t)~(1u<<top)) | (s->st_fp64_mask & (1u<<top));
         }
     }
     return true;

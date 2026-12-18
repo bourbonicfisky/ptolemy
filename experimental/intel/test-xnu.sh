@@ -40,10 +40,11 @@ src=$(cd "$(dirname "$0")" && pwd)/jit
 work=$(mktemp -d "${TMPDIR:-/tmp}/pt-xnu.XXXXXXXX")
 trap 'rm -f "$work/arm" "$work/ref" "$work/log" "$work/dbt" "$work/storage" "$work/check" "$work/runner"; rmdir "$work"' EXIT
 build() {
-    clang -arch arm64 -std=c11 -O3 -flto -DPT_COMPARE_ROOT $profile -Wall -Wextra -Werror "$src/x86-mmu.c" "$src/x86-system.c" "$src/x86-dbt.c" \
+    clang -arch arm64 -std=c11 -O3 -flto -DPT_COMPARE_ROOT -DPT_X86_HVF $profile -Wall -Wextra -Werror "$src/x86-mmu.c" "$src/x86-system.c" "$src/x86-dbt.c" \
         -I"$src/../../../include" \
         "$src/../../../src/platform.c" "$src/../../../src/hid.c" "$src/../../../src/ohci.c" \
-        "$src/x86-ahci.c" -lsqlite3 "$src/xnu-image.c" "$src/$1.c" -o "$work/$2"
+        "$src/x86-ahci.c" -lsqlite3 -framework Hypervisor "$src/xnu-image.c" "$src/$1.c" -o "$work/$2"
+    codesign -s - -f --entitlements "$src/../../../epicycle/hv.entitlements" "$work/$2"
 }
 build test-x86-system check
 "$work/check"
@@ -76,7 +77,7 @@ run_root() {
     if [ "$1" = 0 ]; then
         grep -q '^ARM64 translated=[1-9]' "$work/log"
     fi
-    grep -Ev '^(CPU |ARM64 |precise |retry |f7 u32 |fence |0fae memory )' "$work/log" >"$work/$4"
+    grep -Ev '^(CPU |ARM64 |HVF |precise |retry |f7 u32 |fence |0fae memory )' "$work/log" >"$work/$4"
 }
 run_root 0 "$1" "$2" arm
 run_root 1 "$1" "$2" ref

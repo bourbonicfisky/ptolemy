@@ -31,8 +31,9 @@ clang -arch arm64 -mcpu="$cpu" -O2 -Wall -Wextra -Werror \
 clang -arch arm64 -mcpu="$cpu" -O2 -Wall -Wextra -Werror \
     jit/x86-mmu.c jit/x86-system.c jit/xnu-image.c jit/test-x86-system.c -o "$work/test-system"
 "$work/test-system"
-clang -arch arm64 -mcpu="$cpu" -O2 -Wall -Wextra -Werror \
+clang -arch arm64 -mcpu="$cpu" -O2 -Wall -Wextra -Werror -DPT_X86_HVF -framework Hypervisor \
     jit/x86-mmu.c jit/x86-system.c jit/x86-dbt.c jit/test-x86-dbt.c -o "$work/test-dbt"
+codesign -s - -f --entitlements ../../epicycle/hv.entitlements "$work/test-dbt"
 "$work/test-dbt"
 clang -arch arm64 -mcpu="$cpu" -O2 -Wall -Wextra -Werror \
     -I../../include ../../src/platform.c ../../src/hid.c ../../src/ohci.c \

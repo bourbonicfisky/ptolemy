@@ -26,13 +26,13 @@ build() {
     if [ -n "${PT_XNU_OPTICS:-}" ]; then
         set -- "$@" -DPT_XNU_OPTICS "$PT_XNU_OPTICS" -framework Foundation -framework Metal -lc++
     fi
-    set -- "$@" -DPT_XNU_AUDIO "$src/../../../src/audio.c" "$src/../../../src/audio_macos.c" "$src/../../../src/dma.c" -framework AudioUnit -framework AudioToolbox
+    set -- "$@" -DPT_XNU_AUDIO "$src/../../../src/audio.c" "$src/../../../src/audio_macos.c" "$src/../../../src/dma.c" -framework AudioUnit -framework AudioToolbox -DPT_X86_HVF -framework Hypervisor
     clang $profile -arch arm64 -std=c11 -O3 -flto -Wall -Wextra -Werror \
         "$src/x86-mmu.c" "$src/x86-system.c" "$src/x86-dbt.c" -I"$src/../../../include" \
         "$src/../../../src/platform.c" "$src/../../../src/hid.c" "$src/../../../src/ohci.c" \
         "$src/x86-ahci.c" -lsqlite3 \
         "$src/xnu-image.c" "$src/xnu-run.c" "$@" -o "$out/$name"
-    codesign -f -s - "$out/$name"
+    codesign -f -s - --entitlements "$src/../../../epicycle/hv.entitlements" "$out/$name"
     codesign --verify --strict "$out/$name"
 }
 if [ "$viewer" != ptolemy-snow ]; then
