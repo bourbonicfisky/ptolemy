@@ -2,6 +2,7 @@
 #define _DARWIN_C_SOURCE
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <pthread/qos.h>
 #include <sys/mman.h>
 #include <time.h>
@@ -78,6 +79,53 @@ static void trace_request(X86Memory *mem, uint64_t args, unsigned index, uint64_
             return;
         }
         if (name[i] < 32 || name[i] > 126) return;
+    }
+}
+
+// Diagnostics for user-mode x87 instructions that the translator hands to the
+// interpreter: the first few with full x87 state, then a histogram by encoding.
+static void xnu_x87_fallback(int cpu, X86Memory *mem, X86System *s, bool after)
+{
+    static _Thread_local uint32_t hist[8][256], total;
+    static _Thread_local unsigned shown, pending;
+    if (after) {
+        if (pending) printf("x87-fallback cpu%d after: rip=%#" PRIx64 " fsw=%04x ftw=%02x mask=%02x cpl=%u\n",
+                            cpu,s->frame.rip,s->fsw,s->ftw,s->st_fp64_mask,s->segment[1]&3);
+        pending=0;
+        return;
+    }
+    if ((s->segment[1]&3)!=3) return;
+    uint8_t b[8]={0};
+    unsigned n=0,k=0;
+    for (;n<sizeof b;n++) if (!x86_peek(mem,s->frame.rip+n,b+n,1,true)) break;
+    while (k<n && (b[k]==0x66 || b[k]==0x67 || b[k]==0x2e || b[k]==0x3e || b[k]==0x36 || b[k]==0x26 ||
+                   b[k]==0x64 || b[k]==0x65 || (s->code64 && (b[k]&0xf0)==0x40))) k++;
+    if (k+1>=n || b[k]<0xd8 || b[k]>0xdf) return;
+    hist[b[k]-0xd8][b[k+1]]++;
+    total++;
+    if (shown<8) {
+        shown++;
+        pending=1;
+        printf("x87-fallback cpu%d rip=%#" PRIx64 " c64=%u bytes=",cpu,s->frame.rip,s->code64);
+        for (unsigned j=0;j<n;j++) printf("%02x",b[j]);
+        printf(" fcw=%04x fsw=%04x ftw=%02x mask=%02x init=%u cr0=%#" PRIx64 " mxcsr=%#x\n",
+               s->fcw,s->fsw,s->ftw,s->st_fp64_mask,s->fpu_initialized,s->cr0,(unsigned)s->mxcsr);
+        for (unsigned r=0;r<8;r++) {
+            printf("x87-fallback cpu%d st%u=",cpu,r);
+            for (int j=9;j>=0;j--) printf("%02x",s->st[r][j]);
+            uint64_t d; memcpy(&d,&s->st_fp64[r],8);
+            printf(" fp64=%016" PRIx64 "%s",d,r==7 ? "\n" : "  ");
+            if (r==3) printf("\n");
+        }
+        printf("x87-fallback cpu%d gpr",cpu);
+        for (unsigned j=0;j<8;j++) printf(" %08" PRIx64,s->frame.gpr[j]);
+        printf("\n");
+    }
+    if (total==200 || total==5000) {
+        printf("x87-fallback cpu%d histogram at %u:",cpu,total);
+        for (unsigned o=0;o<8;o++) for (unsigned m=0;m<256;m++)
+            if (hist[o][m]) printf(" %02x%02x:%u",0xd8+o,m,hist[o][m]);
+        printf("\n");
     }
 }
 
@@ -183,6 +231,210 @@ static void report_gap(uint64_t gap)
 // steps and guest clock, idle time skipped by the one-CPU clock, and for
 // SMP each vCPU's steps, real idle sleep and idle polls that did not sleep.
 static uint64_t xnu_t0_ns;
+// PT_XNU_HANG_TRACE=<host seconds>: when the desktop has not appeared by
+// then, sample where each vCPU executes at its slice boundaries for three
+// seconds and print the busiest locations with the guest process running
+// there. Offsets are those of xnu-1456.1.25 x86_64.
+static _Atomic int xnu_finder_seen, xnu_hang_state;
+static uint64_t xnu_hang_after_ns, xnu_hang_start_ns;
+typedef struct { uint64_t rip; uint32_t pid, n; char name[17]; uint8_t mode; } HangSlot;
+typedef struct { HangSlot slot[1024]; uint64_t samples, idle0, kext_rip, kext_g[16]; unsigned tick; bool dumped; } HangTrace;
+static HangTrace xnu_hang[2];
+static void *xnu_hang_card;
+
+#ifdef PT_XNU_OPTICS
+void pt_radeon_stats(PtRadeon *, FILE *);
+#endif
+// Who reads the GPU's registers during a hang: the vCPU of this thread.
+static _Thread_local const X86System *xnu_probe_s;
+static _Thread_local X86Memory *xnu_probe_mem;
+static _Atomic unsigned xnu_probe_n;
+static void xnu_hang_gpu_read(uint32_t a, uint32_t v)
+{
+    const X86System *s = xnu_probe_s;
+    X86Memory *mem = xnu_probe_mem;
+    unsigned n = atomic_fetch_add(&xnu_probe_n, 1);
+    if (!s || !mem || (n >= 40 && n % 5000)) return;
+    bool user = (s->segment[1] & 3) == 3;
+    uint64_t base = user ? s->kernel_gs_base : s->gs_base, thread = 0, task = 0, proc = 0, rbp = s->frame.gpr[5];
+    char name[17] = {0};
+    if (base >= XNU_BASE && x86_peek(mem, base + 8, &thread, 8, false) && thread >= XNU_BASE &&
+        x86_peek(mem, thread + 0x3d0, &task, 8, false) && task >= XNU_BASE &&
+        x86_peek(mem, task + 0x2c0, &proc, 8, false) && proc >= XNU_BASE)
+        x86_peek(mem, proc + 0x2bc, name, 16, false);
+    char line[512];
+    int k = snprintf(line, sizeof line, "GPUREAD #%u %04x=%08x %s %s rip=%#" PRIx64 " bt", n, a, v, name,
+                     user ? (s->code64 ? "user64" : "user32") : "kernel", s->frame.rip);
+    for (unsigned f = 0; f < 14 && k > 0 && (size_t)k < sizeof line - 24; f++) {
+        uint64_t next = 0, ret = 0;
+        unsigned w = s->code64 ? 8 : 4;
+        if (!rbp || !x86_peek(mem, rbp, &next, w, false) || !x86_peek(mem, rbp + w, &ret, w, false)) break;
+        k += snprintf(line + k, sizeof line - (size_t)k, " %#" PRIx64, ret);
+        if (next <= rbp) break;
+        rbp = next;
+    }
+    printf("%s\n", line);
+}
+
+static void xnu_hang_gpu(const char *when)
+{
+#ifdef PT_XNU_OPTICS
+    if (!xnu_hang_card) return;
+    printf("HANG GPU statistics %s\n", when);
+    fflush(stdout);
+    pt_radeon_stats((PtRadeon *)xnu_hang_card, stderr);
+    fflush(stderr);
+#else
+    (void)when;
+#endif
+}
+
+// Kernel backtrace of every guest thread (xnu-1456.1.25 x86_64 layout):
+// allproc, proc->task 0x18, task->threads 0x48 (count 0x68), thread links
+// 0x308, wait_event 0x20, continuation 0xe0, kernel_stack 0x100, state 0x110.
+static void xnu_hang_threads(X86Memory *mem)
+{
+    uint64_t proc = 0, ksize = 0;
+    if (!x86_peek(mem, UINT64_C(0xffffff80006955b0), &proc, 8, false) ||
+        !x86_peek(mem, UINT64_C(0xffffff8000623618), &ksize, 8, false) || ksize > (1u << 20)) return;
+    for (unsigned n = 0; proc >= XNU_BASE && n < 256; n++) {
+        char name[17] = {0};
+        uint32_t pid = 0, count = 0;
+        uint64_t task = 0, thread = 0;
+        x86_peek(mem, proc + 0x2bc, name, 16, false);
+        x86_peek(mem, proc + 0x10, &pid, 4, false);
+        if (x86_peek(mem, proc + 0x18, &task, 8, false) && task >= XNU_BASE &&
+            x86_peek(mem, task + 0x68, &count, 4, false) && x86_peek(mem, task + 0x48, &thread, 8, false)) {
+            for (unsigned t = 0; t < count && t < 96 && thread >= XNU_BASE; t++) {
+                uint64_t event = 0, cont = 0, stack = 0, rbp = 0, rip = 0;
+                uint32_t state = 0;
+                x86_peek(mem, thread + 0x20, &event, 8, false);
+                x86_peek(mem, thread + 0xe0, &cont, 8, false);
+                x86_peek(mem, thread + 0x100, &stack, 8, false);
+                x86_peek(mem, thread + 0x110, &state, 4, false);
+                printf("THREAD %s pid=%u t=%u state=%#x event=%#" PRIx64 " cont=%#" PRIx64 " bt", name, pid, t,
+                       state, event, cont);
+                if (stack >= XNU_BASE && x86_peek(mem, stack + ksize - 0x38, &rbp, 8, false) &&
+                    x86_peek(mem, stack + ksize - 0x10, &rip, 8, false)) {
+                    printf(" %#" PRIx64, rip);
+                    for (unsigned f = 0; f < 16 && rbp >= stack && rbp < stack + ksize - 16; f++) {
+                        uint64_t next = 0, ret = 0;
+                        if (!x86_peek(mem, rbp, &next, 8, false) || !x86_peek(mem, rbp + 8, &ret, 8, false)) break;
+                        printf(" %#" PRIx64, ret);
+                        if (next <= rbp) break;
+                        rbp = next;
+                    }
+                }
+                fputc(10, stdout);
+                if (!x86_peek(mem, thread + 0x308, &thread, 8, false)) break;
+            }
+        }
+        if (!x86_peek(mem, proc, &proc, 8, false)) break;
+    }
+    fflush(stdout);
+}
+
+// PT_XNU_HANG_SHOT=<file>: the guest screen as a PPM.
+static void xnu_hang_shot(const X86Memory *mem)
+{
+#ifdef PT_XNU_PRIMARY
+    const char *shot = getenv("PT_XNU_HANG_SHOT");
+    FILE *f = shot ? fopen(shot, "wb") : NULL;
+    if (!f) return;
+    fprintf(f, "P6 %u %u 255\n", (unsigned)XNU_FB_WIDTH, (unsigned)XNU_FB_HEIGHT);
+    const uint8_t *px = mem->ram + X86_VIDEO_BASE;
+    for (size_t i = 0; i < (size_t)XNU_FB_WIDTH * XNU_FB_HEIGHT; i++) {
+        fputc(px[4 * i + 2], f);
+        fputc(px[4 * i + 1], f);
+        fputc(px[4 * i], f);
+    }
+    fclose(f);
+#else
+    (void)mem;
+#endif
+}
+
+static void xnu_hang_sample(unsigned cpu, X86Memory *mem, const X86System *s)
+{
+    HangTrace *t = &xnu_hang[cpu & 1];
+    if (!xnu_hang_after_ns || t->dumped) return;
+    int st = atomic_load_explicit(&xnu_hang_state, memory_order_relaxed);
+    if (!st) {
+        if (++t->tick & 255) return;
+        // PT_XNU_HANG_FORCE: dump a healthy desktop too, for comparison.
+        if (atomic_load_explicit(&xnu_finder_seen, memory_order_relaxed) && !getenv("PT_XNU_HANG_FORCE")) { t->dumped = true; return; }
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (now - xnu_t0_ns < xnu_hang_after_ns) return;
+        int zero = 0;
+        if (atomic_compare_exchange_strong(&xnu_hang_state, &zero, 1)) xnu_hang_start_ns = now;
+        return;
+    }
+    xnu_probe_s = s;
+    xnu_probe_mem = mem;
+    if (!t->samples) {
+        xnu_gpu_read_probe = xnu_hang_gpu_read;
+        t->idle0 = s->idle_waits;
+        if (!cpu) xnu_hang_gpu("at start");
+    }
+    bool user = (s->segment[1] & 3) == 3;
+    uint64_t base = user ? s->kernel_gs_base : s->gs_base, thread = 0, task = 0, proc = 0;
+    HangSlot k = { .rip = s->frame.rip, .mode = (uint8_t)(s->code64 + 2 * user) };
+    if (base >= XNU_BASE && x86_peek(mem, base + 8, &thread, 8, false) && thread >= XNU_BASE &&
+        x86_peek(mem, thread + 0x3d0, &task, 8, false) && task >= XNU_BASE &&
+        x86_peek(mem, task + 0x2c0, &proc, 8, false) && proc >= XNU_BASE) {
+        x86_peek(mem, proc + 0x2bc, k.name, 16, false);
+        x86_peek(mem, proc + 0x10, &k.pid, 4, false);
+    }
+    t->samples++;
+    // A driver loop: keep the last registers seen in loaded-extension code.
+    if (!user && k.rip >= UINT64_C(0xffffff7f80000000) && k.rip < XNU_BASE) {
+        t->kext_rip = k.rip;
+        memcpy(t->kext_g, s->frame.gpr, sizeof t->kext_g);
+    }
+    for (unsigned h = (unsigned)((k.rip * 0x9e3779b97f4a7c15ull) >> 54), j = 0; j < 1024; j++, h = (h + 1) & 1023) {
+        HangSlot *e = &t->slot[h];
+        if (e->n && (e->rip != k.rip || e->pid != k.pid)) continue;
+        if (!e->n) *e = k;
+        e->n++;
+        break;
+    }
+    if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - xnu_hang_start_ns < 3000000000ull) return;
+    t->dumped = true;
+    printf("HANG cpu%u: %" PRIu64 " slice samples in 3 s, idle waits %u, now %s pid=%u rip=%#" PRIx64 "\n",
+           cpu, t->samples, (unsigned)(s->idle_waits - t->idle0), k.name, k.pid, k.rip);
+    for (unsigned r = 0; r < 24; r++) {
+        HangSlot *best = NULL;
+        for (unsigned j = 0; j < 1024; j++)
+            if (t->slot[j].n && (!best || t->slot[j].n > best->n)) best = &t->slot[j];
+        if (!best) break;
+        printf("HANG cpu%u %7u %s pid=%u %s rip=%#" PRIx64 "\n", cpu, best->n, best->name[0] ? best->name : "?",
+               best->pid, best->mode == 3 ? "user64" : best->mode == 2 ? "user32" : "kernel", best->rip);
+        best->n = 0;
+    }
+    if (t->kext_rip) {
+        printf("HANG cpu%u extension rip=%#" PRIx64 " g", cpu, t->kext_rip);
+        for (unsigned r = 0; r < 16; r++) printf(" %" PRIx64, t->kext_g[r]);
+        fputc(10, stdout);
+        // Return addresses by frame pointer.
+        uint64_t rbp = t->kext_g[5];
+        printf("HANG cpu%u extension bt %#" PRIx64, cpu, t->kext_rip);
+        for (unsigned f = 0; f < 12; f++) {
+            uint64_t next = 0, ret = 0;
+            if (rbp < XNU_BASE || !x86_peek(mem, rbp, &next, 8, false) || !x86_peek(mem, rbp + 8, &ret, 8, false)) break;
+            printf(" %#" PRIx64, ret);
+            if (next <= rbp) break;
+            rbp = next;
+        }
+        fputc(10, stdout);
+    }
+    if (!cpu) {
+        xnu_hang_gpu("after 3 s");
+        xnu_hang_threads(mem);
+        xnu_hang_shot(mem);
+    }
+    fflush(stdout);
+}
+
 static void xnu_hvf_report(const X86DBT *dbt, unsigned cpu)
 {
     uint64_t v[11], top[16], totals[11] = {0};
@@ -206,6 +458,12 @@ static void xnu_hvf_report(const X86DBT *dbt, unsigned cpu)
         for (unsigned j = 0; j < 32; j++)
             if (lh[j] || lh[32 + j]) printf(" %u:%" PRIu64 "/%" PRIu64, j, lh[j], lh[32 + j]);
         printf("; budget stops with nothing run=%" PRIu64 "\n", lh[64]);
+        uint64_t cs[16];
+        x86_dbt_compile_stats(dbt, cs);
+        printf("HVF cpu%u compiles: stale_linked=%" PRIu64 " changed=%" PRIu64 " new=%" PRIu64 "; slot code clears: new_slot=%" PRIu64
+               " dirty_slot=%" PRIu64 " all=%" PRIu64 "; whole flushes=%" PRIu64 "; bank flushes: entry=%" PRIu64 " mid=%" PRIu64
+               " code_write=%" PRIu64 " code_pt=%" PRIu64 " data_pt=%" PRIu64 "\n", cpu, cs[1], cs[2], cs[3], cs[4], cs[5],
+               cs[6], cs[7], cs[8], cs[9], cs[10], cs[11], cs[12]);
     }
     if (!x86_dbt_hvf_smp_stats(dbt, v)) return;
     uint64_t x[12];
@@ -223,8 +481,21 @@ static void xnu_hvf_report(const X86DBT *dbt, unsigned cpu)
            cpu, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10]);
 }
 
+static const X86DBT *xnu_main_dbt;
 static void xnu_milestone(const char *name, const X86System *s, uint64_t steps)
 {
+    if (xnu_main_dbt) {
+        uint64_t cs[16], fs[16];
+        x86_dbt_compile_stats(xnu_main_dbt, cs);
+        x86_dbt_flush_sites(xnu_main_dbt, fs);
+        printf("compile-state %s compiled=%" PRIu64 " compile_ms=%" PRIu64 " hvf_stale=%" PRIu64 " hvf_new=%" PRIu64
+               " slot_clears=%" PRIu64 "/%" PRIu64 "/%" PRIu64 " whole=%" PRIu64 " bank=%" PRIu64 "/%" PRIu64 "/%" PRIu64
+               "/%" PRIu64 "/%" PRIu64 " pt_line=%" PRIu64 " pt_plain=%" PRIu64 " whole-by-line", name, cs[0], cs[13] / 1000000u,
+               cs[1], cs[3], cs[4], cs[5], cs[6], cs[7], cs[8], cs[9], cs[10], cs[11], cs[12], cs[14], cs[15]);
+        for (unsigned k = 0; k < 16; k++)
+            if (fs[k]) printf(" %u:%" PRIu64, (unsigned)(fs[k] & 0xffff), fs[k] >> 16);
+        fputc(10, stdout);
+    }
     uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     printf("milestone %s host_ms=%" PRIu64 " cpu0_steps=%" PRIu64 " guest_ms=%" PRIu64
            " idle_skipped_guest_ms=%" PRIu64 " idle_waits=%u",
@@ -284,6 +555,10 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
         if (symbols[j].address) watch[(uint16_t)symbols[j].address]++;
     }
     if (resumed && dbt) x86_dbt_set_watch_regions(dbt, false);
+#ifdef PT_XNU_OPTICS
+    if (board) xnu_hang_card = ((SnowBoard *)board)->gpu.card;
+#endif
+    xnu_main_dbt = dbt;
     const char *save_snap = board ? getenv("PT_XNU_SAVE_SNAPSHOT") : NULL;
     bool snap_saved = false;
     printf(resumed ? "XNU warm snapshot resume %#" PRIx64 "\n" : "XNU protected entry %#" PRIx64 "\n", s->frame.rip);
@@ -425,6 +700,7 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
         }
         unsigned commands = board ? board->commands : 0;
         unsigned native=0;
+        if (s->smp) xnu_hang_sample(0, mem, s);
         if (dbt) {
             // Preserve the viewer, USB and process sampling boundaries.
             uint64_t budget=0x100000-(i&0xfffff);
@@ -476,8 +752,9 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
             }
         }
 #endif
+        if (!native && dbt) xnu_x87_fallback(0,mem,s,false);
         X86Step result = native ? (X86Step){0} : x86_system_step(mem, s);
-        if (!native && dbt) x86_dbt_flush(dbt);
+        if (!native && dbt) { xnu_x87_fallback(0,mem,s,true); x86_dbt_flush(dbt); }
 #ifdef PT_XNU_PROFILE
         if (!native && dbt) {
             X86DBTReason reason=x86_dbt_reason(dbt);
@@ -547,6 +824,31 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
 #endif
                 colorful=running && xnu_color_screen(mem->ram+X86_VIDEO_BASE) ? colorful+1 : 0;
 #ifdef PT_NATIVE_PROBE
+                // With the host-time clock of the SMP platform Snow Leopard
+                // sometimes finishes logging in with no application in
+                // front: the desktop, the Dock and Finder's windows are
+                // drawn but the menu bar never is, until the user clicks.
+                // After PT_XNU_DESKTOP_NUDGE guest seconds of that (default
+                // 12 on the SMP platform, otherwise never; 0 never) click
+                // an empty part of the desktop, at most three times.
+                static unsigned nudges;
+                static uint64_t bare_since, bare_last;
+                static int nudge=-1;
+                if (nudge<0) nudge=getenv("PT_XNU_DESKTOP_NUDGE") ? atoi(getenv("PT_XNU_DESKTOP_NUDGE")) : s->smp ? 12 : 0;
+                if (!running || colorful) bare_since=0;
+                else if (!bare_since) bare_since=bare_last=s->ticks ? s->ticks : 1;
+                unsigned bare=bare_since ? (unsigned)((s->ticks-bare_since)/2000000000u) : 0;
+                if (nudge>0 && bare_since && s->ticks-bare_last>=(uint64_t)nudge*2000000000u && nudges<3) {
+                    bare_last=s->ticks;
+                    PtHid *tablet=((SnowBoard *)board)->hid+PT_HID_TABLET;
+                    int x=xnu_tablet_axis(0.08), y=xnu_tablet_axis(0.45);
+                    if (s->smp) os_unfair_lock_lock(&s->smp->platform_lock);
+                    pt_hid_pointer(tablet,0,x,y,0);
+                    pt_hid_pointer(tablet,1,x,y,0);
+                    pt_hid_pointer(tablet,0,x,y,0);
+                    if (s->smp) os_unfair_lock_unlock(&s->smp->platform_lock);
+                    printf("Desktop without a menu bar for %u guest seconds: clicking the desktop (%u)\n",bare,++nudges);
+                }
                 if (probe.next) colorful=0;
 #endif
                 if (colorful>=3 && !board->failures &&
@@ -555,7 +857,12 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
                     printf("PASS Finder, Dock, WindowServer, loginwindow, SystemUIServer and color framebuffer after %" PRIu64 " steps\n",i+1);
                     printf("USB configured keyboard=%u mouse=%u tablet=%u\n",
                            b->hid[0].configuration,b->hid[1].configuration,b->hid[2].configuration);
+                    atomic_store_explicit(&xnu_finder_seen, 1, memory_order_relaxed);
                     xnu_milestone("finder",s,i+1);
+                    if (getenv("PT_XNU_HANG_FORCE")) { // a healthy desktop, for comparison with a hang
+                        xnu_hang_threads(mem);
+                        xnu_hang_shot(mem);
+                    }
                     if (save_snap && !snap_saved) {
                         snap_saved=true;
                         if (!snow_snapshot_save(save_snap,mem,s,b,s->smc,disk_path,i+1,user_steps)) {
@@ -728,6 +1035,7 @@ static void *ap_vcpu_main(void *opaque)
             if (a->bus) smp_service_devices(smp, (SnowBoard *)a->bus);
             uint32_t st_ap = __atomic_load_n(&v->ap_state, __ATOMIC_ACQUIRE);
             if (st_ap == X86_AP_WAIT_SIPI || st_ap == X86_AP_START_SIPI) break;
+            xnu_hang_sample(1, &mem, &cpu);
             if (dbt) {
                 unsigned n = x86_dbt_dispatch(dbt, &mem, &cpu, 131072, NULL);
                 if (n) {
@@ -736,7 +1044,9 @@ static void *ap_vcpu_main(void *opaque)
                     continue;
                 }
             }
+            if (dbt) xnu_x87_fallback(1,&mem,&cpu,false);
             X86Step r = x86_system_step(&mem, &cpu);
+            if (dbt) xnu_x87_fallback(1,&mem,&cpu,true);
             if (r.status) {
                 fprintf(stderr, "SMP AP1 stop status=%u rip=%#" PRIx64 " addr=%#" PRIx64
                         " rm=%u c64=%u cr0=%#" PRIx64 " cr4=%#" PRIx64 " efer=%#" PRIx64 "\n",
@@ -817,6 +1127,7 @@ int main(int argc, char **argv)
     bool smp_uni = ncpu == 1 && getenv("PT_XNU_SMP_UNIPROCESSOR") != NULL;
     xnu_smp_ncpus = ncpu;
     xnu_t0_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (getenv("PT_XNU_HANG_TRACE")) xnu_hang_after_ns = strtoull(getenv("PT_XNU_HANG_TRACE"), NULL, 10) * 1000000000ull;
     // vCPU threads are latency sensitive. Keep them off efficiency cores.
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     X86System cpu;

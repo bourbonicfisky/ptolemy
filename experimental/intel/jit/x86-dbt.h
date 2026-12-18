@@ -30,6 +30,8 @@ X86DBTStats x86_dbt_stats(const X86DBT *);
 bool x86_dbt_hvf_smp_stats(const X86DBT *, uint64_t out[11]);
 void x86_dbt_xflush_stats(const X86DBT *, uint64_t out[12]);
 void x86_dbt_hvf_limit_hist(const X86DBT *, uint64_t out[65]);
+void x86_dbt_compile_stats(const X86DBT *, uint64_t out[16]);
+void x86_dbt_flush_sites(const X86DBT *, uint64_t out[16]);
 unsigned x86_dbt_hvf_stops(const X86DBT *, uint64_t *out, unsigned max, uint64_t totals[11]);
 bool x86_dbt_hvf_stats(const X86DBT *, uint64_t *steps, uint64_t *entries,
                        uint64_t *filled, uint64_t *exits, uint64_t *flushes);

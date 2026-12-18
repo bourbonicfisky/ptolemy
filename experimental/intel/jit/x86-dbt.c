@@ -1392,10 +1392,22 @@ static PT_NO_SIMD bool stack_register(X86System *s, unsigned encoding)
         uint16_t ex,ey;
         memcpy(&x,a,8); memcpy(&y,b,8);
         memcpy(&ex,a+8,2); memcpy(&ey,b+8,2);
-        if ((ex&32767)==32767 || (ey&32767)==32767) return false;
+        // Infinities order like any other value. A NaN compares unordered
+        // (ZF, PF and CF set); FCOMI flags any NaN as invalid, FUCOMI only a
+        // signalling one. Same rules as the interpreter, which would
+        // otherwise take every NaN compare as a precise step.
+        bool nan_x=(ex&32767)==32767 && (x<<1), nan_y=(ey&32767)==32767 && (y<<1);
+        bool unordered=nan_x || nan_y;
+        if (unordered) {
+            bool signalling=(nan_x && !(x&(UINT64_C(1)<<62))) || (nan_y && !(y&(UINT64_C(1)<<62)));
+            if ((m&0xf8)==0xf0 || signalling) {
+                if (!(s->fcw&1)) return false;
+                s->fsw|=1;
+            }
+        }
         bool equal=(!x && !y) || (ex==ey && x==y);
         bool less=(ex^ey)&32768 ? ex>>15 : ((ex==ey ? x<y : ex<ey) ^ (ex>>15));
-        s->frame.rflags=(s->frame.rflags&~UINT64_C(0x8d5))|(equal ? 64 : less ? 1 : 0);
+        s->frame.rflags=(s->frame.rflags&~UINT64_C(0x8d5))|(unordered ? 0x45 : equal ? 64 : less ? 1 : 0);
         if (op!=0xdf) return true;
     }
     s->ftw&=~(1u<<top);
@@ -5221,6 +5233,13 @@ struct X86DBT {
     // Cross-vCPU code invalidations received: [0] whole-cache, [1] per-bank,
     // [2] bank flushes applied at slice entry, [3] mid-slice.
     uint64_t xflush[4];
+    // Why translations were rebuilt (see x86_dbt_compile_stats).
+    uint64_t cstat[16];
+    struct { uint32_t line; uint64_t n; } flush_site[16];
+    // Page-table writes in a line that maps code: [0] all, [1] the entry
+    // itself mapped neither code nor a table, [2] of [0] accessed-bit clears.
+    uint64_t ptstat[4];
+    uint8_t pt_refine;
     struct { uint32_t pfn, n; uint8_t role, whole; } xtop[64];
     X86SMP *smp_ptr;
     uint8_t apic_id;
@@ -5585,7 +5604,8 @@ static bool va_range_sensitive(X86DBT *c, X86Memory *mem, const X86System *s,
     return false;
 }
 
-static inline void flush_slice_caches(X86DBT *c);
+static inline void flush_slice_caches_at(X86DBT *c, unsigned line);
+#define flush_slice_caches(c) flush_slice_caches_at(c,__LINE__)
 
 static bool slice_x87_op(X86System *s, X86Memory *mem, uint64_t va, uint32_t op, X86Step *failure)
 {
@@ -6233,6 +6253,8 @@ X86DBT *x86_dbt_create(void)
     c->smp_order=order_env ? atoi(order_env)!=0 : 1;
     const char *smp_hvf_env=getenv("PT_XNU_SMP_HVF");
     c->smp_hvf=smp_hvf_env ? atoi(smp_hvf_env)!=0 : 0;
+    const char *refine_env=getenv("PT_XNU_PT_REFINE");
+    c->pt_refine=refine_env ? atoi(refine_env)!=0 : 0;
     tlb_init(&c->empty_tlb);
     l1_jc_init(&c->empty_l1);
     l2_jc_init(&c->empty_l2);
@@ -6331,10 +6353,17 @@ void x86_dbt_destroy(X86DBT *c)
     free(c);
 }
 
-static inline void flush_slice_caches(X86DBT *c)
+static inline void flush_slice_caches_at(X86DBT *c, unsigned line)
 {
     for (unsigned i=0;i<CACHE_BANKS;i++) bank_clear(&c->banks[i]);
     clear_roles(c);
+    c->cstat[7]++;
+    for (unsigned i=0;i<16;i++) {
+        if (c->flush_site[i].line && c->flush_site[i].line!=line) continue;
+        c->flush_site[i].line=line;
+        c->flush_site[i].n++;
+        break;
+    }
 #ifdef PT_X86_HVF
     hvf_mark_all_dirty(c->hvf);
 #endif
@@ -6447,6 +6476,26 @@ bool x86_dbt_hvf_smp_stats(const X86DBT *c, uint64_t out[11])
 // per-bank requests, bank flushes at slice entry, mid-slice), then the four
 // pages that caused the most: count<<32 | whole-page<<28 | role<<24... pfn in
 // out[4+2k], count/role/whole in out[5+2k].
+// out[1..3]: hypervisor-path compiles of a stale linked block, a block whose
+// bytes changed, a new address. out[4..6]: shadow slot code cleared for a new
+// slot, a dirty slot, everything. out[7]: whole-cache flushes. out[8..12]:
+// bank flushes from peer or device writes at slice entry, mid-slice, from a
+// local write to code, to a page table mapping code, to a data page table.
+void x86_dbt_compile_stats(const X86DBT *c, uint64_t out[16])
+{
+    for (unsigned k=0;k<16;k++) out[k]=c ? c->cstat[k] : 0;
+    if (c) { out[0]=c->stats.compiled; out[14]=c->ptstat[0]; out[15]=c->ptstat[1]; }
+#ifdef PT_XNU_PROFILE
+    if (c) out[13]=c->stats.compile_ns;
+#endif
+}
+
+// Whole-cache flushes by the source line that asked: out[k] = count<<16 | line.
+void x86_dbt_flush_sites(const X86DBT *c, uint64_t out[16])
+{
+    for (unsigned k=0;k<16;k++) out[k]=c ? (c->flush_site[k].n<<16) | (c->flush_site[k].line&0xffffu) : 0;
+}
+
 void x86_dbt_hvf_limit_hist(const X86DBT *c, uint64_t out[65])
 {
     for (unsigned k=0;k<65;k++) out[k]=0;
@@ -8409,6 +8458,7 @@ static HVFBlock *find_hvf(X86DBT *c, X86HVF *h, HVFSlot *sl, uint32_t pc, X86Mem
     if (h->code_used+MAX_WORDS>HVF_ARENA_WORDS) hvf_flush_arena_now(h);
     unsigned hash=(unsigned)(((uint64_t)pc*UINT64_C(0x9e3779b97f4a7c15))>>48);
     HVFBlock *row=h->blocks[hash], *b=NULL, *empty_way=NULL, *stale_direct=NULL;
+    bool saw_stale=false;
     for (unsigned j=0;j<HVF_WAYS;j++) {
         if (!row[j].heat) { if (!empty_way) empty_way=&row[j]; continue; }
         if (row[j].pc==pc) {
@@ -8421,6 +8471,7 @@ static HVFBlock *find_hvf(X86DBT *c, X86HVF *h, HVFSlot *sl, uint32_t pc, X86Mem
                     if (h->slots[si].valid && h->slots[si].valid_tag==cand->valid_gen) { live_other=true; break; }
                 }
                 if (!live_other && !stale_direct) stale_direct=cand;
+                saw_stale=true;
                 continue;
             }
             if (cand->len>room || (!cand->count && cand->len<15 && cand->len<room) || !matches_hvf(cand,code)) {
@@ -8432,6 +8483,7 @@ static HVFBlock *find_hvf(X86DBT *c, X86HVF *h, HVFSlot *sl, uint32_t pc, X86Mem
             return cand;
         }
     }
+    c->cstat[b ? 2 : saw_stale ? 1 : 3]++;
     if (!b) b=empty_way ? empty_way : (stale_direct ? stale_direct : &row[(pc>>2)&(HVF_WAYS-1)]);
     HVFBlockData *d=b->data;
     *b=(HVFBlock){.pc=pc,.data=d,.heat=3,.len=(uint8_t)(room<15 ? room : 15)};
@@ -8545,7 +8597,7 @@ static unsigned run_blocks_hvf(X86DBT *c, X86Memory *mem, X86System *s, unsigned
     h->last_abort_pc=UINT64_MAX;
     if (h->arena_dirty) hvf_flush_arena_now(h);
     if (h->pt_dirty) hvf_flush_all_pt_now(h);
-    if (h->code_dirty) hvf_flush_all_code_now(h);
+    if (h->code_dirty) { hvf_flush_all_code_now(h); c->cstat[6]++; }
     uint32_t mxcsr_ctl=s->mxcsr&0xffc0u;
     HVFSlot *sl=NULL, *empty=NULL, *oldest=&h->slots[0];
     for (unsigned i=0;i<HVF_SLOTS;i++) {
@@ -8563,11 +8615,12 @@ static unsigned run_blocks_hvf(X86DBT *c, X86Memory *mem, X86System *s, unsigned
         sl->valid=true;
         hvf_slot_clear_pt(h,sl);
         hvf_slot_clear_code(h,sl);
+        c->cstat[4]++;
         sl->cr3=mem->cr3; sl->cr0=s->cr0; sl->cr4=s->cr4;
         sl->efer=s->efer; sl->mxcsr_ctl=mxcsr_ctl;
     } else {
         if (sl->pt_dirty) hvf_slot_clear_pt(h,sl);
-        if (sl->code_dirty) hvf_slot_clear_code(h,sl);
+        if (sl->code_dirty) { hvf_slot_clear_code(h,sl); c->cstat[5]++; }
     }
     sl->lru=++h->slot_clock;
     unsigned si=(unsigned)(sl-h->slots);
@@ -8578,7 +8631,7 @@ static unsigned run_blocks_hvf(X86DBT *c, X86Memory *mem, X86System *s, unsigned
     while (total_ran<limit) {
         if (h->arena_dirty) hvf_flush_arena_now(h);
         if (h->pt_dirty) hvf_flush_all_pt_now(h);
-        if (h->code_dirty) hvf_flush_all_code_now(h);
+        if (h->code_dirty) { hvf_flush_all_code_now(h); c->cstat[6]++; }
         uint32_t pc=(uint32_t)s->frame.rip;
         HVFBlock *b=find_hvf(c,h,sl,pc,mem);
         if (!b || !b->count) {
@@ -9006,6 +9059,7 @@ static unsigned run_blocks(X86DBT *c, X86Memory *mem, X86System *s, unsigned bud
                 unsigned bi=(unsigned)__builtin_ctzll(fmask);
                 fmask&=fmask-1;
                 if (bi<CACHE_BANKS) {
+                    c->cstat[8]++;
 #ifdef PT_X86_HVF
                     if (c->banks[bi].valid) hvf_mark_cr3_dirty(c->hvf,c->banks[bi].cr3,true);
                     else hvf_mark_all_dirty(c->hvf);
@@ -9488,6 +9542,7 @@ exec_block:
                                     unsigned bi=(unsigned)__builtin_ctzll(fmask);
                                     fmask&=fmask-1;
                                     if (bi<CACHE_BANKS) {
+                                        c->cstat[9]++;
 #ifdef PT_X86_HVF
                                         if (c->banks[bi].valid) hvf_mark_cr3_dirty(c->hvf,c->banks[bi].cr3,true);
                                         else hvf_mark_all_dirty(c->hvf);
@@ -9584,6 +9639,7 @@ exec_block:
                         for (unsigned bi=0;bi<CACHE_BANKS;bi++) {
                             if (!(bmask&(UINT64_C(1)<<bi))) continue;
                             CacheBank *cb=&c->banks[bi];
+                            c->cstat[10]++;
 #ifdef PT_X86_HVF
                             if (cb->valid) hvf_mark_cr3_dirty(c->hvf,cb->cr3,true);
                             else hvf_mark_all_dirty(c->hvf);
@@ -9638,6 +9694,19 @@ exec_block:
                         }
                     } else {
                     }
+                    // Translations depend on an entry only when it maps a
+                    // page they were fetched from or a table on the way to
+                    // one. Any other entry sharing the line can change
+                    // without touching them; data translations still go.
+                    if (cmask && (old_pte&1)) {
+                        uint64_t frame=(old_pte&UINT64_C(0x000ffffffffff000))>>12;
+                        bool plain=!(old_pte&0x80u) && frame<c->page_role_cap &&
+                                   !(get_role(c,frame)&(ROLE_CODE|ROLE_PT));
+                        c->ptstat[0]++;
+                        if (plain) c->ptstat[1]++;
+                        if ((old_pte&0x20u) && !(new_pte&0x20u)) c->ptstat[2]++;
+                        if (plain && c->pt_refine) cmask=0;
+                    }
                 }
                 uint64_t bmask=dmask | cmask;
                 if (bmask) {
@@ -9651,6 +9720,7 @@ exec_block:
                         uint64_t bit=UINT64_C(1)<<bi;
                         if (!(bmask&bit)) continue;
                         CacheBank *cb=&c->banks[bi];
+                        c->cstat[(cmask&bit) ? 11 : 12]++;
 #ifdef PT_X86_HVF
                         if (cb->valid) hvf_mark_cr3_dirty(c->hvf,cb->cr3,(cmask&bit)!=0);
                         else hvf_mark_all_dirty(c->hvf);

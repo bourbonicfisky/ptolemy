@@ -4,6 +4,8 @@
 #include "xnu-image.h"
 #include <os/lock.h>
 #include <string.h>
+// Set while a hang is traced: every guest register read (xnu-run.c).
+static void (*xnu_gpu_read_probe)(uint32_t, uint32_t);
 
 // The opt-in primary board gives slot 03.0 the boot display. Otherwise
 // keep the independent firmware display for secondary endpoint tests.
@@ -197,6 +199,7 @@ static inline bool snow_gpu_access(SnowGPU *g, uint64_t pa, unsigned n, uint64_t
         bool kick=store && (a&~3u)==0x714;
         if (kick && !(g->pci[1]&4)) return false;
         if (pt_radeon_mmio(g->card,a,(uint8_t *)v,n,store)) return false;
+        if (xnu_gpu_read_probe && !store) xnu_gpu_read_probe(a,n==4 ? *v : 0);
 #ifdef PT_XNU_PRIMARY
         if (!store && g->blank) {
             if (a==0x7edc) *v|=16;

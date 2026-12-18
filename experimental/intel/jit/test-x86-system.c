@@ -74,6 +74,29 @@ static void operands(void)
     assert(x86_system_step(&mem, &s).status == STEP_UNSUPPORTED);
 }
 
+// POP to memory: the kernel's context restore uses pop 0x40(%rcx).
+static void pop_memory(void)
+{
+    static const uint8_t code[] = { 0x8f,0x41,0x40, 0x8f,0x00, 0x8f,0xc3 }; // pop [rcx+0x40]; pop [rax]; pop rbx
+    setup(code, sizeof(code));
+    pages[9][0] = 0x1122334455667788ull;
+    pages[9][1] = 0x99aabbccddeeff00ull;
+    pages[9][2] = 0x0123456789abcdefull;
+    s.frame.gpr[1] = 0x5000;
+    s.frame.gpr[0] = 0x6000;
+    advance(1);
+    assert(pages[5][8] == 0x1122334455667788ull && s.frame.gpr[4] == 0x9008 && s.frame.rip == 0x4003);
+    pages[3][6] &= ~2ull; // a read-only destination: fault with the stack pointer unchanged
+    X86Step step = x86_system_step(&mem, &s);
+    assert(step.status == STEP_PAGE_FAULT && step.address == 0x6000 && s.frame.gpr[4] == 0x9008 && s.frame.rip == 0x4003);
+    pages[3][6] |= 2;
+    advance(1);
+    assert(pages[6][0] == 0x99aabbccddeeff00ull && s.frame.gpr[4] == 0x9010 && s.frame.rip == 0x4005);
+    step = x86_system_step(&mem, &s);
+    assert(step.status == STEP_UNSUPPORTED ||
+           (step.status == STEP_OK && s.frame.gpr[3] == 0x0123456789abcdefull && s.frame.gpr[4] == 0x9018));
+}
+
 static void gate(unsigned vector)
 {
     s.idt = 0x6000;
@@ -950,6 +973,7 @@ int main(void)
     floating_point();
     transition();
     operands();
+    pop_memory();
     restart();
     narrow_pci();
     timer();

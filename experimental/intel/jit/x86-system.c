@@ -3748,6 +3748,19 @@ static X86Step execute(Decode *d)
         if (!rm.memory) STOP;
         a = address(d, rm);
         return access_op(d, reg, size, &a, true);
+    case 0x8f: {
+        // POP r/m. A memory operand addressed through a SIB byte may use the
+        // stack pointer, which the instruction increments before forming
+        // the address; leave that form to the reference path.
+        if (small || field || (rm.memory && (m & 7) == 4)) STOP;
+        unsigned n = s->code64 ? 8 : 4;
+        uint64_t sp = g[SP];
+        TRY(data(d, narrow(d, sp), n, &a, false));
+        g[SP] = narrow(d, sp + n);
+        X86Step r = access_op(d, rm, n, &a, true);
+        if (r.status) g[SP] = sp;
+        return r;
+    }
     case 0x88: case 0x89: case 0x8a: case 0x8b:
         if (!(op & 1)) size = 1;
         TRY(access_op(d, op & 2 ? rm : reg, size, &a, false));

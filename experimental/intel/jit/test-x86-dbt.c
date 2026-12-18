@@ -2426,6 +2426,30 @@ static void fast_x87_paths(void)
             install(code,sizeof code);
             compare_fast_x87(base,11,true);
         }
+        // 4b. Compares with a quiet NaN (unordered) or an infinity stay in the
+        //     translated block: a game passing a NaN to libm each frame must not
+        //     cost a precise step per compare.
+        {
+            const uint32_t special[]={0x7fffffffu,0x7f800000u};
+            memcpy(mem.ram+0x60b0,special,8);
+            uint8_t code[]={
+                0xd9,0x83,0xb0,0,0,0,  // fld dword [rbx+0xb0]    (NaN)
+                0xdb,0xe8,             // fucomi st(0),st(0)      (unordered -> ZF=PF=CF=1)
+                0xd9,0xe8,             // fld1                    (1.0, NaN)
+                0xdb,0xe9,             // fucomi st(0),st(1)      (unordered)
+                0xdf,0xe9,             // fucomip st(0),st(1)     (unordered, pop)
+                0xdd,0xd8,             // fstp st(0)
+                0xd9,0x83,0xb4,0,0,0,  // fld dword [rbx+0xb4]    (+inf)
+                0xd9,0xe8,             // fld1                    (1.0, inf)
+                0xdb,0xf1,             // fcomi st(0),st(1)       (< -> CF=1)
+                0xd9,0xc9,             // fxch st(1)              (inf, 1.0)
+                0xdb,0xf1,             // fcomi st(0),st(1)       (> -> 0)
+                0xdf,0xf1,             // fcomip st(0),st(1)      (> -> 0, pop)
+                0xdd,0xd8,             // fstp st(0)
+            };
+            install(code,sizeof code);
+            compare_fast_x87(base,13,true);
+        }
         // 5. Fallback safety: TBYTE 80-bit precision preserved, FDIV by 0, FSQRT(-1),
         //    FISTP overflow, FCOMI NaN, non-default FCW, FXSAVE/FXRSTOR!
         {
