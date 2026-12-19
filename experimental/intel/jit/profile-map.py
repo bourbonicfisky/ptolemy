@@ -5,7 +5,8 @@ import csv
 import re
 import sys
 from bisect import bisect_right
-from collections import Counter
+from collections import Counter, namedtuple
+from itertools import groupby
 
 FAMILIES = {
     **{f"{op:02x}": "MOV moffs" for op in range(0xa0, 0xa4)},
@@ -90,6 +91,133 @@ def read_profile(lines, retries_only=False, summary=False):
     return retries if retries_only else counts
 
 
+def av_samples(log):
+    """Lower bounds on intervals with no new Optics frame, including the tail."""
+    keys = "us frames draws sectors disk_us input nonzero rendered missing active".split()
+    pattern = re.compile("halo-av " + " ".join(key + r"=([0-9]+)" for key in keys))
+    work_keys = "us cpu0 cpu1 user0 compat0 compile0_us priming starts latency".split()
+    work_pattern = re.compile("halo-work " + " ".join(key + r"=([0-9]+)" for key in work_keys))
+    pending = None
+    samples = []
+    for line in log:
+        if line.startswith("halo-work "):
+            match = work_pattern.fullmatch(line.strip())
+            if not match or pending is not None:
+                raise ValueError("invalid halo-work sample")
+            pending = dict(zip(work_keys, map(int, match.groups())))
+            continue
+        if not line.startswith("halo-av "):
+            continue
+        match = pattern.fullmatch(line.strip())
+        if not match:
+            raise ValueError("invalid halo-av sample")
+        row = dict(zip(keys, map(int, match.groups())))
+        if pending is not None:
+            if row["us"] != pending["us"]:
+                raise ValueError("mismatched halo-work timestamp")
+            row.update(pending)
+            pending = None
+        if row["active"] > 1 or row["nonzero"] > row["input"]:
+            raise ValueError("invalid USB counters")
+        if samples:
+            prev = samples[-1]
+            if (row.keys() != prev.keys() or
+                    any(row[k] < prev[k] for k in row if k not in ("latency", "active")) or
+                    row["nonzero"] - prev["nonzero"] > row["input"] - prev["input"]):
+                raise ValueError("inconsistent halo-av counters")
+        samples.append(row)
+    if pending is not None or len(samples) < 2:
+        raise ValueError("need PT_XNU_AV_TRACE=1 samples")
+    return samples, keys[2:-1] + (work_keys[1:-1] if "cpu0" in samples[0] else [])
+
+
+def stalled_runs(samples):
+    for _, group in groupby(samples, key=lambda sample: sample["frames"]):
+        run = list(group)
+        if run[-1]["us"] - run[0]["us"] >= 100000:
+            yield run
+
+
+def av_gaps(log):
+    samples, fields = av_samples(log)
+    writer = csv.writer(sys.stdout)
+    writer.writerow(["start_us", "duration_us", "frame", *fields, "active_throughout", "tail"])
+    for run in stalled_runs(samples):
+        start, end = run[0], run[-1]
+        duration = end["us"] - start["us"]
+        writer.writerow([start["us"], duration, start["frames"], *(end[k]-start[k] for k in fields),
+                         min(x["active"] for x in run), int(end is samples[-1])])
+
+
+SceneSample = namedtuple("SceneSample", "us pid mode pc thread sectors gap")
+SCENE_MODES = ("k32", "k64", "u32", "u64")
+
+
+def scene_peers(streams, halo, target):
+    """Match each Halo user sample to a nearby sample on the other CPU."""
+    writer = csv.writer(sys.stdout)
+    writer.writerow(["gap_start_us", "us", "cpu", "thread", "sectors", "peer_delta_us",
+                     "peer_pid", "peer_thread", "peer_mode", "peer_pc"])
+    for cpu, stream in enumerate(streams):
+        peers = streams[1-cpu]
+        times = [p.us for p in peers]
+        for sample in stream:
+            if sample.pid != halo or sample.mode < 2 or sample.pc != target:
+                continue
+            i = bisect_right(times, sample.us)
+            near = min(peers[max(0, i-1):i+1], key=lambda p: abs(p.us-sample.us), default=None)
+            values = [""] * 5
+            if near and abs(near.us-sample.us) <= 1500:
+                values = [near.us-sample.us, near.pid, near.thread, SCENE_MODES[near.mode], hex(near.pc)]
+            writer.writerow([sample.gap, sample.us, cpu, sample.thread, sample.sectors, *values])
+
+
+def scene_pcs(log, target=None):
+    """Compare dispatch-boundary samples inside and outside sampled frame gaps."""
+    samples, _ = av_samples(log)
+    runs = list(stalled_runs(samples))
+    starts = [run[0]["us"] for run in runs]
+    log.seek(0)
+    counts = Counter()
+    streams = [[], []]
+    last = [-1, -1]
+    halo = None
+    for line in log:
+        if line.startswith("Guest process Halo pid="):
+            halo = int(line.split("=")[1])
+        if not line.startswith("scene-pc "):
+            continue
+        match = re.fullmatch(r"scene-pc cpu=([01]) us=(\d+) pid=(\d+) mode=([0-3]) pc=([0-9a-f]{1,16})"
+                             r"(?: thread=([0-9a-f]{1,16}) sectors=(\d+))?", line.strip())
+        if not match:
+            raise ValueError("invalid or truncated scene-pc trace")
+        cpu, us, pid, mode = map(int, match.groups()[:4])
+        if us <= last[cpu]:
+            raise ValueError("scene-pc timestamps must advance per CPU")
+        last[cpu] = us
+        if not samples[0]["us"] <= us <= samples[-1]["us"]:
+            continue
+        i = bisect_right(starts, us)-1
+        period = "outside"
+        if i >= 0 and us <= runs[i][-1]["us"]:
+            period = str(starts[i])
+        pc = int(match[5], 16)
+        if target is None:
+            counts[period, cpu, pid, mode, pc] += 1
+        else:
+            thread = match[6] if match[6] and match[6] != "0" else ""
+            sectors = match[7] if match[7] and int(match[7]) != 2**64-1 else ""
+            streams[cpu].append(SceneSample(us, pid, mode, pc, thread, sectors, period))
+    if not (counts or any(streams)) or not halo:
+        raise ValueError("need Halo PID and PT_XNU_SCENE_PC=1 samples")
+    if target is not None:
+        return scene_peers(streams, halo, target)
+    writer = csv.writer(sys.stdout)
+    writer.writerow(["gap_start_us", "cpu", "pid", "halo", "mode", "pc", "samples"])
+    for (period, cpu, pid, mode, pc), n in counts.most_common():
+        writer.writerow([period, cpu, pid, int(pid == halo), SCENE_MODES[mode], hex(pc), n])
+
+
 def frame_gaps(log):
     """Export the measured interval alongside each gap, longest first."""
     fields = "us sampled_us steps user compat ticks compiled flushes recovery exits commands sectors kicks stage".split()
@@ -130,6 +258,58 @@ def frame_gaps(log):
                             cpu_fields + ["kernel_steps", "compile_percent"])
     writer.writeheader()
     writer.writerows(sorted(rows, key=lambda row: row["us"], reverse=True))
+
+
+def audio_window(log):
+    """Report consumer-side PCM counters only for the fullscreen interval."""
+    fields = ('host_us', 'produced', 'nonzero', 'queued', 'rendered', 'callbacks',
+              'dropped', 'underruns', 'missing')
+    samples = []
+    adjustments = []
+    priming = []
+    complete = False
+    for line in log:
+        if line.startswith('Audio priming '):
+            match = re.fullmatch(r'Audio priming (ready|done) frames=(\d+)', line.strip())
+            if not match or match[1] != ('done' if priming else 'ready'):
+                raise ValueError("invalid audio priming checkpoint")
+            priming.append(int(match[2]))
+        if line.startswith('Audio adjustment '):
+            match = re.fullmatch(r'Audio adjustment (ready|done) expanded=(\d+) compressed=(\d+) buffered=(\d+)', line.strip())
+            if not match or match[1] != ('done' if adjustments else 'ready'):
+                raise ValueError("invalid audio adjustment checkpoint")
+            adjustments.append(tuple(map(int, match.groups()[1:])))
+        if line.startswith('CoreAudio ready ') or line.startswith('CoreAudio done '):
+            phase = line.split()[1]
+            pairs = re.findall(r'(\w+)=(\d+)', line)
+            if tuple(k for k, _ in pairs) != fields or phase != ('done' if samples else 'ready'):
+                raise ValueError("invalid CoreAudio checkpoint")
+            samples.append(dict((k, int(v)) for k, v in pairs))
+        if line.startswith('Halo observation complete,'):
+            if len(samples) != 1 or complete:
+                raise ValueError("unexpected Halo completion")
+            complete = True
+    if len(samples) != 2 or not complete:
+        raise ValueError("need one completed Halo run with PT_XNU_CHECK_COREAUDIO=1")
+    start, end = samples
+    delta = {k: end[k] - start[k] for k in fields if k != 'queued'}
+    if min(delta.values()) < 0 or not all(delta[k] for k in ('host_us', 'callbacks', 'rendered', 'nonzero')):
+        raise ValueError("invalid counters or inactive audio during Halo observation")
+    delta.update(queue_start=start['queued'], queue_end=end['queued'])
+    if priming:
+        if len(priming) != 2 or priming[1] < priming[0]:
+            raise ValueError("invalid audio priming counters")
+        delta['priming'] = priming[1] - priming[0]
+        delta['gap_ms'] = round((delta['priming'] + delta['missing']) * 1000 / 44100, 2)
+    if adjustments:
+        if len(adjustments) != 2 or any(b < a for a, b in zip(adjustments[0][:2], adjustments[1][:2])):
+            raise ValueError("invalid audio adjustment counters")
+        first, last = adjustments
+        delta.update(expanded=last[0]-first[0], compressed=last[1]-first[1],
+                     buffered_start=first[2], buffered_end=last[2])
+    writer = csv.DictWriter(sys.stdout, fieldnames=list(delta))
+    writer.writeheader()
+    writer.writerow(delta)
 
 
 def halo_window(log):
@@ -262,6 +442,14 @@ def main():
                         help="rank only the specified execution mode, across all guest processes")
     parser.add_argument("--frame-gaps", action="store_true",
                         help="export frame stalls and guest activity from PT_XNU_FRAME_PROFILE")
+    parser.add_argument("--av-gaps", action="store_true",
+                        help="compare USB and host audio during sampled frame gaps of at least 100 ms")
+    parser.add_argument("--scene-pcs", action="store_true",
+                        help="rank guest instruction addresses by frame gap, CPU and process")
+    parser.add_argument("--scene-peers", type=lambda pc: int(pc, 16), metavar="HEX_PC",
+                        help="match Halo user PC samples with the nearest peer within 1.5 ms")
+    parser.add_argument("--audio-window", action="store_true",
+                        help="report muted CoreAudio delivery during the Halo timedemo")
     parser.add_argument("--halo-window", action="store_true",
                         help="report frame publications during PT_XNU_HALO_SECONDS, including pauses")
     parser.add_argument("--user-gaps", action="store_true",
@@ -278,7 +466,9 @@ def main():
                         metavar="OPCODE", help="fail on a decode miss for this opcode in any mode (repeatable)")
     args = parser.parse_args()
     summary = args.summary or args.require_full
-    reports = sum(bool(x) for x in (args.halo_window, args.frame_gaps, args.kernel_gaps, args.user_gaps))
+    reports = sum(bool(x) for x in (args.scene_pcs, args.scene_peers is not None, args.av_gaps,
+                                     args.audio_window, args.halo_window, args.frame_gaps,
+                                     args.kernel_gaps, args.user_gaps))
     if reports and (reports > 1 or summary or args.mode or args.retries or args.reject_decode):
         parser.error("each frame report requires a separate invocation")
     if summary and (args.mode or args.retries):
@@ -286,6 +476,12 @@ def main():
     if args.reject_decode and (summary or args.mode or args.retries):
         parser.error("--reject-decode requires the unfiltered opcode ranking")
     with open(args.log, encoding="utf-8", errors="replace") as log:
+        if args.scene_pcs or args.scene_peers is not None:
+            return scene_pcs(log, args.scene_peers)
+        if args.av_gaps:
+            return av_gaps(log)
+        if args.audio_window:
+            return audio_window(log)
         if args.halo_window:
             return halo_window(log)
         if args.user_gaps:

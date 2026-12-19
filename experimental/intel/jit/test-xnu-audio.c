@@ -14,8 +14,135 @@ static void request(unsigned type, unsigned value, unsigned index, unsigned leng
 
 static void put(unsigned at,uint32_t v) { pt_write_le(ram+at,4,v); }
 
+// Simulate a 10 ms output callback while the virtual clock runs at
+// 80%, 100% or 120% speed. The input is a 441 Hz antiphase stereo tone.
+static void drift_test(unsigned packets)
+{
+    pt_pcm_init(&a.pcm,2048);
+    request(9,1,0,0);
+    a.adaptive=true;
+    a.expanded=a.compressed=a.samples=a.buffered=0;
+    request(0x10b,1,1,0);
+    uint8_t buf[180];
+    unsigned n=0,phase=0,played=0;
+    for (unsigned t=0;t<400;t++) {
+        for (unsigned k=0;k<packets;k++) {
+            unsigned frames=44+(++n%10==0);
+            for (unsigned j=0;j<frames;j++) {
+                int sample=((int)(phase++%100)-50)*512;
+                pt_write_le(buf+j*4,2,sample);
+                pt_write_le(buf+j*4+2,2,-sample);
+            }
+            assert(snow_audio_packet(&a,1,PT_USB_OUT,buf,frames*4,n)==(int)frames*4);
+        }
+        float out[882];
+        pt_pcm_render(&a.pcm,out,441);
+        for (unsigned j=0;j<882;j+=2) {
+            assert(out[j]==-out[j+1] && out[j]>=-1 && out[j]<=1);
+            if (atomic_load(&a.pcm.primed))
+                assert(out[j]==((int)(played++%100)-50)/64.f);
+        }
+    }
+    request(0x10b,0,1,0);
+    assert(!a.buffered && a.samples==phase && played>170000);
+    assert(!atomic_load(&a.pcm.dropped) && !atomic_load(&a.pcm.underruns));
+    assert((a.expanded!=0)==(packets<10) && (a.compressed!=0)==(packets>10));
+    assert(a.samples+a.expanded==atomic_load(&a.pcm.frames)+pt_pcm_queued(&a.pcm)+a.compressed);
+}
+
+// Silence during an active refill is distinct from a partial callback
+// and from callbacks while the guest endpoint is stopped.
+static void priming_test(void)
+{
+    float out[16];
+    PtPcm *p=&a.pcm;
+    pt_pcm_init(p,8);
+    pt_pcm_render(p,out,8);
+    assert(!atomic_load(&p->priming_frames));
+    atomic_store(&p->stopped,0);
+    for (int i=0;i<7;i++) assert(pt_pcm_push(p,1,-1));
+    pt_pcm_render(p,out,8);
+    assert(atomic_load(&p->priming_frames)==8 && pt_pcm_queued(p)==7);
+    assert(pt_pcm_push(p,1,-1));
+    pt_pcm_render(p,out,8);
+    assert(atomic_load(&p->frames)==8 && !atomic_load(&p->underruns));
+    assert(pt_pcm_push(p,1,-1));
+    pt_pcm_render(p,out,8);
+    pt_pcm_render(p,out,8);
+    assert(atomic_load(&p->underruns)==1 && atomic_load(&p->missing_frames)==7);
+    assert(atomic_load(&p->priming_frames)==16);
+    atomic_store(&p->stopped,1);
+    pt_pcm_render(p,out,8);
+    assert(atomic_load(&p->priming_frames)==16);
+}
+
+static void refill_test(void)
+{
+    pt_pcm_init(&a.pcm,2048);
+    request(9,1,0,0);
+    a.adaptive=true;
+    a.buffered=a.expanded=a.compressed=0;
+    request(0x10b,1,1,0);
+    float out[1024];
+    // No correction at startup. Three full blocks prime the FIFO.
+    memset(a.block,0,sizeof a.block);
+    for (unsigned i=0;i<3;i++) {
+        a.buffered=SNOW_AUDIO_BLOCK;
+        snow_audio_flush(&a);
+    }
+    assert(!a.expanded && !a.compressed && atomic_load(&a.pcm.latency)==2048);
+    for (unsigned i=0;i<5;i++) pt_pcm_render(&a.pcm,out,512);
+    assert(atomic_load(&a.pcm.underruns)==1 && !atomic_load(&a.pcm.primed));
+    for (unsigned i=0;i<2;i++) {
+        a.buffered=SNOW_AUDIO_BLOCK;
+        snow_audio_flush(&a);
+        pt_pcm_render(&a.pcm,out,512);
+        assert(atomic_load(&a.pcm.primed)==i);
+    }
+    assert(a.expanded && !a.compressed && atomic_load(&a.pcm.priming_frames)==512);
+    request(0x10b,0,1,0);
+    pt_pcm_drain(&a.pcm);
+    request(0x10b,1,1,0);
+    assert(atomic_load(&a.pcm.latency)==2048);
+    uint64_t before=a.expanded;
+    a.buffered=SNOW_AUDIO_BLOCK;
+    snow_audio_flush(&a);
+    assert(a.expanded==before);
+    request(0x10b,0,1,0);
+}
+
+static void restart_test(void)
+{
+    pt_pcm_init(&a.pcm,2048);
+    a.adaptive=true;
+    request(9,1,0,0);
+    float out[2*SNOW_AUDIO_BLOCK];
+    for (unsigned pass=0;pass<3;pass++) {
+        request(0x10b,1,1,0);
+        unsigned blocks=pass==1 ? 2 : 3;
+        assert(atomic_load(&a.pcm.latency)==(pass==1 ? 2*SNOW_AUDIO_BLOCK : 2048));
+        for (unsigned i=0;i<blocks;i++) {
+            for (unsigned j=0;j<SNOW_AUDIO_BLOCK;j++) {
+                a.block[j][0]=0.25f;
+                a.block[j][1]=-0.25f;
+            }
+            a.buffered=SNOW_AUDIO_BLOCK;
+            snow_audio_flush(&a);
+            pt_pcm_render(&a.pcm,out,SNOW_AUDIO_BLOCK);
+            assert(atomic_load(&a.pcm.primed)==(i+1==blocks));
+        }
+        request(0x10b,0,1,0);
+        for (unsigned i=1;i<blocks;i++) pt_pcm_render(&a.pcm,out,SNOW_AUDIO_BLOCK);
+        assert(!pt_pcm_queued(&a.pcm) && out[0]==0.25f && out[1]==-0.25f);
+        pt_pcm_render(&a.pcm,out,SNOW_AUDIO_BLOCK);
+        assert(!atomic_load(&a.pcm.underruns) && !atomic_load(&a.pcm.dropped));
+        if (pass==1) request(9,1,0,0); // USB reconfiguration requires a cold prime.
+    }
+}
+
 int main(void)
 {
+    priming_test();
     PtOhci o;
     pt_pcm_init(&a.pcm,1);
     pt_ohci_init(&o,(PtRam){.bytes=ram,.size=sizeof ram},NULL,NULL,NULL,NULL,NULL);
@@ -74,5 +201,11 @@ int main(void)
     assert(pt_pcm_queued(&a.pcm)==441);
     request(0x10b,0,1,0);
     assert(!a.alt && atomic_load(&a.pcm.stopped));
+    drift_test(8);
+    drift_test(10);
+    drift_test(12);
+    refill_test();
+    restart_test();
+    puts("PASS adaptive stereo playback, clock drift, sample accounting and partial stop");
     puts("PASS USB audio enumeration, split DMA, frame wrap, stereo PCM, bounds and stop");
 }

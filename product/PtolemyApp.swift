@@ -119,6 +119,10 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             m.primary = intel != nil ? "Show Snow Leopard’s Window" : available ? "Start Snow Leopard" : "Choose Disk…"
             m.primaryEnabled = intel != nil || !busy
             m.note = NativeSnow.note
+            #if SNOW_PRIMARY
+            if let intel { m.specs = NativeSnow.specs(for: intel.environment?["PT_XNU_SMP"] == "2" ? 2 : 1) }
+            if available { m.note = "Network " + SnowNetwork.remembered(for: disk).title + " · " + m.note }
+            #endif
         } else if let item = item {
             let minutes = started.map { Int(Date().timeIntervalSince($0) / 60) } ?? 0
             let cpu = cpus.first(where: { $0.id == item.cpu })?.name ?? item.cpu
@@ -171,6 +175,31 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
     /* Menu commands and toolbar items are enabled as the stage's buttons are. */
     private var intel: Process?
     #if SNOW_PRIMARY
+    @objc func setupSnow() { startSnow(snowDisk, setup: true) }
+    @objc func toggleSharing(_ sender: NSMenuItem) {
+        guard intel == nil, !busy else { return }
+        let enabled = !NativeSnow.sharing
+        if enabled {
+            let alert = NSAlert()
+            alert.messageText = "Enable Snow Leopard sharing?"
+            alert.informativeText = """
+            This adds a PTTOOLS volume at startup. Open PTTOOLS in Snow Leopard. For saved sessions, run Login.command once to start sharing at login. Clear.command removes it. Use Start.command for a single session.
+
+            Use the viewer’s Sharing menu to send or receive plain text. Drop files and folders onto the viewer to copy them to the guest Desktop. Any guest app can read items you send.
+            """
+            alert.addButton(withTitle: "Enable")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
+        UserDefaults.standard.set(enabled, forKey: NativeSnow.sharingKey)
+        sender.state = enabled ? .on : .off
+    }
+    @objc func toggleSnowAudio(_ sender: NSMenuItem) {
+        guard intel == nil, !busy else { return }
+        let enabled = !NativeSnow.adaptiveAudio
+        UserDefaults.standard.set(enabled, forKey: NativeSnow.audioKey)
+        sender.state = enabled ? .on : .off
+    }
     @objc func toggleSnowChanges(_ sender: NSMenuItem) {
         guard intel == nil else { return }
         let enabled = !NativeSnow.keepChanges
@@ -194,18 +223,36 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
     #endif
     @objc func openIntel() { startSnow(nil) }
 
-    private func startSnow(_ supplied: URL?) {
+    private func startSnow(_ supplied: URL?, setup: Bool = false, processorOverride: Int? = nil) {
         guard intel == nil, !busy, form == nil else { return }
-        func choose(_ title: String, folder: Bool = false) -> URL? {
-            let panel = NSOpenPanel()
-            panel.message = title
-            panel.canChooseDirectories = folder
-            panel.canChooseFiles = !folder
-            panel.allowsMultipleSelection = false
-            return panel.runModal() == .OK ? panel.url : nil
-        }
-        guard let disk = supplied ?? choose("Choose an installed Snow Leopard disk (.qcow2). \(NativeSnow.note)") else { return }
         do {
+            #if SNOW_PRIMARY
+            var folder = NativeSnow.media
+            var key = NativeSnow.smc
+            var save = NativeSnow.keepChanges
+            var network = SnowNetwork.remembered(for: supplied)
+            var selectedDisk = supplied
+            let ready = NativeSnow.bootFiles(folder).allSatisfy { FileManager.default.isReadableFile(atPath: $0.path) }
+            if setup || supplied == nil || supplied != snowDisk || !NativeSnow.hasSessionChoice || !ready || !NativeSnow.validKey(key) {
+                let panel = SnowSetup(disk: supplied, folder: folder, key: key)
+                guard panel.confirm() else { return }
+                selectedDisk = panel.disk
+                folder = panel.folder
+                key = panel.key
+                save = panel.save
+                network = panel.network
+            }
+            guard let disk = selectedDisk else { return }
+            #else
+            func choose(_ title: String, folder: Bool = false) -> URL? {
+                let panel = NSOpenPanel()
+                panel.message = title
+                panel.canChooseDirectories = folder
+                panel.canChooseFiles = !folder
+                panel.allowsMultipleSelection = false
+                return panel.runModal() == .OK ? panel.url : nil
+            }
+            guard let disk = supplied ?? choose("Choose an installed Snow Leopard disk (.qcow2). \(NativeSnow.note)") else { return }
             try NativeSnow.validate(disk)
             var folder = NativeSnow.media
             if !NativeSnow.bootFiles(folder).allSatisfy({ FileManager.default.isReadableFile(atPath: $0.path) }) {
@@ -217,22 +264,56 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
                 guard let selected = choose("Choose your owner-only AppleSMC file.") else { return }
                 key = selected
             }
-            let child = try NativeSnow.process(disk: disk, folder: folder, key: key)
+            let save = false
+            let network = SnowNetwork.off
+            #endif
+            let child = try NativeSnow.process(disk: disk, folder: folder, key: key, save: save,
+                                               network: network, processorOverride: processorOverride)
+            let logs = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Ptolemy/Snow Leopard")
+            try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let (logURL, log) = try openSessionLog(logs)
+            defer { try? log.close() }
+            child.standardOutput = log
+            child.standardError = log
+            child.standardInput = FileHandle.nullDevice
             child.terminationHandler = { [weak self] task in
                 DispatchQueue.main.async {
                     guard let self, self.intel === task else { return }
                     self.intel = nil
                     self.refresh()
-                    if task.terminationStatus == 73 {
-                        self.show(InstallError("Couldn’t open saved changes. Close any other session and check the original disk and the .ptolemy.sqlite file beside it. To start temporarily, turn off Keep Snow Leopard Changes in the Machine menu."))
-                    } else if task.terminationStatus != 0 {
-                        self.show(InstallError("Native Snow Leopard stopped (status \(task.terminationStatus)). Check the installed disk and matching kernel and extensions."))
+                    let crashed = task.terminationReason == .uncaughtSignal
+                    guard crashed || task.terminationStatus != 0 else { return }
+                    let failure = NSAlert()
+                    failure.messageText = "Snow Leopard stopped"
+                    failure.informativeText = NativeSnow.stopMessage(task.terminationStatus, crashed: crashed)
+                        + (save ? "" : " This temporary session has ended. Its changes were discarded.")
+                    failure.addButton(withTitle: "Close")
+                    failure.addButton(withTitle: "Show Log")
+                    let retry = crashed || ![73, 75, 76, 77].contains(task.terminationStatus)
+                    let recover = NativeSnow.offerSingleCPU(task, code: task.terminationStatus, crashed: crashed)
+                    if recover {
+                        failure.informativeText += " Restarting with one processor applies to this session only."
+                    }
+                    if retry { failure.addButton(withTitle: recover ? "Restart with 1 Processor" : "Restart") }
+                    NSApp.activate(ignoringOtherApps: true)
+                    switch failure.runModal() {
+                    case .alertSecondButtonReturn: NSWorkspace.shared.activateFileViewerSelecting([logURL])
+                    case .alertThirdButtonReturn where retry:
+                        self.startSnow(disk, processorOverride: recover ? 1 : processorOverride)
+                    default: break
                     }
                 }
             }
             try child.run()
             intel = child
             let defaults = UserDefaults.standard
+            #if SNOW_PRIMARY
+            defaults.set(network.rawValue, forKey: SnowNetwork.preferenceKey)
+            defaults.set(save, forKey: NativeSnow.saveKey)
+            NSApp.mainMenu?.item(withTitle: "Machine")?.submenu?.items.first {
+                $0.action == #selector(PtolemyApp.toggleSnowChanges(_:))
+            }?.state = save ? .on : .off
+            #endif
             defaults.set(disk, forKey: NativeSnow.diskKey)
             defaults.set(folder, forKey: "NativeSnowBootFiles")
             defaults.set(key, forKey: "NativeSnowSMC")
@@ -243,7 +324,8 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
     func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
         switch item.action {
         #if SNOW_PRIMARY
-        case #selector(chooseSnowPanel(_:)), #selector(toggleSnowChanges(_:)), #selector(chooseSnowProcessors(_:)):
+        case #selector(setupSnow): return intel == nil && !busy && form == nil
+        case #selector(toggleSnowAudio(_:)), #selector(toggleSharing(_:)), #selector(chooseSnowPanel(_:)), #selector(toggleSnowChanges(_:)), #selector(chooseSnowProcessors(_:)):
             return intel == nil && !busy
         #endif
         case #selector(openIntel): return intel == nil && !busy && form == nil
@@ -254,6 +336,12 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         case #selector(reveal): return selected != nil
         case #selector(machinesFolder): return !busy && running == nil && form == nil
         case #selector(machineCommand(_:)), #selector(insertRecent(_:)):
+            #if SNOW_PRIMARY
+            if let intel, intel.isRunning && (index == urls.count || running == nil) {
+                return item.action == #selector(machineCommand(_:)) &&
+                    NativeSnow.canSend((item as? NSMenuItem)?.representedObject as? String ?? "", to: intel)
+            }
+            #endif
             lock.lock()
             defer { lock.unlock() }
             return process?.isRunning == true
@@ -302,6 +390,9 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
     @objc func primaryAction() {
         if index == urls.count {
             if let child = intel {
+                #if SNOW_PRIMARY
+                sendSnowCommand("show", to: child)
+                #endif
                 NSRunningApplication(processIdentifier: child.processIdentifier)?.activate(options: [.activateAllWindows])
                 return
             }
@@ -327,8 +418,23 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
     /* About Ptolemy, with its puzzle: guest/agent/about.h (Objective-C, shared with the engine and Ptolemy Tools). */
     /* The running machine's commands from this window's Machine menu: a distributed notification for the engine's process
      * (guest_window_macos.m, launcherCommand). Disk images and files are chosen here, on this desktop. */
+    #if SNOW_PRIMARY
+    private func sendSnowCommand(_ name: String, to child: Process) {
+        guard child.isRunning, NativeSnow.canSend(name, to: child),
+              let session = child.environment?["PT_SNOW_WINDOW_ID"] else { return }
+        DistributedNotificationCenter.default().postNotificationName(
+            Notification.Name("org.ptolemy.snow.window"), object: session,
+            userInfo: ["command": name], deliverImmediately: true)
+    }
+    #endif
     @objc func machineCommand(_ sender: NSMenuItem) {
         guard let name = sender.representedObject as? String else { return }
+        #if SNOW_PRIMARY
+        if let intel, index == urls.count || running == nil {
+            sendSnowCommand(name, to: intel)
+            return
+        }
+        #endif
         lock.lock()
         let child = process
         lock.unlock()
@@ -377,12 +483,20 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         lock.lock()
         let live = process?.isRunning == true
         lock.unlock()
-        guard live else { return nil }
+        #if SNOW_PRIMARY
+        let snow = intel?.isRunning == true && (index == urls.count || running == nil)
+        #else
+        let snow = false
+        #endif
+        guard live || snow else { return nil }
         let m = NSMenu()
         for (title, name) in [
             ("Show the Machine", "show"), ("Pause or Resume", "pause"), ("Take Screenshot", "screenshot"),
             ("Mute or Unmute Sound", "mute"), ("Full Screen On or Off", "fullscreen"), ("Shut Down", "shutdown"),
         ] {
+            #if SNOW_PRIMARY
+            if snow, let intel, !NativeSnow.canSend(name, to: intel) { continue }
+            #endif
             let i = NSMenuItem(title: title, action: #selector(machineCommand(_:)), keyEquivalent: "")
             i.target = self
             i.representedObject = name

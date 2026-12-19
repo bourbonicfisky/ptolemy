@@ -24,12 +24,17 @@ typedef struct {
 
 // Load an uncompressed, fixed-address x86_64 kernel into fresh guest RAM.
 // The input buffer must be separate from RAM. No guest code runs here.
-bool xnu_load(const uint8_t *image, size_t length, const uint8_t *drivers,
-              size_t driver_bytes, X86Memory *, X86System *, XnuSymbol *);
+bool xnu_load_root(const uint8_t *image, size_t length, const uint8_t *drivers,
+              size_t driver_bytes, X86Memory *, X86System *, XnuSymbol *, const uint8_t *root_guid);
+static inline bool xnu_load(const uint8_t *image, size_t length, const uint8_t *drivers,
+                            size_t driver_bytes, X86Memory *mem, X86System *cpu, XnuSymbol *symbols)
+{
+    return xnu_load_root(image,length,drivers,driver_bytes,mem,cpu,symbols,NULL);
+}
 
 bool xnu_attach_smc(X86Memory *, X86System *, X86SMC *);
 
 extern unsigned xnu_smp_ncpus;
-#ifdef PT_NATIVE_PROBE
+#if defined(PT_NATIVE_PROBE) || defined(PT_SNOW_BRIDGE)
 extern bool xnu_probe_media;
 #endif

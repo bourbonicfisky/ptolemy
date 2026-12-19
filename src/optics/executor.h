@@ -65,6 +65,8 @@ typedef struct {
 void optics_frontend_set_executor(const OpticsExecutor *);
 const OpticsExecutor *
 optics_metal_executor(void); /* the product Metal executor (installed by its constructor; directed tests) */
+/* Initialize the fixed Metal pipelines at device creation, before guest execution. */
+void *optics_metal_create_prepared(PtRadeon *);
 /* Any thread (GPU completion): post a CPU-owner event so a CP waiting on a fence resumes. No guest interrupt. */
 void optics_frontend_wake(PtRadeon *);
 /* Frontend services for the executor (CPU owner). */

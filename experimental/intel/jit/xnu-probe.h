@@ -6,41 +6,84 @@
 #endif
 
 static bool xnu_check_audio;
-
-// A disposable FAT16 disk on port 1. No host files are writable by the guest.
-// 16,384 sectors, 1 reserved, two 64-sector FATs, 512 directory entries.
-static uint8_t *probe_volume(const char *path)
+#ifdef PT_SNOW_NET
+static bool check_network;
+#endif
+#ifdef PT_SNOW_BRIDGE
+static bool check_sharing;
+static const char sample[]="Ptolemy — café\n第二行\n";
+static const char tree[]="\xff\xff\xff\xff" "Ptolemy test\0" "\003\0\0\0" "child.bin\0a\0b" "\xfe\xff\xff\xff";
+static const char drop[]="Snow sharing test.bin\0\001\0\377";
+static int sharing_tick(void)
 {
-    uint8_t *d=calloc(16384,512);
-    if (!d) return NULL;
-    FILE *file=fopen(path,"rb");
-    if (!file) { free(d); return NULL; }
-    uint32_t size=fread(d+161*512,1,1<<20,file);
-    bool ok=size && !ferror(file) && feof(file);
-    fclose(file);
-    if (!ok) { free(d); return NULL; }
-    static const uint8_t boot[]={
-        0xeb,0x3c,0x90,'P','T','O','L','E','M','Y',' ',
-        0,2,1,1,0,2,0,2,0,64,0xf8,64,0,32,0,64,0,
-        0,0,0,0,0,0,0,0,128,0,41,0x50,0x54,0x47,0x50
-    };
-    memcpy(d,boot,sizeof boot);
-    memcpy(d+43,"PTGPU      FAT16   ",19);
-    d[510]=85; d[511]=170;
-    uint16_t *fat=(uint16_t *)(d+512);
-    fat[0]=0xfff8; fat[1]=0xffff;
-    unsigned clusters=(size+511)/512;
-    for (unsigned i=0;i<clusters;i++) fat[2+i]=i+1==clusters ? 0xffff : 3+i;
-    memcpy(d+65*512,fat,64*512);
-    uint8_t *dir=d+129*512;
-    memcpy(dir,d+43,11);
-    dir[11]=8;
-    memcpy(dir+32,"TEST       ",11);
-    dir[43]=32;
-    dir[58]=2;
-    memcpy(dir+60,&size,4);
-    return d;
+    static int phase;
+    void *bytes; unsigned size;
+    int status=sb_finish(&bytes,&size);
+    if (status<0 && phase==3) {
+        puts("PASS duplicate refused");
+        ++phase;
+        return sb_begin(SB_TREE,tree,sizeof tree-1) ? 0 : 2;
+    }
+    if (status<0 && phase==5) {
+        puts("PASS duplicate folder refused");
+        ++phase;
+        const char path[]="~/Desktop/Snow sharing test.bin";
+        return sb_begin(SB_EXPORT,path,sizeof path-1) ? 0 : 2;
+    }
+    if (status>0 && phase==6) {
+        bool ok=size==4 && !memcmp(bytes,"\0\001\0\377",4);
+        free(bytes);
+        if (!ok) return 2;
+        puts("PASS guest file export exact binary round trip");
+        ++phase;
+        const char path[]="~/Desktop/Ptolemy test";
+        return sb_begin(SB_EXPORT,path,sizeof path-1) ? 0 : 2;
+    }
+    if (status>0 && phase==7) {
+        bool ok=size>23 && !memcmp(bytes,"\1PK\3\4",5) &&
+                memmem(bytes,size,"child.bin",9);
+        free(bytes);
+        if (!ok) return 2;
+        puts("PASS guest folder export ZIP with child.bin");
+        if (!getenv("PT_XNU_CHECK_LARGE_DROP")) return 1;
+        const uint32_t length=40u<<20;
+        const char name[]="Ptolemy large drop.bin";
+        const unsigned total=4+sizeof name+length;
+        uint8_t *packet=malloc(total);
+        if (!packet) return 2;
+        memcpy(packet,&length,4);
+        memcpy(packet+4,name,sizeof name);
+        for (unsigned i=4+sizeof name;i<total;i++) packet[i]=(uint8_t)i;
+        ok=sb_begin(SB_TREE,packet,total);
+        free(packet);
+        ++phase;
+        return ok ? 0 : 2;
+    }
+    if (status<0) { printf("FAIL sharing stage %d\n",phase); return 2; }
+    if (!status) return 0;
+    if (++phase==9) { puts("PASS 40 MiB guest Desktop file created"); return 1; }
+    if (phase==1) {
+        puts(sb_status()==2 ? "PASS guest idle sleep assertion" : "Guest idle sleep assertion unavailable");
+        return sb_begin(SB_GET,NULL,0) ? 0 : 2;
+    }
+    if (phase==2) {
+        bool ok=size==sizeof sample-1 && !memcmp(sample,bytes,size);
+        free(bytes);
+        if (!ok) return 2;
+        puts("PASS guest pasteboard round trip including Unicode and newlines");
+        return sb_begin(SB_FILE,drop,sizeof drop-1) ? 0 : 2;
+    }
+    if (phase==5) {
+        puts("PASS guest folder created");
+        return sb_begin(SB_TREE,tree,sizeof tree-1) ? 0 : 2;
+    }
+    if (phase==3) {
+        puts("PASS guest Desktop file created");
+        return sb_begin(SB_FILE,drop,sizeof drop-1) ? 0 : 2;
+    }
+    return 2;
 }
+#endif
 
 // Drive only the emulated keyboard. Finder Go > Utilities, select Terminal,
 // then launch the disposable guest probe. Space actions by guest time.
@@ -56,7 +99,7 @@ static uint64_t probe_clock(uint64_t guest_ticks)
 }
 
 typedef struct {
-    uint64_t next, poll;
+    uint64_t next, poll, launch_start_ns;
     unsigned at, stage, click, baseline, stable;
     bool shutdown, submitted, halo, timedemo;
     uint32_t pid;
@@ -278,6 +321,19 @@ static int probe_tick(Probe *p,SnowBoard *b,uint64_t guest_ticks,uint8_t *frame,
     // Finder Go > Applications, type-select the installed game, then Open.
     static const char launch[]="A....halo..O";
     unsigned seen=p->halo ? 0 : b->sata.bus.gpu_stage;
+#ifdef PT_SNOW_NET
+    if (check_network) {
+        if (seen&128) { puts("FAIL guest IPv4 address"); return 2; }
+        if (b->net.fixture && (seen&8)) { puts("FAIL guest HTTP fixture"); return 2; }
+        if ((seen&4) && (!b->net.fixture || (seen&16))) {
+            if (b->net.fixture) puts("PASS guest TCP request and exact HTTP response via local fixture");
+            if (!(seen&2) || !b->net.rx || !b->net.tx || b->net.errors) return 2;
+            puts("PASS Snow Leopard USB Ethernet guest IPv4 10.77.0.15 and bidirectional traffic");
+            return 1;
+        }
+        seen=0;
+    }
+#endif
     if (xnu_check_audio) {
         if (seen&128) { puts("FAIL guest afplay"); return 2; }
         if ((seen&2) && !p->stage) {
@@ -307,9 +363,36 @@ static int probe_tick(Probe *p,SnowBoard *b,uint64_t guest_ticks,uint8_t *frame,
         }
     }
     const char *sequence=p->stage==6 ? stop : start;
+#ifdef PT_SNOW_BRIDGE
+    if (check_sharing) {
+        sequence="U..terminalO......open /volumes/pttools/start@command\n";
+        if (p->shutdown && p->submitted) {
+            void *reply; unsigned length;
+            int status=sb_finish(&reply,&length);
+            if (status<0) return 2;
+            if (status>0) puts("Guest accepted shutdown request");
+            return 0; // Only an ACPI S5 exit passes this test.
+        }
+        int done=sharing_tick();
+        if (done==1 && p->shutdown) {
+            p->submitted=sb_begin(SB_SHUTDOWN,NULL,0);
+            return p->submitted ? 0 : 2;
+        }
+        if (done) return done;
+    }
+#endif
     if (p->halo) {
         sequence=launch;
         if (!sequence[p->at]) {
+            // Bound the wait for the process independently of guest idle warp.
+            if (!p->pid && !halo_pid) {
+                uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                if (!p->launch_start_ns) p->launch_start_ns=now;
+                if (now-p->launch_start_ns>=30000000000ull) {
+                    puts("FAIL Halo process did not appear within 30 host seconds of the open command");
+                    return 2;
+                }
+            }
             if (!p->pid && halo_pid) {
                 p->pid=halo_pid;
                 p->deadline=ticks+60000000000ull; // timeout; readiness polling acts sooner
@@ -358,6 +441,7 @@ static int probe_tick(Probe *p,SnowBoard *b,uint64_t guest_ticks,uint8_t *frame,
     if (shift) pt_hid_key(keyboard,225,1);
     unsigned key=c=='/' ? 56 : c=='\n' ? 40 : (command ? c-'A' : c-'a')+4;
     if (c==' ') key=44;
+    if (c=='@') key=55; // literal period, dots in the script are delays
     if (c=='-') key=45;
     if (c=='\'' || c=='"') key=52;
     if (c=='\n' && p->stage==6) p->submitted=true;

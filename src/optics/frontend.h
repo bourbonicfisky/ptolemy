@@ -65,6 +65,8 @@ size_t optics_frontend_scanout(PtRadeon *, uint8_t *out, size_t capacity, uint32
                                uint32_t *bpp, uint32_t *line);
 /* Test hook: 1 when the CP holds no unexecuted packet (none waits on a completion fence) and is not running. */
 int optics_frontend_idle(PtRadeon *);
+/* Advisory only. Never wait behind a packet for an optional display refresh. */
+int optics_frontend_scan_ready(PtRadeon *, int allow_queued);
 /* Another device's DMA to guest RAM [at, at+bytes) passes the GPU's ownership first: 0, EAGAIN (retry later), EIO. */
 int optics_frontend_ram_before(PtRadeon *, uint64_t at, size_t bytes, int write);
 /* Scanout byte lane XOR a CPU would see through aperture 0 (0, 1 or 3): converts native rows to the CPU view. */

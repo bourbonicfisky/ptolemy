@@ -13,6 +13,7 @@ typedef struct {
     float samples[PT_PCM_CAPACITY][2];
     _Atomic uint32_t read, write, latency, primed, stopped; /* stopped: PH halted, running dry is the stream's end */
     _Atomic uint64_t frames, underruns, missing_frames, callbacks, dropped, tails;
+    _Atomic uint64_t priming_frames; /* silent output while an active stream fills the FIFO */
 } PtPcm;
 void pt_pcm_init(PtPcm *, unsigned latency_frames);
 unsigned pt_pcm_queued(PtPcm *);

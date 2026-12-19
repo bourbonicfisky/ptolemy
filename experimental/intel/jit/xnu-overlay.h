@@ -9,7 +9,7 @@ enum { OVERLAY_SEEN_BITS = 21, OVERLAY_SEEN_MASK = (1u << OVERLAY_SEEN_BITS) - 1
 
 typedef struct {
     sqlite3 *db;
-    sqlite3_stmt *get, *put;
+    sqlite3_stmt *get, *put, *range;
     uint64_t *seen;
     bool active;
 } SnowOverlay;
@@ -52,6 +52,7 @@ static bool overlay_close(SnowOverlay *o)
 {
     sqlite3_finalize(o->get);
     sqlite3_finalize(o->put);
+    sqlite3_finalize(o->range);
     // Return to the portable single-file format on an orderly stop.
     // SQLite alone coordinates recovery and removal of journal files.
     bool ok=!o->active || overlay_checkpoint(o);
@@ -99,6 +100,8 @@ static bool overlay_open(SnowOverlay *o,const char *path,int base)
     ok=ok && overlay_sql(o,"COMMIT") &&
         overlay_sql(o,"PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL") &&
         sqlite3_prepare_v2(o->db,"SELECT data FROM pages WHERE id=?",-1,&o->get,NULL)==SQLITE_OK &&
+        sqlite3_prepare_v2(o->db,"SELECT id,data FROM pages WHERE id BETWEEN ? AND ? ORDER BY id",
+                           -1,&o->range,NULL)==SQLITE_OK &&
         sqlite3_prepare_v2(o->db,"INSERT OR REPLACE INTO pages VALUES(?,?)",-1,&o->put,NULL)==SQLITE_OK;
     if (ok) {
         o->seen = calloc(OVERLAY_SEEN_WORDS, sizeof(uint64_t));

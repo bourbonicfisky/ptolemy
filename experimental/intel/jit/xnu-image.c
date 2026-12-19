@@ -4,7 +4,7 @@
 #include <string.h>
 
 unsigned xnu_smp_ncpus = 1;
-#ifdef PT_NATIVE_PROBE
+#if defined(PT_NATIVE_PROBE) || defined(PT_SNOW_BRIDGE)
 bool xnu_probe_media;
 #endif
 
@@ -249,7 +249,7 @@ static uint8_t *node(uint8_t *p, const char *name, unsigned extra, unsigned chil
     return property(p + 8, "name", name, strlen(name) + 1);
 }
 
-static void boot_tables(uint8_t *ram, uint8_t *args, uint32_t archive, uint32_t length, size_t ram_size)
+static void boot_tables(uint8_t *ram, uint8_t *args, uint32_t archive, uint32_t length, size_t ram_size, const uint8_t *root_guid)
 {
     enum { MAP = XNU_ARGS + 4096, TREE = MAP + 4096 };
     // XNU reclaims its first usable region as low memory. Describe
@@ -294,7 +294,24 @@ static void boot_tables(uint8_t *ram, uint8_t *args, uint32_t archive, uint32_t 
     uint8_t *p = node(tree, "ACPI", 2, 2);
     p = property(p, "model", "MacPro3,1", sizeof("MacPro3,1"));
     p = property(p, "compatible", "MacPro3,1\0ACPI", sizeof("MacPro3,1\0ACPI"));
-    p = node(p, "chosen", 1, 1);
+    p = node(p, "chosen", root_guid ? 2 : 1, 1);
+    if (root_guid) {
+        // A second AHCI port can win or lose the enumeration race. XNU
+        // accepts an IOMedia match dictionary from the EFI chosen node.
+        char uuid[37],matching[224];
+        static const char hex[]="0123456789ABCDEF";
+        unsigned n=0;
+        for (unsigned i=0;i<16;i++) {
+            if (i==4 || i==6 || i==8 || i==10) uuid[n++]='-';
+            uuid[n++]=hex[root_guid[i]>>4];
+            uuid[n++]=hex[root_guid[i]&15];
+        }
+        uuid[n]=0;
+        snprintf(matching,sizeof matching,
+            "<dict><key>IOProviderClass</key><string>IOMedia</string>"
+            "<key>IOPropertyMatch</key><dict><key>UUID</key><string>%s</string></dict></dict>",uuid);
+        p=property(p,"root-matching",matching,strlen(matching)+1);
+    }
     p = property(p, "boot-args", args + 4, strlen((char *)args + 4) + 1);
     p = node(p, "memory-map", length != 0, 0);
     if (length) {
@@ -353,9 +370,9 @@ static bool select_slice(const uint8_t **data, size_t *bytes)
     return true;
 }
 
-bool xnu_load(const uint8_t *image, size_t length, const uint8_t *drivers,
+bool xnu_load_root(const uint8_t *image, size_t length, const uint8_t *drivers,
               size_t driver_bytes, X86Memory *mem, X86System *cpu,
-              XnuSymbol *symbols)
+              XnuSymbol *symbols, const uint8_t *root_guid)
 {
     if (!image || !mem || !mem->ram || (mem->size != XNU_RAM && mem->size != XNU_DESKTOP_RAM) || !cpu || length < 8)
         return false;
@@ -440,15 +457,16 @@ bool xnu_load(const uint8_t *image, size_t length, const uint8_t *drivers,
     // Minimal v1 boot_args for a kernel-only handoff.
     put32(args, 0x00010006);
     const char *options = mem->size == XNU_DESKTOP_RAM ? "-v rd=disk0s2" : "-v";
-#ifdef PT_NATIVE_PROBE
-    // The small auxiliary volume enumerates before the system disk.
+#if defined(PT_NATIVE_PROBE) || defined(PT_SNOW_BRIDGE)
+    // Legacy fallback when there is no usable GPT partition identifier.
     if (xnu_probe_media) options="-v rd=disk1s2";
 #endif
+    if (root_guid) options="-v";
     memcpy(args + 4, options, strlen(options)+1);
     put32(args + 0x434, low);
     put32(args + 0x438, high - low);
     if (driver_bytes) memcpy(mem->ram + archive, drivers, driver_bytes);
-    boot_tables(mem->ram, args, archive, driver_bytes, mem->size);
+    boot_tables(mem->ram, args, archive, driver_bytes, mem->size, root_guid);
     mem->cr3 = 0;
     *cpu = (X86System){ .frame = { .rip = entry, .gpr = {XNU_ARGS}, .rflags = 2 },
                         .cr0 = 0x11, .mxcsr = 0x1f80, .dfr = UINT32_MAX, .svr = 0xff };

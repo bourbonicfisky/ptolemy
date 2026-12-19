@@ -4431,6 +4431,17 @@ void optics_frontend_timeline_complete(PtRadeon *d, PtR2TimelineToken t, int suc
     if (d && d->tl)
         (void)pt_r2_timeline_complete(d->tl, t, success);
 }
+/* Only sample readiness. The caller still performs a synchronized scan. */
+int optics_frontend_scan_ready(PtRadeon *d, int allow_queued) {
+    if (!d || !d->cp_async)
+        return d != NULL;
+    if (pthread_mutex_trylock(&d->lock))
+        return 0;
+    int ready = !d->engaged && !d->draw_wait && (allow_queued || !cp_busy(d));
+    pthread_mutex_unlock(&d->lock);
+    return ready;
+}
+
 /* Is the CP idle (no work queued or running)? */
 int optics_frontend_idle(PtRadeon *d) {
     if (!d)

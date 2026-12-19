@@ -9,11 +9,11 @@ typedef struct {
     uint32_t config[64], port[32], ghc, is;
     unsigned probes, accesses, commands, failures;
     uint64_t read_sectors, written_sectors;
-#ifdef PT_NATIVE_PROBE
 #ifdef PT_XNU_PROFILE
-    uint64_t service_ns, write_ns, commit_ns, max_commit_ns;
+    uint64_t service_ns, write_ns, commit_ns, max_commit_ns, max_service_ns;
     unsigned transactions, unchanged;
 #endif
+#if defined(PT_NATIVE_PROBE) || defined(PT_SNOW_BRIDGE)
     uint32_t probe_port[32];
     uint8_t *probe_disk;
 #endif
@@ -25,5 +25,10 @@ typedef struct {
 // An attached disk is read-only with volatile changes unless a separate
 // persistent overlay is opened before the first command.
 bool snow_save_changes(SnowAHCI *,const char *);
+// Only the platform owner may start or reap a write. The worker never
+// accesses guest memory. Keep clock storage alive through detach.
+bool snow_async_enable(SnowAHCI *,X86SMP *);
+void snow_ahci_poll(SnowAHCI *, bool wait);
 bool snow_attach(SnowAHCI *, const char *);
+bool snow_root_guid(SnowAHCI *, uint8_t guid[16]);
 bool snow_detach(SnowAHCI *);

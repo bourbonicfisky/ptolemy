@@ -10,6 +10,10 @@
 #include "xnu-optics.h"
 #endif
 
+#ifdef PT_SNOW_NET
+#include "snow-net.h"
+#endif
+
 // The same controller, HID descriptors and host queues as the PowerPC board.
 // All transfers and interrupt assertions are owned by the CPU thread.
 typedef struct {
@@ -19,6 +23,9 @@ typedef struct {
     SnowGPU gpu;
 #endif
     PtOhci ohci;
+#ifdef PT_SNOW_NET
+    SnowNet net;
+#endif
 #ifdef PT_XNU_AUDIO
     SnowAudio audio;
 #endif
@@ -150,10 +157,16 @@ static inline bool snow_usb_tick(SnowBoard *b, uint64_t ticks)
 
 static inline void snow_usb_destroy(SnowBoard *b)
 {
+#ifdef PT_SNOW_NET
+    snow_net_close(&b->net);
+#endif
 #ifdef PT_XNU_AUDIO
     SnowAudio *a=&b->audio;
     if (a->host) {
         pt_audio_close(a->host);
+        if (a->adaptive)
+            printf("Adaptive audio expanded=%llu compressed=%llu buffered=%u\n",
+                   (unsigned long long)a->expanded,(unsigned long long)a->compressed,a->buffered);
         printf("Host audio rendered=%llu dropped=%llu underruns=%llu\n",
                (unsigned long long)atomic_load(&a->pcm.frames),
                (unsigned long long)atomic_load(&a->pcm.dropped),

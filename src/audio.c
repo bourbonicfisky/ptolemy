@@ -16,6 +16,7 @@ void pt_pcm_init(PtPcm *p, unsigned latency) {
     atomic_init(&p->frames, 0);
     atomic_init(&p->underruns, 0);
     atomic_init(&p->missing_frames, 0);
+    atomic_init(&p->priming_frames, 0);
     atomic_init(&p->callbacks, 0);
     atomic_init(&p->dropped, 0);
     atomic_init(&p->tails, 0);
@@ -46,8 +47,10 @@ void pt_pcm_render(PtPcm *p, float *out, unsigned count) {
              head = atomic_load_explicit(&p->write, memory_order_acquire), available = head - tail;
     int stopped = atomic_load_explicit(&p->stopped, memory_order_acquire);
     if (!atomic_load_explicit(&p->primed, memory_order_relaxed)) {
-        if (available < atomic_load_explicit(&p->latency, memory_order_relaxed) && !stopped)
+        if (available < atomic_load_explicit(&p->latency, memory_order_relaxed) && !stopped) {
+            atomic_fetch_add_explicit(&p->priming_frames, count, memory_order_relaxed);
             return;
+        }
         if (!available)
             return;
         atomic_store_explicit(&p->primed, 1, memory_order_relaxed);

@@ -227,7 +227,7 @@ static int nd_ohci_iso_out(PtOhci *o, uint8_t *ed, uint32_t info, uint32_t at, u
             uint32_t addr = (pos < 4096 ? first : second) + (pos & 4095);
             uint8_t *src = pt_ram_use(o->ram, addr, count, 0, &busy);
             if (!src) return busy ? 0 : nd_ohci_fault(o);
-            memcpy(packet + pos - start, src, count);
+            memcpy(packet + (pos - start), src, count);
             pos += count;
         }
         PtUsbDevice *dev = nd_ohci_device(o, info & 127);

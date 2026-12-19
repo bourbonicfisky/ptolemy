@@ -1357,6 +1357,93 @@ exclusive time spent on a page. The block count measures dispatcher entries
 and omits chained jumps. Use --frame-gaps separately to check actual
 retired user and compatibility-mode steps and total gap duration.
 
+### Checking host audio during Halo
+
+Use the profiled primary diagnostic and the extended demo procedure below.
+Add `PT_XNU_CHECK_COREAUDIO=1` to open the default output AudioUnit and mute
+the guest in this process before starting playback. This leaves system
+volume alone. Ordinary headless runs drain the PCM queue without invoking
+CoreAudio. They can verify guest sample production only.
+
+For a second run from the same starting save, add `PT_XNU_ADAPT_AUDIO=1`
+to test stereo overlap and crossfade in the producer. It buffers up to
+768 frames (17.4 ms at 44.1 kHz). When the queue moves outside its target
+range it repeats or removes a short segment using the same alignment for
+both channels. USB sample counts, device interrupts and the Mac audio
+callback are unchanged. Listen separately before drawing conclusions
+about sound quality.
+
+Run `python3 -B jit/profile-map.py --audio-window "$halo_log"` for each
+log. The report subtracts counters at fullscreen readiness from those
+at the observation end. Counts are stereo frames except for callbacks,
+underrun events and host microseconds.
+
+For scene transitions, add `PT_XNU_AV_TRACE=1` to the profiled timedemo
+with CoreAudio enabled. Run `python3 -B jit/profile-map.py --av-gaps "$halo_log"`.
+The probe samples at least 20 ms apart plus a final sample. Each CSV row
+covers consecutive samples with the same Optics frame number for at least
+100 ms. These durations are lower bounds. A tail may include fullscreen
+exit. Check the complete run separately with `--audio-window`.
+
+`input` counts USB stereo frames before adaptation. A positive count with
+zero `nonzero` means the guest supplied silence. `active_throughout=0`
+means at least one sample saw the USB streaming interface disabled.
+`rendered` counts frames consumed from the host queue and `missing` counts
+underrun frames. Disk sectors count reads. `disk_us` is cumulative service
+time for commands completed in the interval, including asynchronous writes
+that can overlap CPU execution. It does not measure CPU blocking time.
+
+New traces pair each sample with `halo-work`. The CSV reports deltas in
+guest steps for each processor, CPU 0 translated user and compatibility
+steps, CPU 0 compile time, priming frames and USB stream starts. CPU 1
+publishes its step count at slice boundaries. The counters cannot identify
+which guest process ran. Older logs without these records still work.
+
+For guest process attribution, add `PT_XNU_SCENE_PC=1` alongside
+`PT_XNU_AV_TRACE=1` and run `python3 -B jit/profile-map.py --scene-pcs "$halo_log"`.
+Each CPU samples at the first dispatch boundary at least 1 ms after its
+previous sample. The probe uses the same XNU process offsets as the hang
+tracer and records PID, privilege and code width, and guest instruction
+address. PID zero can mean a kernel task or an unavailable process.
+Records are buffered separately and printed after the worker joins.
+The reader rejects truncated traces (150,000 samples per CPU).
+
+Match `gap_start_us` to `start_us` in the frame-gap CSV from `--av-gaps`.
+`outside` covers the remainder of the measured window. Compare shares of
+samples within the same process and mode. The sampling intervals can span
+interrupts, scheduling and idle waits, so counts do not measure exclusive
+CPU time. For a 32-bit application, `halo=1` and `mode=u32` can include
+system libraries executing in the application's address space.
+
+To inspect a recurring user instruction, run
+`python3 -B jit/profile-map.py --scene-peers HEX_PC "$halo_log"`. Replace
+`HEX_PC` with a guest address from the current run. Each row pairs a
+sample at that address with the nearest sample on the other CPU within
+1.5 ms. The signed time difference is peer time minus sample time.
+An empty peer means there was no nearby observation. The guest thread
+address identifies a thread only during its lifetime. The sector count
+covers all reads on the board. It is blank when the device lock was busy.
+Older traces omit both fields. Coincidence does not establish which
+thread produced a particular value or which process issued a disk read.
+
+Adaptive playback starts with three blocks on cold boot. After a stream
+has played without an underrun and the output queue drains during a USB
+pause, the next start needs two blocks (1,536 frames, about 35 ms).
+USB reconfiguration or an underrun in the preceding stream restores cold
+startup behavior. The host callback schedule affects observed latency.
+
+* `produced` and `nonzero` measure the guest USB stream.
+* `rendered` counts PCM frames read by CoreAudio before muting.
+* `dropped` counts failed pushes into the full host queue.
+* `missing` counts the unfilled part of callbacks that ran dry.
+* `priming` counts silent frames while an active stream fills or refills.
+  Stopped streams do not contribute. `gap_ms` converts the sum of
+  `priming` and `missing` to milliseconds at 44.1 kHz. Neither metric
+  detects silence in the guest content. Older logs omit these fields.
+* `expanded` and `compressed` measure intentional timing corrections.
+  Include these when comparing runs. Fewer drops alone cannot establish
+  that the source material was reproduced faithfully.
+
 ### Measuring an extended Halo demo segment
 
 Use the native primary diagnostic built with PT_XNU_PROFILE=1. Start from

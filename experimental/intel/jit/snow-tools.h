@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#pragma once
+// A disposable FAT16 disk on port 1. No host files are writable by the guest.
+// 16,384 sectors, 1 reserved, two 64-sector FATs, 512 directory entries.
+static uint8_t *probe_volume(const char *path,bool tools)
+{
+    uint8_t *d=calloc(16384,512);
+    if (!d) return NULL;
+    FILE *file=fopen(path,"rb");
+    if (!file) { free(d); return NULL; }
+    uint32_t size=fread(d+161*512,1,1<<20,file);
+    bool ok=size && !ferror(file) && feof(file);
+    fclose(file);
+    if (!ok) { free(d); return NULL; }
+    static const uint8_t boot[]={
+        0xeb,0x3c,0x90,'P','T','O','L','E','M','Y',' ',
+        0,2,1,1,0,2,0,2,0,64,0xf8,64,0,32,0,64,0,
+        0,0,0,0,0,0,0,0,128,0,41,0x50,0x54,0x47,0x50
+    };
+    memcpy(d,boot,sizeof boot);
+    memcpy(d+43,"PTGPU      FAT16   ",19);
+    if (tools) memcpy(d+43,"PTTOOLS    ",11);
+    d[510]=85; d[511]=170;
+    uint16_t *fat=(uint16_t *)(d+512);
+    fat[0]=0xfff8; fat[1]=0xffff;
+    unsigned clusters=(size+511)/512;
+    for (unsigned i=0;i<clusters;i++) fat[2+i]=i+1==clusters ? 0xffff : 3+i;
+    uint8_t *dir=d+129*512;
+    memcpy(dir,d+43,11);
+    dir[11]=8;
+    memcpy(dir+32,tools ? "SHARE      " : "TEST       ",11);
+    dir[43]=32;
+    dir[58]=2;
+    memcpy(dir+60,&size,4);
+    if (tools) {
+        // All three names occupy one VFAT entry (13 UTF-16 units).
+        static const char *const scripts[]={
+            "#!/bin/sh\n"
+            "exec \"${0%/*}/SHARE\"\n",
+            "#!/bin/sh\n"
+            "set -eu\n"
+            "umask 077\n"
+            "base=\"$HOME/Library/Application Support/Ptolemy\"\n"
+            "agents=\"$HOME/Library/LaunchAgents\"\n"
+            "plist=\"$agents/org.ptolemy.SnowSharing.plist\"\n"
+            "mkdir -p \"$base\" \"$agents\"\n"
+            "tmp=$(mktemp \"$base/Share.XXXXXX\")\n"
+            "trap 'rm -f \"$tmp\"' EXIT\n"
+            "cp \"${0%/*}/SHARE\" \"$tmp\"\n"
+            "chmod 700 \"$tmp\"\n"
+            "if [ -f \"$plist\" ]; then\n"
+            "    launchctl unload \"$plist\" 2>/dev/null || :\n"
+            "fi\n"
+            "mv -f \"$tmp\" \"$base/SnowSharing\"\n"
+            "cat > \"$plist\" <<'PLIST'\n"
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<plist version=\"1.0\"><dict>\n"
+            "<key>Label</key><string>org.ptolemy.SnowSharing</string>\n"
+            "<key>RunAtLoad</key><true/>\n"
+            "<key>ProgramArguments</key><array>\n"
+            "<string>/bin/sh</string><string>-c</string>\n"
+            "<string>exec \"$HOME/Library/Application Support/Ptolemy/SnowSharing\"</string>\n"
+            "</array></dict></plist>\n"
+            "PLIST\n"
+            "launchctl load \"$plist\"\n"
+            "echo 'Sharing enabled for this user at login. You can close this window.'\n",
+            "#!/bin/sh\n"
+            "set -eu\n"
+            "umask 077\n"
+            "base=\"$HOME/Library/Application Support/Ptolemy\"\n"
+            "agents=\"$HOME/Library/LaunchAgents\"\n"
+            "plist=\"$agents/org.ptolemy.SnowSharing.plist\"\n"
+            "if [ -f \"$plist\" ]; then\n"
+            "    launchctl unload \"$plist\" 2>/dev/null || :\n"
+            "    rm -f \"$plist\"\n"
+            "fi\n"
+            "rm -f \"$base/SnowSharing\"\n"
+            "echo 'Sharing at login removed. Close any Start.command session separately.'\n"
+        };
+        static const char *const names[]={"Start.command","Login.command","Clear.command"};
+        static const char *const aliases[]={"START~1 COM","LOGIN~1 COM","CLEAR~1 COM"};
+        static const uint8_t offsets[]={1,3,5,7,9,14,16,18,20,22,24,28,30};
+        for (unsigned j=0;j<3;j++) {
+            uint8_t *lfn=dir+64+j*64, *entry=lfn+32;
+            memcpy(entry,aliases[j],11);
+            entry[11]=32;
+            lfn[0]=0x41; lfn[11]=15;
+            for (unsigned i=0;i<11;i++)
+                lfn[13]=((lfn[13]>>1)|(lfn[13]<<7))+entry[i];
+            for (unsigned i=0;i<13;i++) lfn[offsets[i]]=names[j][i];
+            uint16_t cluster=2+clusters;
+            uint32_t length=(uint32_t)strlen(scripts[j]);
+            unsigned count=(length+511)/512;
+            for (unsigned i=0;i<count;i++) fat[cluster+i]=i+1==count ? 0xffff : cluster+i+1;
+            memcpy(entry+26,&cluster,2);
+            memcpy(entry+28,&length,4);
+            memcpy(d+(161+clusters)*512,scripts[j],length);
+            clusters+=count;
+        }
+        dir[43]|=2;
+    }
+    memcpy(d+65*512,fat,64*512);
+    return d;
+}

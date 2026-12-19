@@ -1174,9 +1174,13 @@ func mainMenu(target: AnyObject) -> NSMenu {
     }
     let machine = bar.item(withTitle: "Machine")?.submenu
     machine?.insertItem(menu("Snow Leopard Resolution", choices), at: 2)
+    machine?.insertItem(item("Snow Leopard Setup…", #selector(PtolemyApp.setupSnow), to: target), at: 2)
     let save = item("Keep Snow Leopard Changes", #selector(PtolemyApp.toggleSnowChanges(_:)), to: target)
     save.state = NativeSnow.keepChanges ? .on : .off
-    machine?.insertItem(save, at: 3)
+    machine?.insertItem(save, at: 4)
+    let sharing = item("Enable Snow Leopard Sharing Tools", #selector(PtolemyApp.toggleSharing(_:)), to: target)
+    sharing.state = NativeSnow.sharing ? .on : .off
+    machine?.insertItem(sharing, at: 5)
     let cores = [1, 2].map { count -> NSMenuItem in
         let entry = item(count == 1 ? "1 Processor" : "2 Processors (Experimental)",
                          #selector(PtolemyApp.chooseSnowProcessors(_:)), to: target)
@@ -1184,7 +1188,11 @@ func mainMenu(target: AnyObject) -> NSMenu {
         entry.state = NativeSnow.processors == count ? .on : .off
         return entry
     }
-    machine?.insertItem(menu("Snow Leopard Processors", cores), at: 3)
+    machine?.insertItem(menu("Snow Leopard Processors", cores), at: 4)
+    let audio = item("Adaptive Snow Leopard Audio (Experimental)", #selector(PtolemyApp.toggleSnowAudio(_:)), to: target)
+    audio.state = NativeSnow.adaptiveAudio ? .on : .off
+    audio.toolTip = "Adjust playback timing to reduce crackling. May change how music sounds. Applies at next startup."
+    machine?.insertItem(audio, at: 7)
     #endif
     bar.addItem(
         menu(
@@ -1214,6 +1222,23 @@ func mainMenu(target: AnyObject) -> NSMenu {
 // Keep Intel experiments separate from the PowerPC machine library and disks.
 // The external test media live under VM-Tests. No guest binaries or
 // secrets are copied into the application bundle.
+enum SnowNetwork: String, CaseIterable {
+    case off, isolated, nat
+    var title: String {
+        switch self {
+        case .off: return "Off"
+        case .isolated: return "Isolated (DHCP only)"
+        case .nat: return "Shared (NAT)"
+        }
+    }
+    static let preferenceKey = "SnowEthernetMode"
+    static func remembered(for url: URL?) -> SnowNetwork {
+        guard let url, url == NativeSnow.disk,
+              let value = UserDefaults.standard.string(forKey: preferenceKey) else { return .off }
+        return SnowNetwork(rawValue: value) ?? .off
+    }
+}
+
 enum NativeSnow {
     static let diskKey = "NativeSnowDisk"
     #if SNOW_PRIMARY
@@ -1233,6 +1258,15 @@ enum NativeSnow {
         } ?? panels[0]
     }
     static var resolution: String { panel(for: hostScreen(), choice: preference) }
+    static let audioKey = "NativeSnowAdaptiveAudio"
+    static let windowCommands: Set<String> = ["show", "fullscreen", "display", "mute", "screenshot", "pause"]
+    static func canSend(_ command: String, to child: Process) -> Bool {
+        windowCommands.contains(command) || (["files", "export", "shutdown"].contains(command) && child.environment?["PT_SNOW_TOOLS"] != nil)
+    }
+    static var adaptiveAudio: Bool { UserDefaults.standard.bool(forKey: audioKey) }
+    static func audioEnvironment(enabled: Bool, check: Bool) -> [String: String] {
+        enabled && !check ? ["PT_XNU_ADAPT_AUDIO": "1"] : [:]
+    }
     // One processor is the default: it is the fastest and best tested. Two run
     // the guest's second core on its own host thread, with the hypervisor path.
     static let processorsKey = "NativeSnowProcessors"
@@ -1241,17 +1275,25 @@ enum NativeSnow {
     static func processorEnvironment(_ count: Int) -> [String: String] {
         count == 2 ? ["PT_XNU_SMP": "2", "PT_XNU_SMP_HVF": "1"] : [:]
     }
-    static var specs: String {
-        "Radeon X1600 · Metal · \(processors == 2 ? "2 CPUs" : "1 CPU") · 1 GB · "
+    static func activeProcessors(_ selected: Int, network: SnowNetwork) -> Int {
+        // Saved desktops have hit a kernel panic with SMP and USB Ethernet.
+        network == .off ? processors(choice: selected) : 1
+    }
+    static var specs: String { specs(for: activeProcessors(processors, network: SnowNetwork.remembered(for: disk))) }
+    static func specs(for count: Int) -> String {
+        return "Radeon X1600 · Metal · \(count == 2 ? "2 CPUs" : "1 CPU") · 1 GB · "
             + resolution.replacingOccurrences(of: "x", with: " × ")
     }
     #else
     static let specs = "Native ARM64 translation · 1 CPU · 1 GB · 1024 × 768"
     #endif
     static let saveKey = "NativeSnowKeepChanges"
+    static let sharingKey = "SnowSharingTools"
+    static var sharing: Bool { UserDefaults.standard.bool(forKey: sharingKey) }
     static var keepChanges: Bool { UserDefaults.standard.bool(forKey: saveKey) }
     static var note: String {
         #if SNOW_PRIMARY
+        if !hasSessionChoice { return "Choose whether to keep changes when you first start Snow Leopard." }
         if keepChanges {
             return "Changes are saved beside the disk. Shut down from the guest Apple menu before closing."
         }
@@ -1259,23 +1301,49 @@ enum NativeSnow {
         return "Temporary session. Closing the guest window discards changes. Saved overlays are not loaded."
     }
     static let fm = FileManager.default
-    static var root: URL {
-        if let path = ProcessInfo.processInfo.environment["PT_NATIVE_SNOW_ROOT"], !path.isEmpty {
-            return URL(fileURLWithPath: path, isDirectory: true)
-        }
-        // VM-Tests/work/optics/Ptolemy-Native-140.app
-        return Bundle.main.bundleURL.deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent()
+    static var hasSessionChoice: Bool { UserDefaults.standard.object(forKey: saveKey) != nil }
+    // Only the explicit test environment may supply a development disk.
+    static var testRoot: URL? {
+        guard let path = ProcessInfo.processInfo.environment["PT_NATIVE_SNOW_ROOT"], !path.isEmpty else { return nil }
+        return URL(fileURLWithPath: path, isDirectory: true)
     }
 
     static var disk: URL? {
         if let url = UserDefaults.standard.url(forKey: diskKey) { return url }
-        let local = root.appendingPathComponent("targets/Snow-Desktop-02.qcow2")
+        guard let local = testRoot?.appendingPathComponent("targets/Snow-Desktop-02.qcow2") else { return nil }
         return fm.isReadableFile(atPath: local.path) ? local : nil
     }
 
     static var media: URL {
-        UserDefaults.standard.url(forKey: "NativeSnowBootFiles") ?? root.appendingPathComponent("prior-runs")
+        UserDefaults.standard.url(forKey: "NativeSnowBootFiles") ?? testRoot?.appendingPathComponent("prior-runs")
+            ?? fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Ptolemy/Snow Leopard")
+    }
+
+    static func overlay(_ disk: URL) -> URL {
+        disk.resolvingSymlinksInPath().appendingPathExtension("ptolemy.sqlite")
+    }
+
+    static func validateSaveLocation(_ disk: URL) throws {
+        let save = overlay(disk)
+        guard fm.isWritableFile(atPath: save.deletingLastPathComponent().path),
+              !fm.fileExists(atPath: save.path) || fm.isWritableFile(atPath: save.path) else {
+            throw InstallError("Cannot save changes beside this disk. Choose a writable location or a temporary session.")
+        }
+    }
+
+    static func stopMessage(_ code: Int32, crashed: Bool) -> String {
+        if crashed { return "The viewer quit unexpectedly (signal \(code)). Check the session log before restarting." }
+        switch code {
+        case 1: return "Check that the installed disk, mach_kernel and Extensions.mkext are from the same Snow Leopard installation."
+        case 2, 7: return "The virtual processor stopped. Check the session log. If you selected two processors, try one."
+        case 4: return "Snow Leopard reported a kernel panic. Check the session log before restarting."
+        case 73: return "Couldn’t open saved changes. Close any other session and check the original disk and its .ptolemy.sqlite file."
+        case 74: return "Snow Leopard requested unsupported sleep. Unsaved work may be lost. After restarting, set computer sleep to Never in Energy Saver."
+        case 75: return "Couldn’t finish saving changes. Keep the disk and all its .ptolemy.sqlite files together. Check free space and permissions before reopening."
+        case 77: return "Ethernet could not start. Open Snow Leopard Setup and select Off to start without networking."
+        case 76: return "Metal graphics could not start. Check GPU availability and the session log."
+        default: return "The viewer stopped (status \(code)). Check the session log for details."
+        }
     }
 
     static func bootFiles(_ folder: URL) -> [URL] {
@@ -1313,7 +1381,12 @@ enum NativeSnow {
         return SnowMedia.validSMC(key)
     }
 
-    static func process(disk: URL, folder: URL, key: URL, check: Bool = false) throws -> Process {
+    static func offerSingleCPU(_ child: Process, code: Int32, crashed: Bool) -> Bool {
+        child.environment?["PT_XNU_SMP"] == "2" && (crashed || [2, 4, 7].contains(code))
+    }
+
+    static func process(disk: URL, folder: URL, key: URL, check: Bool = false, save: Bool = keepChanges,
+                        network: SnowNetwork = .off, processorOverride: Int? = nil) throws -> Process {
         try validate(disk)
         let files = bootFiles(folder)
         for file in files { try regular(file) }
@@ -1330,10 +1403,21 @@ enum NativeSnow {
                              "TMPDIR": fm.temporaryDirectory.path, "PATH": "/usr/bin:/bin"]
         #if SNOW_PRIMARY
         child.environment?["PT_XNU_PANEL"] = resolution
-        child.environment?.merge(processorEnvironment(processors)) { _, new in new }
-        if !check && keepChanges {
-            child.environment?["PT_XNU_OVERLAY"] = disk.resolvingSymlinksInPath()
-                .appendingPathExtension("ptolemy.sqlite").path
+        if !check { child.environment?["PT_SNOW_WINDOW_ID"] = UUID().uuidString }
+        child.environment?.merge(audioEnvironment(enabled: adaptiveAudio, check: check)) { _, new in new }
+        let count = activeProcessors(processorOverride ?? processors, network: check ? .off : network)
+        child.environment?.merge(processorEnvironment(count)) { _, new in new }
+        if !check && network != .off {
+            child.environment?["PT_SNOW_NET"] = network.rawValue
+        }
+        if sharing, let tool = Bundle.main.url(forResource: "guest-share", withExtension: nil) {
+            child.environment?["PT_SNOW_TOOLS"] = tool.path
+        } else if sharing {
+            throw InstallError("The Snow Leopard sharing helper is missing from this build.")
+        }
+        if !check && save {
+            try validateSaveLocation(disk)
+            child.environment?["PT_XNU_OVERLAY"] = overlay(disk).path
         }
         #endif
         return child
@@ -1382,3 +1466,117 @@ enum SnowMedia {
         return data.count == 64 && data.allSatisfy { (32...126).contains($0) && $0 != 34 && $0 != 92 }
     }
 }
+
+#if SNOW_PRIMARY
+/// Keep edits local until the user starts a session. A file picker never changes the running machine.
+final class SnowSetup: NSObject {
+    var disk: URL?
+    var folder: URL
+    var key: URL
+    private let paths = (0..<3).map { _ in NSTextField(labelWithString: "") }
+    private let ethernet = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let netHint = NSTextField(wrappingLabelWithString: "")
+    var network: SnowNetwork { SnowNetwork.allCases[ethernet.indexOfSelectedItem] }
+    private let mode = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let detail = NSTextField(wrappingLabelWithString: "")
+    private let alert = NSAlert()
+    var save: Bool { mode.indexOfSelectedItem == 1 }
+
+    init(disk: URL?, folder: URL, key: URL) {
+        self.disk = disk
+        self.folder = folder
+        self.key = key
+        super.init()
+        alert.messageText = "Set up Snow Leopard"
+        alert.informativeText = "Choose an installed QCOW2 disk, the folder containing its mach_kernel and Extensions.mkext, and your own AppleSMC file."
+        alert.addButton(withTitle: "Start")
+        alert.addButton(withTitle: "Cancel")
+        var rows = [[NSView]]()
+        for (i, name) in ["Disk", "Boot files", "AppleSMC"].enumerated() {
+            let button = NSButton(title: "Choose…", target: self, action: #selector(pick(_:)))
+            button.tag = i
+            button.setAccessibilityLabel("Choose " + name)
+            paths[i].lineBreakMode = .byTruncatingMiddle
+            paths[i].setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            rows.append([NSTextField(labelWithString: name), paths[i], button])
+        }
+        mode.addItems(withTitles: ["Choose a session…", "Keep changes beside the disk", "Temporary session"])
+        mode.selectItem(at: NativeSnow.hasSessionChoice ? (NativeSnow.keepChanges ? 1 : 2) : 0)
+        mode.target = self
+        mode.action = #selector(update)
+        rows.append([NSTextField(labelWithString: "Session"), mode, NSGridCell.emptyContentView])
+        ethernet.addItems(withTitles: SnowNetwork.allCases.map { $0.title })
+        ethernet.selectItem(withTitle: SnowNetwork.remembered(for: disk).title)
+        ethernet.target = self
+        ethernet.action = #selector(update)
+        rows.append([NSTextField(labelWithString: "Network"), ethernet, NSGridCell.emptyContentView])
+        let grid = NSGridView(views: rows)
+        grid.rowSpacing = 10
+        grid.rowAlignment = .firstBaseline
+        grid.column(at: 1).width = 245
+        detail.textColor = .secondaryLabelColor
+        detail.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        netHint.font = detail.font
+        netHint.widthAnchor.constraint(equalToConstant: 435).isActive = true
+        netHint.heightAnchor.constraint(equalToConstant: 40).isActive = true
+        let stack = NSStackView(views: [grid, netHint, detail])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 12
+        detail.widthAnchor.constraint(equalToConstant: 435).isActive = true
+        detail.heightAnchor.constraint(equalToConstant: 54).isActive = true
+        update()
+        stack.frame.size = stack.fittingSize
+        alert.accessoryView = stack
+    }
+
+    @objc private func pick(_ button: NSButton) {
+        let picker = NSOpenPanel()
+        picker.canChooseDirectories = button.tag == 1
+        picker.canChooseFiles = button.tag != 1
+        picker.message = ["Choose an installed Snow Leopard disk (.qcow2).",
+                          "Choose the folder with mach_kernel and Extensions.mkext.",
+                          "Choose your owner-only 64-byte AppleSMC file."][button.tag]
+        guard picker.runModal() == .OK, let url = picker.url else { return }
+        switch button.tag {
+        case 0:
+            disk = url
+            ethernet.selectItem(withTitle: SnowNetwork.remembered(for: url).title)
+        case 1: folder = url
+        default: key = url
+        }
+        update()
+    }
+
+    @objc private func update() {
+        for (field, path) in zip(paths, [disk, folder, key]) {
+            field.stringValue = path?.path ?? "Choose a disk"
+            field.toolTip = path?.path
+        }
+        alert.buttons[0].isEnabled = false
+        detail.toolTip = nil
+        switch network {
+        case .off: netHint.stringValue = "Snow Leopard will start without an Ethernet adapter."
+        case .isolated: netHint.stringValue = "Private address only. No internet or local network access. Ethernet uses one processor in this preview."
+        case .nat: netHint.stringValue = "Allows outbound connections to the internet and your local network. Ethernet uses one processor in this preview."
+        }
+        do {
+            guard let disk else { throw InstallError("Choose an installed disk to continue.") }
+            try NativeSnow.validate(disk)
+            for file in NativeSnow.bootFiles(folder) { try regular(file) }
+            guard NativeSnow.validKey(key) else { throw InstallError("Choose your own 64-byte AppleSMC file with owner-only permissions.") }
+            guard mode.indexOfSelectedItem > 0 else { throw InstallError("Choose whether to keep changes. Your original disk stays read-only.") }
+            if save {
+                try NativeSnow.validateSaveLocation(disk)
+                detail.stringValue = "Changes are saved in " + NativeSnow.overlay(disk).lastPathComponent + " beside your original disk."
+                detail.toolTip = NativeSnow.overlay(disk).path
+            } else {
+                detail.stringValue = "Starts from the original disk without loading saved changes. All changes in this session will be discarded."
+            }
+            alert.buttons[0].isEnabled = true
+        } catch { detail.stringValue = error.localizedDescription }
+    }
+
+    func confirm() -> Bool { alert.runModal() == .alertFirstButtonReturn }
+}
+#endif

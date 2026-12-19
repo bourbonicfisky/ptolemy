@@ -427,9 +427,29 @@ static void images(void)
     assert(!xnu_load(fat, sizeof(fat)-1, NULL, 0, &m, &s, NULL));
     assert(!xnu_load(image, 320, fat, sizeof(fat), &m, &s, NULL));
     assert(xnu_load(image, 320, NULL, 0, &m, &s, NULL));
+    const uint8_t root_id[]={0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};
+    assert(xnu_load_root(image,320,NULL,0,&m,&s,NULL,root_id));
+    uint32_t tree_at,tree_len;
+    memcpy(&tree_at,m.ram+XNU_ARGS+0x42c,4);
+    memcpy(&tree_len,m.ram+XNU_ARGS+0x430,4);
+    assert(tree_len<4096 && tree_at+tree_len<=m.size);
+    static const char match[]="<string>00010203-0405-0607-0809-0A0B0C0D0E0F</string>";
+    bool found=false;
+    for (unsigned j=0;j+sizeof match<=tree_len;j++)
+        if (!memcmp(m.ram+tree_at+j,match,sizeof match-1)) found=true;
+    assert(found && !strcmp((const char *)m.ram+XNU_ARGS+4,"-v"));
     if (getenv("PT_TEST_DESKTOP")) {
         X86Memory full={.size=XNU_DESKTOP_RAM,.ram=malloc(XNU_DESKTOP_RAM)};
         assert(xnu_load(image,320,NULL,0,&full,&s,NULL));
+        assert(!strcmp((const char *)full.ram+XNU_ARGS+4,"-v rd=disk0s2"));
+#if defined(PT_NATIVE_PROBE) || defined(PT_SNOW_BRIDGE)
+        xnu_probe_media=true;
+        assert(xnu_load(image,320,NULL,0,&full,&s,NULL));
+        assert(!strcmp((const char *)full.ram+XNU_ARGS+4,"-v rd=disk1s2"));
+        assert(xnu_load_root(image,320,NULL,0,&full,&s,NULL,root_id));
+        assert(!strcmp((const char *)full.ram+XNU_ARGS+4,"-v"));
+        xnu_probe_media=false;
+#endif
         uint32_t base;
         memcpy(&base,full.ram+XNU_ARGS+0x414,4);
         assert(base==X86_VIDEO_BASE && full.ram[XNU_ARGS+0x428]==32);
@@ -977,16 +997,112 @@ static void controller(void)
     assert(value==1 && smc.requests==3 && !smc.error && !smc.status);
 }
 
+static void interrupt_hint(void)
+{
+    X86SMP smp;
+    assert(x86_smp_init(&smp,2,4096));
+    X86SMPVCPU *v=&smp.vcpu[1];
+    X86System cpu={.smp=&smp,.apic_id=1,.code64=true,.cr0=0x80000001,.frame={.rflags=514}};
+    // Deterministic interleaving: the sender runs after the recipient's
+    // empty scan but before it clears the stale wake hint.
+    x86_smp_wake(&smp,1);
+    assert(!x86_smp_highest_bit(v->irr));
+    x86_smp_raise_irq(&smp,1,0xde);
+    assert(x86_smp_recheck_irq(v)==0xde && v->pending_any);
+    cpu.tpr=0xd0;
+    assert(x86_block_budget(&cpu,32)==32 && v->pending_any);
+    cpu.tpr=0;
+    assert(!x86_block_budget(&cpu,32));
+    v->irr[0xde>>5]=0;
+    assert(x86_block_budget(&cpu,32)==32 && !v->pending_any);
+    x86_smp_raise_nmi(&smp,1);
+    assert(x86_smp_recheck_irq(v)==2 && v->pending_any);
+    v->nmi_pending=0;
+    v->code_flush_req=1;
+    assert(!x86_smp_recheck_irq(v) && v->pending_any);
+    x86_smp_destroy(&smp);
+    puts("PASS racing IPI, masked vector, NMI and code flush wake hints");
+}
+
+static void clock_conversion(void)
+{
+    const uint64_t frequencies[]={24000000,1000000000,19200000};
+    const uint64_t limit=UINT64_MAX/250;
+    const uint64_t inputs[]={0,1,2,3,23999999,24000000,24000001,
+                             limit-2,limit-1,limit,limit+1,limit+2,UINT64_MAX};
+    for (unsigned i=0;i<sizeof frequencies/sizeof *frequencies;i++) {
+        for (unsigned j=0;j<sizeof inputs/sizeof *inputs;j++) {
+            uint64_t reference=(uint64_t)((__uint128_t)inputs[j]*2000000000ull/frequencies[i]);
+            assert(x86_smp_elapsed_ticks(inputs[j],frequencies[i])==reference);
+        }
+    }
+    puts("PASS SMP counter conversion, rounding and overflow boundaries");
+}
+
+static void idle_deadlines(void)
+{
+    X86SMP smp;
+    assert(x86_smp_init(&smp,2,4096));
+    smp.warp=true;
+    smp.vcpu[1].ap_state=X86_AP_RUNNING;
+    X86SMPVCPU *peer=&smp.vcpu[1];
+    uint64_t now=x86_smp_now_ticks(&smp), near=now+2000000000ull, far=near+20000000000ull;
+    // CPU 0 checks just after CPU 1 announces idle, before CPU 1 tries a warp.
+    x86_smp_publish_wait(peer,near);
+    smp.disk_wait=1;
+    assert(!x86_smp_try_warp(&smp,0,far) && !smp.tsc_offset);
+    smp.disk_wait=0;
+    assert(x86_smp_try_warp(&smp,0,far));
+    assert(x86_smp_now_ticks(&smp)>=near && smp.tsc_offset<=near-now);
+#ifdef PT_XNU_PROFILE
+    assert(smp.max_warp_ticks==smp.tsc_offset);
+#endif
+    x86_smp_end_wait(&smp,peer);
+    assert(!peer->halted && !peer->wait_deadline);
+    assert(!x86_smp_try_warp(&smp,0,far));
+    x86_smp_publish_wait(peer,0);
+    smp.device_next_ticks=near+2000000000ull;
+    assert(x86_smp_try_warp(&smp,0,far));
+    assert(x86_smp_now_ticks(&smp)>=smp.device_next_ticks && smp.tsc_offset<=smp.device_next_ticks-now);
+    x86_smp_end_wait(&smp,peer);
+    x86_smp_destroy(&smp);
+    puts("PASS SMP idle timer publication, wake and USB deadline");
+}
+
 int main(void)
 {
+    clock_conversion();
+    interrupt_hint();
+    idle_deadlines();
     calendar();
     userspace();
     static const uint8_t power[]={0x66,0xef};
     setup(power,sizeof power);
     s.frame.gpr[2]=0x404;
+    s.frame.gpr[0]=0x2c01;
+    uint64_t before=s.frame.rip;
+    X86Step sleep=x86_system_step(&mem,&s);
+    assert(sleep.status==STEP_SLEEP_UNSUPPORTED && sleep.address==0x404 && sleep.error==0x2c01);
+    assert(s.frame.rip==before && s.pm_control==0);
     s.frame.gpr[0]=0x3401;
     advance(1);
     assert(s.pm_control==0x3401);
+    X86SMP power_smp;
+    assert(x86_smp_init(&power_smp,2,sizeof pages));
+    setup(power,sizeof power);
+    s.smp=&power_smp;
+    s.apic_id=1;
+    s.frame.gpr[2]=0x404;
+    s.frame.gpr[0]=0x1401; // S5 type without SLP_EN
+    advance(1);
+    assert(!power_smp.power_off);
+    s.frame.rip=before;
+    s.frame.gpr[0]=0x3401;
+    advance(1);
+    assert(power_smp.pm_control==0x3401 && power_smp.power_off);
+    s.smp=NULL;
+    x86_smp_destroy(&power_smp);
+    puts("PASS platform power off from second CPU");
     short_exchange();
     compatibility();
     mapping_changes();

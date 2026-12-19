@@ -1,5 +1,201 @@
 # Intel Mac experiment
 
+## Native Snow Leopard USB Ethernet preview
+
+With the guest stopped, open **Machine → Snow Leopard Setup…** and choose
+**Network**. The last selection is remembered for the current disk.
+Switching to a new disk starts with networking off.
+
+* **Off** leaves the USB Ethernet device disconnected.
+* **Isolated (DHCP only)** allows DHCP and gateway address resolution only.
+  The guest should receive 10.77.0.15 on its USB Ethernet interface.
+* **Shared (NAT)** permits guest-initiated IPv4 connections including to the
+  local network. Use it only for a guest you intend to bring online. This
+  uses the existing Ptolemy user network backend. There is no port forwarding
+  or automatic web gateway.
+
+With Ethernet off, **Machine → Snow Leopard Processors** defaults to one
+processor. Two processors remain experimental. Both Ethernet modes use one
+processor and preserve the offline preference. After a guest kernel
+panic, virtual CPU stop or viewer crash with two processors, **Restart with
+1 Processor** retries the session without changing the saved CPU preference.
+Changes from a temporary session are lost when it stops.
+
+The native adapter uses the guest's AppleUSBEthernet
+driver on a fifth OHCI port. No PTTOOLS installation is required. If an
+existing installation prompts to add the interface, select USB Ethernet
+in System Preferences → Network, configure IPv4 using DHCP and click Apply.
+
+The native loader reads the HFS+ system partition UUID from GPT entry 2
+using the same disk overlay as the guest. This lets Snow Leopard find the
+system volume even when a tools or test disk changes the disk numbers.
+Images without a usable UUID fall back to the original disk numbering.
+
+For the primary diagnostic build, run these from experimental/intel with
+PT_OSK_FILE set and an installed standalone disk. The tests use disposable
+sessions. The first checks the actual interface address via getifaddrs.
+The second additionally checks a guest TCP request and exact response using
+a one-shot loopback server. The diagnostic routes 192.0.2.1 port 80 to the
+fixture. No public website or DNS server is required.
+
+```sh
+"$out/ptolemy-xnu139" --check-network "$disk" "$kernel" "$mkext" "$out/guest-network"
+python3 -B test-snow-network.py "$out" "$disk" "$kernel" "$mkext"
+```
+
+### Dual-core saved-session regression
+
+Stop the guest cleanly first. To compare offline and isolated Ethernet at
+1920×1080 with sharing enabled, supply the primary app, its matching boot
+files, a closed saved overlay and a new results directory. Set PT_OSK_FILE
+as above. The test deliberately exercises the two-processor configuration
+that the launcher disables with Ethernet.
+
+```sh
+python3 -B test-snow-smp.py "$app" "$disk" "$kernel" "$mkext" "$overlay" "$results" --pairs 3
+```
+
+The harness snapshots the overlay once through a read-only SQLite connection
+and gives each boot a fresh copy. Each pair reverses the previous boot order.
+Per-run logs and results.jsonl record desktop readiness, disk order, USB
+traffic, audio clock warnings and panic addresses. When available, nm looks
+up return addresses in the x86_64 kernel. Addresses in extensions can remain
+unresolved. This checks local USB traffic. Use the HTTP fixture above for
+an end-to-end TCP test.
+
+Use `--single` for the standard one-CPU control, `--isolated-first` to reverse the starting order and `--cold-shaders`
+to force Metal cache misses in each process. Rebuild Optics with
+`sh optics/build.sh /path/to/new/liboptics.a pci` before building the viewer
+to enable dual-core refresh checks. The native asynchronous GPU builds its
+fixed Metal pipelines before the guest starts on both one and two CPUs.
+Guest shaders still compile on demand. On two CPUs, optional display reads
+can wait until a later refresh while compilation is in progress. The
+viewer checks for window closure even on those refreshes. Older archives
+retain blocking refreshes. With profiling enabled, `deferred_scans` counts refresh
+attempts postponed while the GPU was busy. It includes desktop probes.
+
+To compare clock behavior, repeat the command with a fresh output directory
+and `--no-warp`. The harness checks that the guest clock made no idle jumps.
+Build with `PT_XNU_PROFILE=1` to include disk service, SQLite commit and USB
+timing in results.jsonl. Disk times are cumulative host microseconds and
+include commits within write service. The maximum idle jump and USB frame
+lateness are in guest microseconds. A USB backlog means at least one frame
+would remain overdue after servicing 32 frames. These counters measure
+overlapping work and should not be added to the Finder time.
+
+For the experimental storage comparison, repeat the paired test in a new
+directory with `--async-commit`. Only desktop checks with a saved overlay
+and the SMP platform can opt in. Snapshot save and restore are excluded.
+The worker commits one transaction at a time. The controller holds the
+command open and suppresses idle clock jumps until it observes the commit
+result. Normal app launches continue to use synchronous writes. Compare
+Finder time, USB backlogs and audio warnings alongside commit time.
+`max_service_wait_us` measures host time waiting for the platform lock.
+
+## Snow Leopard audio preview
+
+With the VM stopped, use **Machine → Adaptive Snow Leopard Audio
+(Experimental)** to try the stereo timing correction at the next boot.
+The setting defaults to off and applies to Snow Leopard machines in this
+launcher. It can reduce queue overflow at the cost of extra buffering
+and short crossfades. After the first underrun in a stream, it refills
+from two blocks instead of three and starts correcting low queue levels
+earlier. Each new stream restores the startup threshold. Compare music
+and speech with it on and off.
+
+Run `PT_AUDIO_SANITIZE=1 sh test-native-audio.sh` to check split USB
+packets, drift and PCM output under AddressSanitizer and UBSan.
+See [host audio checks](NATIVE-OPTICS.md#checking-host-audio-during-halo)
+for the muted Halo diagnostic.
+
+## Native Snow Leopard sharing preview
+
+Build the primary viewer with `PT_XNU_PRIMARY=1` and `PT_XNU_OPTICS` set
+to the Optics static library. The app bundles the 10.6 helper as a resource.
+Sharing is off by default. **Machine → Pause** stops guest execution,
+releases pressed inputs and silences playback. **Resume** restores the
+previous sound setting. Finish any transfer before pausing. The launcher
+and Dock also offer **Pause or Resume**.
+
+The viewer’s **View** menu provides **Fit**, **Integer Scale** and
+**Stretch**. Integer Scale uses whole physical pixels on Retina displays
+and falls back to Fit when the frame is larger than the available pixels.
+These choices change presentation only. Use Control-Command-F for full
+screen and Control-Command-S to save the guest framebuffer as PNG.
+**View → Sound** offers mute and 25%, 50%, 75% or 100% volume.
+**Move to Other Display** works in windowed mode.
+
+For games, use **View → Capture Mouse** (Control-Command-G) to send
+relative motion to the USB mouse. Press Control-Option to release it.
+Pausing or switching away also releases capture. Desktop pointing uses
+the absolute USB tablet by default.
+
+1. With the guest stopped, select **Machine → Enable Snow Leopard Sharing Tools**.
+2. Start Snow Leopard and open **PTTOOLS** in Finder. Choose one option.
+   * **Login.command** installs the helper for the current guest user, starts
+     it immediately and starts it at future logins. Use a saved session for
+     this to persist. Run it again to upgrade the installed helper.
+   * **Start.command** runs it for this session. Leave Terminal open.
+     Control-C stops it. Stop it before switching to automatic sharing.
+   * **Clear.command** unloads and removes the login helper. It leaves any
+     files you have transferred on the Desktop.
+3. Wait for **Sharing ready**. In the viewer’s **Sharing** menu, send Mac
+   clipboard text or copy the guest clipboard to the Mac. Paste normally
+   in the destination app. Each action transfers plain UTF-8 text up to
+   1 MiB. Clipboard transfers always require a host action. Any guest
+   process can access data you send.
+4. Drop files and folders from Finder onto the viewer, or use **Send Files
+   to the Machine…** from the viewer's **Sharing** menu or the launcher's
+   **Machine** menu. Choose files in the viewer's sheet. A single item
+   keeps its name on the guest Desktop. Multiple selections arrive in a
+   new Ptolemy Drop folder. The 128 MiB total includes names and record
+   headers. The maximum is 4,096 entries including the top folder, with
+   32 levels below the root. Hidden children are skipped. Duplicate
+   destinations, hidden selections, names with colons, symbolic links and
+   .app bundles are unsupported. Only the data fork and name transfer.
+   A dropped disk image arrives as a file and does not mount.
+
+5. To copy out, choose **Sharing → Get Files from the Machine…**.
+   Enter the guest path, for example `~/Desktop/Notes.txt`, then choose
+   a destination folder on the Mac. Files are copied as data forks.
+   Folders arrive as ZIP archives, including their contents. Keep the file
+   or resulting archive under 128 MiB. Existing files are never replaced.
+
+With the current helper running, choose **Machine → Shut Down…** to
+ask Snow Leopard to quit applications and power off. Save documents when
+prompted. A paused guest resumes to handle the request. If you cancel
+logout after starting the helper in Terminal, run **Start.command** again.
+If the helper is absent or outdated, use the guest Apple menu to shut down.
+The viewer close button still offers forced power-off or discarding the
+temporary session. Prefer one processor while testing shutdown. A dual
+processor test hit an intermittent guest TLB timeout during logout.
+
+The login helper uses the guest's ~/Library/LaunchAgents/org.ptolemy.SnowSharing.plist
+and ~/Library/Application Support/Ptolemy/SnowSharing. Disabling sharing
+in the host menu makes the helper exit on the next boot. To uninstall it,
+run Clear.command in the guest before disabling sharing.
+
+PTTOOLS is a disposable in-memory SATA volume for the helper. Transfers
+use a separate, bounded register channel. They do not mount additional
+volumes or require networking. The helper requests a guest idle-sleep
+assertion for its lifetime. Manual sleep and resume remain unsupported.
+Temporary sessions lose transferred files on shutdown.
+
+Run `sh test-jit.sh` for transfer protocol checks. For a primary diagnostic
+build and an installed standalone disk, the following test uses a volatile
+session, opens Start.command via LaunchServices, checks a Unicode clipboard
+round trip, creates a Desktop file and folder, checks duplicate refusal,
+and exports the file and a ZIP of the folder. Set
+`PT_XNU_CHECK_LARGE_DROP=1` to also transfer a 40 MiB file. Supply
+the same PT_OSK_FILE used for desktop checks. Set
+`PT_XNU_CHECK_SHUTDOWN=1` to require the machine to reach ACPI S5 after
+the sharing tests. The check refuses saved
+overlays.
+
+```sh
+"$out/ptolemy-xnu139" --check-sharing "$disk" "$kernel" "$mkext" "$out/guest-share"
+```
+
 ## Native 144 accelerated 1080p and saved sessions
 
 Open [Ptolemy Native 144](../../../VM-Tests/work/optics/Ptolemy-Native-144.app)

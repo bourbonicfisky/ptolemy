@@ -3305,6 +3305,18 @@ void x_status(void *o, PtRadeon *, OpticsStatus *s) {
         }
 }
 }
+void *optics_metal_create_prepared(PtRadeon *d) {
+    Exec *x = (Exec *)x_create(d);
+    @autoreleasepool {
+        NSError *error = nil;
+        if (!x->ensure(&error)) {
+            NSLog(@"optics-frontend: early Metal setup failed, retrying on first draw: %@", error);
+            x_destroy(x, d);
+            return x_create(d);
+        }
+    }
+    return x;
+}
 static int x_compiling(void *o) {
     Exec *x = (Exec *)o;
     return x && x->renderer && [x->renderer librariesCompiling];

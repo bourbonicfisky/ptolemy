@@ -21,6 +21,7 @@ typedef struct {
     bool asserted, async_cp;
 #ifdef PT_XNU_PRIMARY
     bool enabled, blank, mask;
+    unsigned deferred_scans, scan_retries;
     uint32_t scan_width, scan_height, scan_pitch;
 #endif
     unsigned probes, registers, pixels, kicks, errors;
@@ -247,6 +248,26 @@ static inline void snow_cursor(SnowGPU *g,uint8_t *frame,uint32_t base)
             dst[c]=blended>255 ? 255 : blended;
         }
     }
+}
+
+// Older prebuilt Optics archives only have the blocking scan path.
+extern int optics_frontend_scan_ready(PtRadeon *, int) __attribute__((weak_import));
+static inline bool snow_refresh_ready(SnowGPU *g)
+{
+    // Keep the last complete frame during shader compilation. After three
+    // missed refreshes allow a normal drain on a continuously active ring.
+    if (g->async_cp && optics_frontend_scan_ready &&
+        !optics_frontend_scan_ready(g->card,g->scan_retries>=3)) {
+        g->deferred_scans++;
+        // Shader waits do not count toward the active-ring fallback.
+        // Otherwise the next queued draw could immediately block on a
+        // second cold shader while the platform lock is still held.
+        if (!optics_frontend_scan_ready(g->card,1)) g->scan_retries=0;
+        else if (g->scan_retries<3) g->scan_retries++;
+        return false;
+    }
+    g->scan_retries=0;
+    return true;
 }
 
 static inline bool snow_scan(SnowGPU *g,uint8_t *frame)

@@ -3117,12 +3117,22 @@ bool x86_block_fx(X86System *s, X86Memory *mem, uint64_t va, unsigned field, X86
     return !failure->status;
 }
 
+#ifdef PT_SNOW_BRIDGE
+#include "snow-bridge.h"
+#endif
 void x86_block_cpuid(X86System *s)
 {
     uint64_t *g=s->frame.gpr;
 #ifdef PT_NATIVE_PROBE
     if (s->bus && user_mode(s) && g[AX]==0x50544750 && g[CX]>=1 && g[CX]<=8)
         s->bus->gpu_stage |= 1u << g[CX];
+#endif
+#ifdef PT_SNOW_BRIDGE
+    if ((uint32_t)g[AX]-SB_MAGIC<=SB_FAIL && user_mode(s)) {
+        SBRegs r=sb_call((SBRegs){g[AX],g[BX],g[CX],g[DX]});
+        g[AX]=r.a; g[BX]=r.b; g[CX]=r.c; g[DX]=r.d;
+        return;
+    }
 #endif
     cpuid(s, g);
 }
@@ -3165,12 +3175,18 @@ static X86Step port_transfer(Decode *d,uint64_t a,unsigned bytes,bool out)
         else if (out) {
             *pm_control = b;
             s->pm_control = b;
+            if (p && (b & 0x3c00)==0x3400)
+                __atomic_store_n(&p->power_off,1u,__ATOMIC_RELEASE);
         } else b = *pm_control | 1; // SCI enabled
     } else if (a == 0x408 && bytes == 4 && !out) {
         // ACPI 24-bit timer, 3.579545 MHz from the virtual 2 GHz TSC.
         b = ((__uint128_t)now * 3579545 / 2000000000) & 0xffffff;
     } else bad = true;
     if (p) os_unfair_lock_unlock(&p->platform_lock);
+    // Only S5 is advertised. Keep a rejected sleep request distinct from
+    // an unknown instruction and preserve the exact port and control word.
+    if (bad && a == 0x404 && out && bytes == 2)
+        return (X86Step){STEP_SLEEP_UNSUPPORTED, a, (unsigned)b};
     if (bad) STOP;
     if (out) return OK;
     return access_op(d, (Operand){0}, bytes, &b, true);
@@ -4160,9 +4176,8 @@ static unsigned smp_deliverable_vector(const X86System *next)
     if (next->shadow || !(next->frame.rflags & 512)) return 0;
     unsigned vec = x86_smp_highest_bit(v->irr);
     if (vec < 16) {
-        if (!__atomic_load_n(&v->code_flush_req, __ATOMIC_ACQUIRE))
-            __atomic_store_n(&v->pending_any, 0u, __ATOMIC_RELEASE);
-        return 0;
+        vec = x86_smp_recheck_irq(v);
+        if (vec < 16) return vec == 2 ? 2 : 0;
     }
     unsigned isr = x86_smp_highest_bit(next->lapic_isr);
     if ((vec >> 4) > ((next->tpr >> 4) & 15) && (vec >> 4) > (isr >> 4))

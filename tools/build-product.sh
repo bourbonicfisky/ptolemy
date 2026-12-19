@@ -21,6 +21,9 @@ if [ -n "${PT_PRODUCT_BUNDLE_ID:-}" ]; then
     plutil -replace CFBundleIdentifier -string "$PT_PRODUCT_BUNDLE_ID" build/Ptolemy.app/Contents/Info.plist
 fi
 sh experimental/intel/build-native-snow.sh --product build/Ptolemy.app/Contents/MacOS
+if [ "${PT_XNU_PRIMARY:-0}" = 1 ]; then
+    mv build/Ptolemy.app/Contents/MacOS/guest-share build/Ptolemy.app/Contents/Resources/guest-share
+fi
 # The build's label in the launcher's title ("dev8", "rc1"), when given.
 if [ -n "${PT_PRODUCT_LABEL:-}" ]; then plutil -replace PtolemyBuildLabel -string "$PT_PRODUCT_LABEL" build/Ptolemy.app/Contents/Info.plist; fi
 icons=assets   # the icon and launcher art: assets/ in the repository

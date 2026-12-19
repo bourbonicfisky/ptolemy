@@ -13,6 +13,8 @@
 #include "xnu-observe.h"
 #ifdef PT_XNU_WINDOW
 #include "xnu-window.h"
+#include "snow-pause.h"
+void pt_xnu_pause(bool pause) { snow_pause_set(pause); }
 #endif
 #include "xnu-usb.h"
 #include "xnu-snapshot.h"
@@ -21,8 +23,17 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(PT_NATIVE_PROBE) || defined(PT_SNOW_BRIDGE)
+#include "snow-tools.h"
+#endif
+#ifdef PT_SNOW_BRIDGE
+#include "snow-bridge.h"
+#endif
 #ifdef PT_NATIVE_PROBE
 #include "xnu-probe.h"
+#ifndef PT_SNOW_BRIDGE
+#define check_sharing false
+#endif
 #endif
 
 enum { PANIC, OUTPUT, BOOTSTRAP, SCHED, LAPIC, CONTEXT, ARCHIVE, KEXT_START, TRAP, VM_FAULT, TIMER, MOUNT, INIT, SYSCALL, SPAWN, EXEC, ALLPROC, PROC_NAME, PROC_PID };
@@ -385,6 +396,73 @@ static void xnu_hang_shot(const X86Memory *mem)
 #endif
 }
 
+static HangSlot xnu_location(X86Memory *mem, const X86System *s, uint64_t *thread_id)
+{
+    bool user = (s->segment[1] & 3) == 3;
+    uint64_t base = user ? s->kernel_gs_base : s->gs_base, thread = 0, task = 0, proc = 0;
+    HangSlot k = { .rip = s->frame.rip, .mode = (uint8_t)(s->code64 + 2 * user) };
+    if (base >= XNU_BASE && x86_peek(mem, base + 8, &thread, 8, false) && thread >= XNU_BASE &&
+        x86_peek(mem, thread + 0x3d0, &task, 8, false) && task >= XNU_BASE &&
+        x86_peek(mem, task + 0x2c0, &proc, 8, false) && proc >= XNU_BASE) {
+        if (thread_id) *thread_id=thread;
+        else x86_peek(mem, proc + 0x2bc, k.name, 16, false);
+        x86_peek(mem, proc + 0x10, &k.pid, 4, false);
+    }
+    return k;
+}
+
+#if defined(PT_XNU_PROFILE) && defined(PT_NATIVE_PROBE) && defined(PT_XNU_AUDIO)
+// One producer per CPU. Publish only the window epoch, then drain samples
+// after joining the AP. No file I/O or cross-CPU register inspection here.
+typedef struct {
+    uint64_t us, pc, thread, sectors;
+    uint32_t pid;
+    uint8_t mode;
+} ScenePC;
+enum { SCENE_LIMIT=150000 };
+static struct {
+    ScenePC *samples;
+    unsigned count;
+    uint64_t next;
+} scene_cpu[2];
+static _Atomic uint64_t scene_epoch;
+
+static inline void scene_sample(unsigned cpu, X86Memory *mem, const X86System *s)
+{
+    if (!scene_cpu[cpu].samples || scene_cpu[cpu].count==SCENE_LIMIT) return;
+    uint64_t epoch=atomic_load_explicit(&scene_epoch,memory_order_relaxed);
+    if (!epoch) return;
+    uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (now<scene_cpu[cpu].next || now<epoch) return;
+    scene_cpu[cpu].next=now+1000000;
+    uint64_t thread=0, sectors=UINT64_MAX;
+    HangSlot loc=xnu_location(mem,s,&thread);
+    // Never wait behind a disk operation to measure its progress.
+    if (s->bus && (!s->smp || os_unfair_lock_trylock(&s->smp->platform_lock))) {
+        sectors=((SnowAHCI *)s->bus)->read_sectors;
+        if (s->smp) os_unfair_lock_unlock(&s->smp->platform_lock);
+    }
+    scene_cpu[cpu].samples[scene_cpu[cpu].count++]=(ScenePC){
+        (now-epoch)/1000,loc.rip,thread,sectors,loc.pid,loc.mode};
+}
+
+static void scene_finish(void)
+{
+    for (unsigned cpu=0;cpu<2;cpu++) {
+        for (unsigned i=0;i<scene_cpu[cpu].count;i++) {
+            ScenePC p=scene_cpu[cpu].samples[i];
+            printf("scene-pc cpu=%u us=%" PRIu64 " pid=%u mode=%u pc=%" PRIx64
+                   " thread=%" PRIx64 " sectors=%" PRIu64 "\n",
+                   cpu,p.us,p.pid,p.mode,p.pc,p.thread,p.sectors);
+        }
+        if (scene_cpu[cpu].count==SCENE_LIMIT) printf("scene-pc truncated cpu=%u\n",cpu);
+        free(scene_cpu[cpu].samples);
+    }
+}
+#else
+#define scene_sample(cpu,mem,s) ((void)0)
+#endif
+
 static void xnu_hang_sample(unsigned cpu, X86Memory *mem, const X86System *s)
 {
     HangTrace *t = &xnu_hang[cpu & 1];
@@ -408,14 +486,7 @@ static void xnu_hang_sample(unsigned cpu, X86Memory *mem, const X86System *s)
         if (!cpu) xnu_hang_gpu("at start");
     }
     bool user = (s->segment[1] & 3) == 3;
-    uint64_t base = user ? s->kernel_gs_base : s->gs_base, thread = 0, task = 0, proc = 0;
-    HangSlot k = { .rip = s->frame.rip, .mode = (uint8_t)(s->code64 + 2 * user) };
-    if (base >= XNU_BASE && x86_peek(mem, base + 8, &thread, 8, false) && thread >= XNU_BASE &&
-        x86_peek(mem, thread + 0x3d0, &task, 8, false) && task >= XNU_BASE &&
-        x86_peek(mem, task + 0x2c0, &proc, 8, false) && proc >= XNU_BASE) {
-        x86_peek(mem, proc + 0x2bc, k.name, 16, false);
-        x86_peek(mem, proc + 0x10, &k.pid, 4, false);
-    }
+    HangSlot k=xnu_location(mem,s,NULL);
     t->samples++;
     // A driver loop: keep the last registers seen in loaded-extension code.
     if (!user && k.rip >= UINT64_C(0xffffff7f80000000) && k.rip < XNU_BASE) {
@@ -554,16 +625,77 @@ static inline void smp_service_devices(X86SMP *smp, SnowBoard *board)
     uint64_t now = x86_smp_now_ticks(smp);
     uint64_t prev = __atomic_load_n(&smp->last_service_ticks, __ATOMIC_RELAXED);
     if (now < prev + 1000000ull) return; // service Optics/VBLANK/OHCI every 0.5 ms
-    if (!__atomic_compare_exchange_n(&smp->last_service_ticks, &prev, now,
-                                     false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-        return;
+#ifdef PT_XNU_PROFILE
+    uint64_t wait_start=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#endif
     os_unfair_lock_lock(&smp->platform_lock);
+    // A synchronous disk commit can hold this lock across many USB frames.
+    // Sample again after acquiring it, even if no peer serviced the devices.
+    // Use the time of service for both VBLANK and the OHCI catch-up loop.
+    uint64_t acquired=x86_smp_now_ticks(smp);
+#ifdef PT_XNU_PROFILE
+    uint64_t waited=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-wait_start;
+    if (waited>smp->max_service_wait) smp->max_service_wait=waited;
+#endif
+    now=acquired;
+    prev = __atomic_load_n(&smp->last_service_ticks, __ATOMIC_RELAXED);
+    if (now < prev + 1000000ull) {
+        os_unfair_lock_unlock(&smp->platform_lock);
+        return;
+    }
+    __atomic_store_n(&smp->last_service_ticks, now, __ATOMIC_RELAXED);
+#ifdef PT_XNU_PROFILE
+    if (pt_ohci_needs_clock(&board->ohci) && now>board->next_frame) {
+        uint64_t late=now-board->next_frame;
+        if (late>smp->max_usb_late) smp->max_usb_late=late;
+        if (late>=UINT64_C(64000000)) smp->usb_backlogs++;
+    }
+#endif
+    snow_ahci_poll(&board->sata,false);
     snow_usb_tick(board, now);
     // Bound idle warps so USB frames and isochronous audio are not skipped.
     __atomic_store_n(&smp->device_next_ticks,
                      pt_ohci_needs_clock(&board->ohci) ? board->next_frame : 0, __ATOMIC_RELEASE);
     os_unfair_lock_unlock(&smp->platform_lock);
 }
+
+static void report_panic(X86Memory *mem, X86System *s)
+{
+    char reason[200]={0};
+    uint64_t caller=0;
+    x86_peek(mem,s->frame.gpr[4],&caller,sizeof caller,false);
+    for (unsigned k=0;s->frame.gpr[7]>=XNU_BASE && k<sizeof(reason)-1;k++)
+        if (!x86_peek(mem,s->frame.gpr[7]+k,reason+k,1,false) ||
+            reason[k]<32 || reason[k]>126) { reason[k]=0; break; }
+    fprintf(stderr,"Guest panic format: %s cpu=%u caller=%#" PRIx64 " ticks=%" PRIu64 "\n",
+            reason,s->apic_id,caller,s->ticks);
+    uint64_t bp=s->frame.gpr[5],pair[2];
+    for (unsigned i=0;i<8 && bp>=XNU_BASE && !(bp&7);i++) {
+        if (!x86_peek(mem,bp,pair,sizeof pair,false) || pair[1]<XNU_BASE) break;
+        fprintf(stderr,"Guest panic frame %u: %#" PRIx64 "\n",i,pair[1]);
+        if (pair[0]<=bp || pair[0]-bp>65536) break;
+        bp=pair[0];
+    }
+}
+
+#if defined(PT_NATIVE_PROBE) && defined(PT_XNU_PROFILE) && defined(PT_XNU_AUDIO)
+// Sample at the same boundaries as the Halo time window, on the device
+// owner. The callback only updates the existing lock-free PCM counters.
+static void audio_checkpoint(SnowAudio *a,const char *phase)
+{
+    if (!a->host) return;
+    PtPcm *p=&a->pcm;
+    printf("Audio priming %s frames=%" PRIu64 "\n",phase,atomic_load(&p->priming_frames));
+    if (a->adaptive) printf("Audio adjustment %s expanded=%" PRIu64 " compressed=%" PRIu64 " buffered=%u\n",
+                            phase,a->expanded,a->compressed,a->buffered);
+    printf("CoreAudio %s host_us=%" PRIu64 " produced=%u nonzero=%u queued=%u"
+           " rendered=%" PRIu64 " callbacks=%" PRIu64 " dropped=%" PRIu64
+           " underruns=%" PRIu64 " missing=%" PRIu64 "\n",
+           phase,clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1000,a->samples,a->audible,
+           pt_pcm_queued(p),atomic_load(&p->frames),atomic_load(&p->callbacks),
+           atomic_load(&p->dropped),atomic_load(&p->underruns),atomic_load(&p->missing_frames));
+}
+#endif
 
 static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI *board, X86DBT *dbt, uint64_t *steps,
                const char *disk_path, bool resumed, uint64_t resumed_user_steps)
@@ -609,6 +741,11 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
     probe.timedemo=probe.halo && getenv("PT_XNU_TIMEDEMO")!=NULL;
 #ifdef PT_XNU_PROFILE
     bool timing=probe.timedemo && dbt && getenv("PT_XNU_FRAME_PROFILE");
+#ifdef PT_XNU_AUDIO
+    const char *av=getenv("PT_XNU_AV_TRACE");
+    bool trace_av=probe.timedemo && av && !strcmp(av,"1");
+    uint64_t next_av=0;
+#endif
     const char *window=getenv("PT_XNU_HALO_SECONDS");
     if (window && probe.halo) {
         char *end;
@@ -648,17 +785,20 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
     uint64_t last_desk_ticks=0;
     for (uint64_t i = 0; i < limit; ++i) {
 #ifdef PT_XNU_WINDOW
+        snow_pause_point(s->smp);
         if (board && !(i & 0xfffff)) {
 #ifdef PT_XNU_PRIMARY
             // Keep expensive GPU readback below the panel refresh rate.
             uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-            if (now>=next_present) {
+            if (now>=next_present && !pt_xnu_frame_pending()) {
                 next_present=now+16666667;
                 SnowGPU *g=&((SnowBoard *)board)->gpu;
                 if (s->smp) os_unfair_lock_lock(&s->smp->platform_lock);
-                snow_scan(g,mem->ram+X86_VIDEO_BASE);
+                bool refresh=!s->smp || snow_refresh_ready(g);
+                if (refresh) snow_scan(g,mem->ram+X86_VIDEO_BASE);
                 if (s->smp) os_unfair_lock_unlock(&s->smp->platform_lock);
-                if (!pt_xnu_present(mem->ram+X86_VIDEO_BASE,i,g->scan_width,g->scan_height)) return 5;
+                // A zero width still checks window closure without queuing pixels.
+                if (!pt_xnu_present(mem->ram+X86_VIDEO_BASE,i,refresh ? g->scan_width : 0,g->scan_height)) return 5;
             }
 #else
             if (!pt_xnu_present(mem->ram+X86_VIDEO_BASE,i,XNU_FB_WIDTH,XNU_FB_HEIGHT)) return 5;
@@ -697,6 +837,41 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
             uint64_t was_window=probe.next_ns;
 #endif
             int done=probe_tick(&probe,(SnowBoard *)board,s->ticks,mem->ram+X86_VIDEO_BASE,i,dbt);
+#if defined(PT_XNU_PROFILE) && defined(PT_XNU_AUDIO)
+            if (probe.halo && !was_window && probe.next_ns)
+                audio_checkpoint(&((SnowBoard *)board)->audio,"ready");
+            // Sample guest USB input before adaptation and host consumption
+            // against the same clock as the graphics probe. Never log on
+            // the CoreAudio thread or sample outside the platform lock.
+            if (trace_av && probe.next_ns) {
+                if (!was_window || done)
+                    atomic_store_explicit(&scene_epoch,done ? 0 : probe.start_ns,memory_order_relaxed);
+                uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                if (now>=next_av || done) {
+                    SnowBoard *b=(SnowBoard *)board;
+                    SnowAudio *a=&b->audio;
+                    OpticsFrontendStats gpu={0};
+                    optics_frontend_stats(b->gpu.card,&gpu);
+                    X86DBTStats cpu=x86_dbt_stats(dbt);
+                    uint64_t peer=s->smp && s->smp->ncpu>1 ?
+                        __atomic_load_n(&s->smp->vcpu[1].steps,__ATOMIC_RELAXED) : 0;
+                    printf("halo-work us=%" PRIu64 " cpu0=%" PRIu64 " cpu1=%" PRIu64
+                           " user0=%" PRIu64 " compat0=%" PRIu64 " compile0_us=%" PRIu64
+                           " priming=%" PRIu64 " starts=%u latency=%u\n",
+                           (now-probe.start_ns)/1000,i,peer,cpu.user,cpu.compat,cpu.compile_ns/1000,
+                           atomic_load(&a->pcm.priming_frames),a->starts,atomic_load(&a->pcm.latency));
+                    printf("halo-av us=%" PRIu64 " frames=%" PRIu64 " draws=%" PRIu64
+                           " sectors=%" PRIu64 " disk_us=%" PRIu64 " input=%u nonzero=%u"
+                           " rendered=%" PRIu64 " missing=%" PRIu64 " active=%u\n",
+                           (now-probe.start_ns)/1000,gpu.frames-probe.frames,gpu.draws-probe.draws,
+                           board->read_sectors,board->service_ns/1000,a->samples,a->audible,
+                           atomic_load(&a->pcm.frames),atomic_load(&a->pcm.missing_frames),a->alt);
+                    next_av=now+20000000ull;
+                }
+            }
+            if (probe.halo && done)
+                audio_checkpoint(&((SnowBoard *)board)->audio,"done");
+#endif
             if (s->smp) os_unfair_lock_unlock(&s->smp->platform_lock);
             if (probe.halo) {
                 if (!was_pid && probe.pid) xnu_milestone("halo-process",s,i);
@@ -710,7 +885,7 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
             // PT_XNU_HANG_TRACE: a game that never showed its settings sheet
             // gets the three-second sample, thread list and screenshot
             // before the run ends.
-            if (done==2 && s->smp && probe.halo && probe.pid && probe.stage<2 && xnu_hang_after_ns && !launch_fail_ns) {
+            if (done==2 && s->smp && probe.halo && xnu_hang_after_ns && !launch_fail_ns) {
                 memset(xnu_hang,0,sizeof xnu_hang);
                 xnu_hang_start_ns=launch_fail_ns=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
                 atomic_store(&xnu_hang_state,1);
@@ -737,11 +912,15 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
                 if (j!=PANIC && !(board && (j==EXEC || j==SPAWN)))
                     watch[(uint16_t)pc]--;
                 printf("%9" PRIu64 "  %#" PRIx64 "  %s\n", i, pc, symbols[j].name);
-                if (j == PANIC) return 4;
+                if (j == PANIC) {
+                    report_panic(mem,s);
+                    return 4;
+                }
             }
         }
         unsigned commands = board ? board->commands : 0;
         unsigned native=0;
+        scene_sample(0,mem,s);
         if (s->smp) xnu_hang_sample(0, mem, s);
 #ifdef PT_NATIVE_PROBE
         if (launch_fail_ns) {
@@ -816,7 +995,8 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
 #endif
         if (native) i+=native-1;
         *steps=i+1;
-        if (!result.status && (s->pm_control & 0x3c00)==0x3400) {
+        if (!result.status && ((s->pm_control & 0x3c00)==0x3400 ||
+            (s->smp && __atomic_load_n(&s->smp->power_off,__ATOMIC_ACQUIRE)))) {
             puts("Guest requested ACPI power off");
 #ifdef PT_NATIVE_PROBE
             if (probe.submitted && board && !board->failures) {
@@ -846,6 +1026,10 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
                 printf("Device walk status=%u physical=%#llx\n",w.status,w.physical);
             }
 #endif
+            if (result.status==STEP_SLEEP_UNSUPPORTED) {
+                fprintf(stderr,"Unsupported ACPI sleep request at port %#llx value %#x\n",result.address,result.error);
+                return 74;
+            }
             if (s->smc) return 2;
             for (unsigned j = 0; j < 16; ++j)
                 printf("r%u=%#" PRIx64 "%c", j, s->frame.gpr[j], j % 4 == 3 ? '\n' : ' ');
@@ -868,7 +1052,7 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
 #ifdef PT_XNU_PRIMARY
                 SnowGPU *gpu=&((SnowBoard *)board)->gpu;
                 if (s->smp) os_unfair_lock_lock(&s->smp->platform_lock);
-                bool scanned=snow_scan(gpu,mem->ram+X86_VIDEO_BASE);
+                bool scanned=(!s->smp || snow_refresh_ready(gpu)) && snow_scan(gpu,mem->ram+X86_VIDEO_BASE);
                 if (s->smp) os_unfair_lock_unlock(&s->smp->platform_lock);
                 running=running && scanned &&
                         gpu->scan_width==XNU_FB_WIDTH && gpu->scan_height==XNU_FB_HEIGHT;
@@ -886,7 +1070,9 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
                 static uint64_t bare_since, bare_last;
                 static int nudge=-1;
                 if (nudge<0) nudge=getenv("PT_XNU_DESKTOP_NUDGE") ? atoi(getenv("PT_XNU_DESKTOP_NUDGE")) : s->smp ? 12 : 0;
-                if (!running || colorful) bare_since=0;
+                // A fullscreen game also hides the menu bar. Never inject
+                // a desktop click after we have accepted a successful boot.
+                if (!running || colorful || probe.next) bare_since=0;
                 else if (!bare_since) bare_since=bare_last=s->ticks ? s->ticks : 1;
                 unsigned bare=bare_since ? (unsigned)((s->ticks-bare_since)/2000000000u) : 0;
                 if (nudge>0 && bare_since && s->ticks-bare_last>=(uint64_t)nudge*2000000000u && nudges<3) {
@@ -1039,7 +1225,7 @@ typedef struct {
     size_t size;
     X86Bus *bus;
     X86SMC *smc;
-    bool fast_x87, translate;
+    bool fast_x87, translate, sleep_requested, panicked;
     uint64_t steps;
     X86DBTStats dbt_stats;
     uint64_t step_stats[3];
@@ -1056,9 +1242,14 @@ static void *ap_vcpu_main(void *opaque)
     if (dbt) x86_dbt_set_coherent(dbt, true);
     X86Memory mem = { .ram = a->ram, .size = a->size, .cr3 = 0 };
     X86System cpu = {0};
+    static uint8_t panic_watch[65536];
+    if (symbols[PANIC].address) panic_watch[(uint16_t)symbols[PANIC].address]=1;
     while (!__atomic_load_n(&smp->stop, __ATOMIC_ACQUIRE)) {
         while (__atomic_load_n(&v->ap_state, __ATOMIC_ACQUIRE) != X86_AP_START_SIPI) {
             if (__atomic_load_n(&smp->stop, __ATOMIC_ACQUIRE)) goto out;
+#ifdef PT_XNU_WINDOW
+            snow_pause_point(smp);
+#endif
             x86_smp_wait(smp, 1, 0, false);
         }
         uint32_t vec = __atomic_load_n(&v->sipi_vector, __ATOMIC_ACQUIRE);
@@ -1084,12 +1275,27 @@ static void *ap_vcpu_main(void *opaque)
         if (dbt) x86_dbt_flush(dbt);
         printf("SMP AP1 started via SIPI vector=0x%02x (phys 0x%x)\n", vec, vec << 12);
         while (!__atomic_load_n(&smp->stop, __ATOMIC_ACQUIRE)) {
+#ifdef PT_XNU_WINDOW
+            snow_pause_point(smp);
+#endif
             if (a->bus) smp_service_devices(smp, (SnowBoard *)a->bus);
             uint32_t st_ap = __atomic_load_n(&v->ap_state, __ATOMIC_ACQUIRE);
             if (st_ap == X86_AP_WAIT_SIPI || st_ap == X86_AP_START_SIPI) break;
+            scene_sample(1,&mem,&cpu);
             xnu_hang_sample(1, &mem, &cpu);
+            const uint8_t *watch=NULL;
+            if (symbols[PANIC].address && !(cpu.segment[1]&3)) {
+                watch=panic_watch;
+                if (cpu.frame.rip==symbols[PANIC].address) {
+                    report_panic(&mem,&cpu);
+                    a->panicked=true;
+                    __atomic_store_n(&smp->stop,1u,__ATOMIC_RELEASE);
+                    x86_smp_wake_all(smp);
+                    break;
+                }
+            }
             if (dbt) {
-                unsigned n = x86_dbt_dispatch(dbt, &mem, &cpu, 131072, NULL);
+                unsigned n = x86_dbt_dispatch(dbt, &mem, &cpu, 131072, watch);
                 if (n) {
                     a->steps += n;
                     __atomic_store_n(&v->steps, a->steps, __ATOMIC_RELAXED);
@@ -1099,7 +1305,14 @@ static void *ap_vcpu_main(void *opaque)
             if (dbt) xnu_x87_fallback(1,&mem,&cpu,false);
             X86Step r = dbt ? x86_dbt_precise_step(dbt, &mem, &cpu) : x86_system_step(&mem, &cpu);
             if (dbt) xnu_x87_fallback(1,&mem,&cpu,true);
+            // S5 is platform-wide. Do not execute code past the power-off
+            // instruction while the boot CPU observes the shared latch.
+            if (!r.status && (cpu.pm_control & 0x3c00)==0x3400) {
+                x86_smp_wake_all(smp);
+                goto out;
+            }
             if (r.status) {
+                a->sleep_requested = r.status==STEP_SLEEP_UNSUPPORTED;
                 fprintf(stderr, "SMP AP1 stop status=%u rip=%#" PRIx64 " addr=%#" PRIx64
                         " rm=%u c64=%u cr0=%#" PRIx64 " cr4=%#" PRIx64 " efer=%#" PRIx64 "\n",
                         (unsigned)r.status, cpu.frame.rip, r.address, cpu.real_mode,
@@ -1122,6 +1335,9 @@ static void *ap_vcpu_main(void *opaque)
         }
     }
 out:
+#ifdef PT_XNU_WINDOW
+    snow_pause_stop();
+#endif
     a->interrupts = cpu.interrupts;
     a->idle_waits = cpu.idle_waits;
     a->page_faults = cpu.page_faults;
@@ -1152,12 +1368,37 @@ int main(int argc, char **argv)
     bool desktop = argc > 1 && !strcmp(argv[1], "--check-desktop");
 #ifdef PT_NATIVE_PROBE
     const char *probe_path=NULL;
+#ifdef PT_SNOW_NET
+    if (argc==6 && !strcmp(argv[1],"--check-network")) {
+        if (getenv("PT_XNU_OVERLAY")) return 1;
+        check_network=true;
+        desktop=true;
+        probe_path=argv[--argc];
+        xnu_probe_media=true;
+    }
+#endif
+#ifdef PT_SNOW_BRIDGE
+    if (argc==6 && !strcmp(argv[1],"--check-sharing")) {
+        if (getenv("PT_XNU_OVERLAY")) return 1; // disposable session only
+        sb_enable();
+        check_sharing=true;
+        desktop=true;
+        probe_path=argv[--argc];
+        xnu_probe_media=true;
+        if (!sb_begin(SB_SEND,sample,sizeof sample-1)) return 1;
+    }
+#endif
     if (argc==6 && (!strcmp(argv[1],"--check-gpu") || !strcmp(argv[1],"--check-audio"))) {
         xnu_check_audio=!strcmp(argv[1],"--check-audio");
         desktop=true;
         probe_path=argv[--argc];
         xnu_probe_media=true;
     }
+#endif
+#if defined(PT_SNOW_BRIDGE) && defined(PT_XNU_WINDOW)
+    const char *tools=getenv("PT_SNOW_TOOLS");
+    xnu_probe_media=tools!=NULL;
+    if (tools) sb_enable();
 #endif
     bool disk = desktop || root || (argc > 1 && !strcmp(argv[1], "--disk"));
     int first = disk ? 3 : 1 + check;
@@ -1182,8 +1423,24 @@ int main(int argc, char **argv)
     if (getenv("PT_XNU_HANG_TRACE")) xnu_hang_after_ns = strtoull(getenv("PT_XNU_HANG_TRACE"), NULL, 10) * 1000000000ull;
     // vCPU threads are latency sensitive. Keep them off efficiency cores.
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-    X86System cpu;
-    bool valid = (!archive || drivers) && xnu_load(image, n, drivers, bytes, &mem, &cpu, symbols);
+    SnowBoard machine = {0};
+    SnowAHCI *board=&machine.sata;
+    const char *overlay=disk ? getenv("PT_XNU_OVERLAY") : NULL;
+    int failure=0;
+    uint8_t guid[16];
+    const uint8_t *root_guid=NULL;
+    if (disk && !snow_attach(board,argv[2])) {
+        fputs("Expected standalone unencrypted QCOW2 v3 disk\n",stderr);
+        failure=1;
+    } else if (overlay && !snow_save_changes(board,overlay)) {
+        fputs("Cannot open saved changes. Check base image, permissions and lock.\n",stderr);
+        failure=73;
+    } else if (disk && snow_root_guid(board,guid)) {
+        root_guid=guid;
+    }
+    X86System cpu={0};
+    bool valid = !failure && (!archive || drivers) &&
+        xnu_load_root(image,n,drivers,bytes,&mem,&cpu,symbols,root_guid);
     cpu.fast_x87 = !getenv("PT_XNU_EXACT_X87");
     X86SMP smp_state;
     bool smp_active = false;
@@ -1201,47 +1458,85 @@ int main(int argc, char **argv)
     }
     free(image);
     free(drivers);
-    if (!valid) fprintf(stderr, "Invalid or unsupported kernel or extension archive\n");
-    SnowBoard machine = {0};
-    SnowAHCI *board=&machine.sata;
-    const char *overlay=disk ? getenv("PT_XNU_OVERLAY") : NULL;
-    bool saveFailed=false;
+    if (!valid && !failure) fprintf(stderr, "Invalid or unsupported kernel or extension archive\n");
+    if (!valid && board->disk) snow_detach(board);
     if (valid && disk) {
-        valid = snow_attach(board, argv[2]);
-        if (!valid) fprintf(stderr, "Expected standalone unencrypted QCOW2 v3 disk\n");
-        else {
-            snow_usb_init(&machine,&mem);
-#if defined(PT_XNU_AUDIO) && defined(PT_XNU_WINDOW)
-            if (!desktop && !check) {
-                int32_t status=0;
-                machine.audio.host=pt_audio_open(&machine.audio.pcm,&status);
-                if (!machine.audio.host) fprintf(stderr,"Audio output unavailable (%d)\n",status);
-            }
-#endif
-            cpu.bus = &board->bus;
+        const char *async_commit=getenv("PT_XNU_ASYNC_COMMIT");
+        if (desktop && smp_active && overlay && async_commit && !strcmp(async_commit,"1") &&
+            !getenv("PT_XNU_SAVE_SNAPSHOT") && !getenv("PT_XNU_LOAD_SNAPSHOT") &&
+            snow_async_enable(board,&smp_state)) puts("AHCI asynchronous saved writes enabled");
+        snow_usb_init(&machine,&mem);
+#ifdef PT_SNOW_NET
+        const char *net_mode=getenv("PT_SNOW_NET");
 #ifdef PT_NATIVE_PROBE
-            if (probe_path && !(board->probe_disk=probe_volume(probe_path))) {
-                fputs("Cannot load guest diagnostic.\n",stderr);
+        if (check_network) net_mode="isolated";
+#endif
+        if (!snow_net_open(&machine.net,&machine.ohci,net_mode)) {
+            failure=77;
+            valid=false;
+        }
+#ifdef PT_NATIVE_PROBE
+        if (valid && check_network && getenv("PT_SNOW_TEST_PORT")) {
+            long port=strtol(getenv("PT_SNOW_TEST_PORT"),NULL,10);
+            if (port<1024 || port>65535) return 1;
+            pt_user_net_web(machine.net.backend,(uint16_t)port);
+            machine.net.fixture=true;
+        }
+#endif
+#endif
+#if defined(PT_NATIVE_PROBE) && defined(PT_XNU_PROFILE) && defined(PT_XNU_AUDIO)
+        const char *monitor=getenv("PT_XNU_CHECK_COREAUDIO");
+        if (desktop && monitor && !strcmp(monitor,"1")) {
+            int32_t status=0;
+            pt_audio_set_gain(0);
+            machine.audio.host=pt_audio_open(&machine.audio.pcm,&status);
+            if (!machine.audio.host) {
+                fprintf(stderr,"Muted CoreAudio check unavailable (%d)\n",status);
+                failure=76;
                 valid=false;
-            }
+            } else puts("CoreAudio check active (muted)");
+        }
+#endif
+#if defined(PT_XNU_AUDIO) && defined(PT_XNU_WINDOW)
+        if (!desktop && !check) {
+            int32_t status=0;
+            machine.audio.host=pt_audio_open(&machine.audio.pcm,&status);
+            if (!machine.audio.host) fprintf(stderr,"Audio output unavailable (%d)\n",status);
+        }
+#endif
+#ifdef PT_XNU_AUDIO
+        const char *adjust=getenv("PT_XNU_ADAPT_AUDIO");
+        machine.audio.adaptive=machine.audio.host && adjust && !strcmp(adjust,"1");
+        if (machine.audio.adaptive) puts("Adaptive stereo output enabled");
+#endif
+        cpu.bus = &board->bus;
+#if defined(PT_SNOW_BRIDGE) && defined(PT_XNU_WINDOW)
+        if (tools && !(board->probe_disk=probe_volume(tools,true))) {
+            fputs("Cannot load Snow Leopard sharing tools.\n",stderr);
+            valid=false;
+        }
+#endif
+#ifdef PT_NATIVE_PROBE
+        if (probe_path && !(board->probe_disk=probe_volume(probe_path,check_sharing))) {
+            fputs("Cannot load guest diagnostic.\n",stderr);
+            valid=false;
+        }
 #endif
 #ifdef PT_XNU_OPTICS
-            const char *cp_env=getenv("OPTICS_CP_THREAD");
-            bool async_cp=!cp_env || atoi(cp_env)!=0;
-            valid=valid && snow_gpu_open_ex(&machine.gpu,&mem,cpu.bus,async_cp);
-            if (!valid) fputs("Native Optics requires Metal.\n",stderr);
+        const char *cp_env=getenv("OPTICS_CP_THREAD");
+        bool async_cp=!cp_env || atoi(cp_env)!=0;
+        if (valid && !snow_gpu_open_ex(&machine.gpu,&mem,cpu.bus,async_cp)) {
+            fputs("Native Optics requires Metal.\n",stderr);
+            failure=76;
+            valid=false;
+        }
 #endif
 #ifdef PT_XNU_WINDOW
-            pt_xnu_input(machine.hid);
+        pt_xnu_input(machine.hid);
 #endif
-            if (valid && overlay && !snow_save_changes(board,overlay)) {
-                fputs("Cannot open saved changes. Check base image, permissions and lock.\n",stderr);
-                saveFailed=true;
-                valid=false;
-            } else if (valid) {
-                puts(overlay ? "Read-only SATA base with persistent changes." :
-                               "SATA disk open read-only. All guest changes are temporary.");
-            }
+        if (valid) {
+            puts(overlay ? "Read-only SATA base with persistent changes." :
+                           "SATA disk open read-only. All guest changes are temporary.");
         }
     }
     uint8_t key[66]={0};
@@ -1299,6 +1594,17 @@ int main(int argc, char **argv)
         .bus = cpu.bus, .smc = cpu.smc,
         .fast_x87 = cpu.fast_x87, .translate = translate
     };
+#if defined(PT_XNU_PROFILE) && defined(PT_NATIVE_PROBE) && defined(PT_XNU_AUDIO)
+    const char *scene=getenv("PT_XNU_SCENE_PC");
+    const char *av_trace=getenv("PT_XNU_AV_TRACE");
+    if (valid && scene && !strcmp(scene,"1") && av_trace && !strcmp(av_trace,"1")) {
+        if (smp_active) printf("Scene host counter Hz=%" PRIu64 "\n",smp_state.cnt_freq);
+        for (unsigned c=0;c<2;c++) {
+            scene_cpu[c].samples=calloc(SCENE_LIMIT,sizeof(ScenePC));
+            if (!scene_cpu[c].samples) { fprintf(stderr,"Scene profiler allocation failed\n"); valid=false; }
+        }
+    }
+#endif
     if (valid && smp_uni) puts("SMP platform with one vCPU (control)");
     if (valid && smp_active && ncpu > 1) {
         if (pthread_create(&ap_thread, NULL, ap_vcpu_main, &ap_arg) == 0) {
@@ -1313,10 +1619,15 @@ int main(int argc, char **argv)
     int status = valid ? run(&mem, &cpu, check, desktop, disk ? board : NULL, dbt, &steps,
                              disk ? argv[2] : NULL, resumed, resumed_user_steps) : 1;
     if (valid) xnu_milestone("exit", &cpu, steps);
+#ifdef PT_XNU_WINDOW
+    snow_pause_stop();
+#endif
     if (ap_started) {
         __atomic_store_n(&smp_state.stop, 1u, __ATOMIC_RELEASE);
         x86_smp_wake_all(&smp_state);
         pthread_join(ap_thread, NULL);
+        if (ap_arg.panicked) status=4;
+        if (ap_arg.sleep_requested && status==7) status=74;
         printf("SMP AP1 steps=%" PRIu64 " translated=%" PRIu64 " user=%" PRIu64 " compat=%" PRIu64
                " blocks=%" PRIu64 " compiled=%" PRIu64 " flushes=%" PRIu64 " exits=%" PRIu64
                " cr3=%u interrupts=%u page_faults=%u idle_waits=%u\n",
@@ -1326,6 +1637,9 @@ int main(int argc, char **argv)
         printf("SMP AP1 precise-steps whole=%" PRIu64 " targeted=%" PRIu64 " pages=%" PRIu64 "\n",
                ap_arg.step_stats[0], ap_arg.step_stats[1], ap_arg.step_stats[2]);
     }
+#if defined(PT_XNU_PROFILE) && defined(PT_NATIVE_PROBE) && defined(PT_XNU_AUDIO)
+    scene_finish();
+#endif
 #ifdef PT_XNU_OPTICS
     // Both vCPUs have stopped. Let the GPU's command thread finish, then
     // detach its RAM-write hook before the state it reaches is destroyed.
@@ -1333,6 +1647,13 @@ int main(int argc, char **argv)
         pt_optics_drain(machine.gpu.card);
         machine.gpu.ram_written=NULL;
     }
+#endif
+#ifdef PT_XNU_PROFILE
+    // Both CPU threads are stopped, so the two timing domains are stable.
+    if (smp_active)
+        printf("SMP timing max_warp_us=%" PRIu64 " max_usb_late_us=%" PRIu64 " usb_backlogs=%" PRIu64
+               " max_service_wait_us=%" PRIu64 "\n",smp_state.max_warp_ticks/2000,
+               smp_state.max_usb_late/2000,smp_state.usb_backlogs,smp_state.max_service_wait/1000);
 #endif
     if (smp_active) x86_smp_destroy(&smp_state);
 #ifdef PT_COMPARE_ROOT
@@ -1394,11 +1715,12 @@ int main(int argc, char **argv)
     for (size_t i=0;i<sizeof(key);i++) ((volatile uint8_t *)key)[i]=0;
     if (local) printf("SMC requests=%u\n",smc.requests);
     if (board->disk) {
-#if defined(PT_NATIVE_PROBE) && defined(PT_XNU_PROFILE)
+#ifdef PT_XNU_PROFILE
         printf("AHCI service_us=%" PRIu64 " write_us=%" PRIu64 " commit_us=%" PRIu64 "\n",
                board->service_ns/1000,board->write_ns/1000,board->commit_ns/1000);
         printf("AHCI transactions=%u unchanged=%u max_commit_us=%" PRIu64 "\n",
                board->transactions,board->unchanged,board->max_commit_ns/1000);
+        printf("AHCI max_service_us=%" PRIu64 "\n",board->max_service_ns/1000);
 #endif
         printf("AHCI commands=%u failures=%u sectors read=%" PRIu64 " written=%" PRIu64
             "\n",
@@ -1452,17 +1774,20 @@ int main(int argc, char **argv)
 #endif
             uint64_t draws=0;
             pt_optics_report(g->card,&draws,1);
+#if defined(PT_XNU_PRIMARY) && defined(PT_XNU_PROFILE)
+            printf("Optics deferred_scans=%u\n",g->deferred_scans);
+#endif
             printf("Optics probes=%u command=%#x VRAM=%#x MMIO=%#x registers=%u pixels=%u kicks=%u timeouts=%u\n",
                    g->probes,g->pci[1],g->pci[4],g->pci[6],g->registers,g->pixels,g->kicks,g->errors);
             pt_radeon_close(g->card);
         }
 #endif
         snow_usb_destroy(&machine);
-#ifdef PT_NATIVE_PROBE
+#if defined(PT_NATIVE_PROBE) || defined(PT_SNOW_BRIDGE)
         free(board->probe_disk);
 #endif
-        if (!snow_detach(board)) saveFailed=true;
+        if (!snow_detach(board) && !failure) failure=75;
     }
     if (mem.ram) munmap(mem.ram, mem.size);
-    return saveFailed ? 73 : status;
+    return failure ? failure : status;
 }

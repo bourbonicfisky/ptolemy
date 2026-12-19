@@ -7,7 +7,7 @@ typedef struct {
     uint64_t gpr[16], rip, rflags;
 } X86Frame;
 
-typedef enum { STEP_OK, STEP_PAGE_FAULT, STEP_NONCANONICAL, STEP_UNSUPPORTED, STEP_REDISPATCH } StepStatus;
+typedef enum { STEP_OK, STEP_PAGE_FAULT, STEP_NONCANONICAL, STEP_UNSUPPORTED, STEP_REDISPATCH, STEP_SLEEP_UNSUPPORTED } StepStatus;
 typedef struct {
     StepStatus status;
     uint64_t address;

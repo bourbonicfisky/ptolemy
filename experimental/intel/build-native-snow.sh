@@ -18,11 +18,15 @@ profile=
 if [ "${PT_XNU_PROFILE:-0}" = 1 ]; then profile=-DPT_XNU_PROFILE; fi
 if [ "${PT_XNU_PRIMARY:-0}" = 1 ]; then
     : "${PT_XNU_OPTICS:?primary display requires Optics}"
-    profile="$profile -DPT_XNU_PRIMARY"
+    profile="$profile -DPT_XNU_PRIMARY -DPT_SNOW_BRIDGE -DPT_SNOW_NET"
+    clang -arch x86_64 -mmacosx-version-min=10.6 -nostdlib -Wl,-e,_start -Wl,-no_pie \
+        -O2 -Wall -lSystem -framework Cocoa -framework IOKit -lobjc \
+        "$src/../guest-share.m" "$src/../guest-start.s" -o "$out/guest-share"
 fi
 build() {
     name=$1
     shift
+    if [ "${PT_XNU_PRIMARY:-0}" = 1 ]; then set -- "$@" "$src/snow-bridge.c" "$src/../../../src/net_user.c"; fi
     if [ -n "${PT_XNU_OPTICS:-}" ]; then
         set -- "$@" -DPT_XNU_OPTICS "$PT_XNU_OPTICS" -framework Foundation -framework Metal -lc++
     fi
@@ -42,6 +46,10 @@ if [ "$viewer" != ptolemy-snow ]; then
             "$src/../guest-gpu.m" "$src/../guest-start.s" -o "$out/guest-gpu"
         clang -arch x86_64 -mmacosx-version-min=10.6 -nostdlib -Wl,-e,_start -Wl,-no_pie \
             -Wall -O2 -lSystem "$src/../guest-audio.c" "$src/../guest-start.s" -o "$out/guest-audio"
+        clang -arch x86_64 -mmacosx-version-min=10.6 -nostdlib -Wl,-e,_start -Wl,-no_pie \
+            -Wall -O2 -lSystem "$src/../guest-network.c" "$src/../guest-start.s" -o "$out/guest-network"
+        clang -DCHECK_HTTP -arch x86_64 -mmacosx-version-min=10.6 -nostdlib -Wl,-e,_start -Wl,-no_pie \
+            -Wall -O2 -lSystem "$src/../guest-network.c" "$src/../guest-start.s" -o "$out/guest-network-http"
         build ptolemy-xnu139 -DPT_NATIVE_PROBE
     else
         build ptolemy-xnu139

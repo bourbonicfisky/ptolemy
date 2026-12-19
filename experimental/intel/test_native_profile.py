@@ -25,6 +25,94 @@ class NativeProfileTests(unittest.TestCase):
             rank['main']()
         return list(csv.DictReader(io.StringIO(stream.getvalue())))
 
+    def test_av_gaps(self):
+        def sample(us, frame, count, audible, active=1):
+            return (f"halo-av us={us} frames={frame} draws=2 sectors=3 disk_us=4 input={count} "
+                    f"nonzero={audible} rendered={count} missing=0 active={active}\n")
+        data = (sample(0, 0, 10, 5) + sample(90000, 0, 20, 10) +
+                sample(110000, 1, 30, 15) + sample(210000, 1, 40, 15) +
+                sample(230000, 2, 50, 20) + sample(340000, 2, 50, 20, 0))
+        gap, tail = self.rows("--av-gaps", data=data)
+        self.assertEqual((gap["duration_us"], gap["input"], gap["nonzero"], gap["tail"]),
+                         ("100000", "10", "0", "0"))
+        self.assertEqual((tail["input"], tail["active_throughout"], tail["tail"]), ("0", "0", "1"))
+        def work(us, n):
+            return (f"halo-work us={us} cpu0={n} cpu1={2*n} user0=1 compat0=1 compile0_us=0 "
+                    f"priming={n} starts={n} latency={2048 if n==1 else 1536}\n")
+        first = work(0, 1) + sample(0, 0, 10, 5)
+        last = work(130000, 2) + sample(130000, 0, 15, 10)
+        row, = self.rows("--av-gaps", data=first + last)
+        self.assertEqual((row["cpu0"], row["cpu1"], row["priming"], row["starts"]), ("1", "2", "1", "1"))
+        for bad in (first + data, first + last + work(200000, 3), first + last.replace("us=130000", "us=1", 1)):
+            with self.assertRaises(ValueError):
+                self.rows("--av-gaps", data=bad)
+        for bad in ("", data + data, data + sample(350000, 2, 51, 25), data + "halo-av partial"):
+            with self.assertRaises(ValueError):
+                self.rows("--av-gaps", data=bad)
+
+    def test_scene_pcs(self):
+        data = "Guest process Halo pid=42\n"
+        for us, frame in [(0, 1), (110000, 1), (140000, 2), (160000, 3)]:
+            data += (f"halo-av us={us} frames={frame} draws=1 sectors=0 disk_us=0 input=1 "
+                     "nonzero=1 rendered=1 missing=0 active=1\n")
+        data += ("scene-pc cpu=0 us=1000 pid=42 mode=2 pc=1234\n"
+                 "scene-pc cpu=0 us=110000 pid=42 mode=2 pc=1234\n"
+                 "scene-pc cpu=0 us=150000 pid=42 mode=2 pc=1234\n"
+                 "scene-pc cpu=1 us=1000 pid=0 mode=1 pc=ffffff8000000000\n")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rank["scene_pcs"](io.StringIO(data))
+        first, outside, peer = csv.DictReader(io.StringIO(out.getvalue()))
+        self.assertEqual((first["gap_start_us"], first["samples"], first["halo"]), ("0", "2", "1"))
+        self.assertEqual(outside["gap_start_us"], "outside")
+        self.assertEqual((peer["cpu"], peer["mode"], peer["halo"]), ("1", "k64", "0"))
+        for bad in ("scene-pc truncated cpu=0", "scene-pc cpu=1 us=99 pid=42 mode=2 pc=1234"):
+            with self.assertRaises(ValueError):
+                rank["scene_pcs"](io.StringIO(data+bad))
+
+    def test_scene_peers(self):
+        data = "Guest process Halo pid=42\n"
+        for us in (0, 200000):
+            data += (f"halo-av us={us} frames=1 draws=1 sectors=0 disk_us=0 input=1 "
+                     "nonzero=1 rendered=1 missing=0 active=1\n")
+        data += ("scene-pc cpu=0 us=1000 pid=42 mode=2 pc=1234 thread=ab sectors=100\n"
+                 "scene-pc cpu=0 us=5000 pid=42 mode=2 pc=1234 thread=ab sectors=18446744073709551615\n"
+                 "scene-pc cpu=0 us=9000 pid=50 mode=2 pc=1234\n"
+                 "scene-pc cpu=1 us=800 pid=42 mode=1 pc=5678 thread=cd sectors=100\n"
+                 "scene-pc cpu=1 us=1300 pid=0 mode=1 pc=abcd\n")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rank["scene_pcs"](io.StringIO(data), 0x1234)
+        first, missing = csv.DictReader(io.StringIO(out.getvalue()))
+        self.assertEqual((first["peer_pc"], first["peer_thread"], first["peer_delta_us"]),
+                         ("0x5678", "cd", "-200"))
+        self.assertEqual((first["thread"], first["sectors"]), ("ab", "100"))
+        self.assertEqual((missing["peer_pc"], missing["sectors"]), ("", ""))
+
+    def test_audio_window(self):
+        start = ("CoreAudio ready host_us=20 produced=50 nonzero=20 queued=9 rendered=40 "
+                 "callbacks=7 dropped=1 underruns=1 missing=12\n")
+        end = ("CoreAudio done host_us=320 produced=66 nonzero=32 queued=1 rendered=64 "
+               "callbacks=9 dropped=1 underruns=2 missing=14\n")
+        complete = "Halo observation complete, audio frames=66 nonzero=32\n"
+        data = start + complete + end
+        row, = self.rows("--audio-window", data=data)
+        self.assertEqual((row["rendered"], row["dropped"], row["missing"]), ("24", "0", "2"))
+        prime = "Audio priming ready frames=100\n"
+        refill = "Audio priming done frames=539\n"
+        row, = self.rows("--audio-window", data=prime + start + complete + refill + end)
+        self.assertEqual((row["priming"], row["gap_ms"]), ("439", "10.0"))
+        self.assertNotIn("gap_ms", self.rows("--audio-window", data=data)[0])
+        adjust = "Audio adjustment ready expanded=1 compressed=0 buffered=20\n"
+        done = "Audio adjustment done expanded=4 compressed=0 buffered=23\n"
+        row, = self.rows("--audio-window", data=adjust + start + complete + done + end)
+        self.assertEqual(row["expanded"], "3")
+        for bad in (prime + data, prime + start + complete + refill.replace("539", "99") + end,
+                    data + data, start + end, complete + start + end, data.replace("rendered=64", "rendered=40"),
+                    data.replace("missing=14", "missing=1"), adjust + data, data.replace("nonzero=32", "nonzero=20")):
+            with self.assertRaises(ValueError):
+                self.rows("--audio-window", data=bad)
+
     def test_halo_window(self):
         origin = "halo-window us=0 frames=0 draws=0 steps=0 blocks=0\n"
         run = "halo-window us=1500000 frames=18 draws=50 steps=200 blocks=22\n"

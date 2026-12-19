@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <time.h>
+#include <dispatch/dispatch.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <fcntl.h>
@@ -25,7 +26,27 @@ typedef struct Changed {
 
 #include "xnu-overlay.h"
 
+typedef struct {
+    SnowOverlay *overlay;
+    bool ok;
+#ifdef PT_XNU_PROFILE
+    uint64_t elapsed;
+#endif
+} CommitJob;
+
 struct SnowDisk {
+    dispatch_group_t commits;
+    CommitJob job;
+    // Only one non-NCQ command may be outstanding. Capture validated
+    // addresses before dispatch, never reread guest descriptors on return.
+    X86SMP *clock;
+    uint8_t *pending_header, *pending_rx, *ram;
+    uint32_t pending_bytes;
+    unsigned pending_slot;
+#ifdef PT_XNU_PROFILE
+    int changes;
+    uint64_t started;
+#endif
     SnowOverlay saved;
     int fd;
     const uint8_t *map;
@@ -118,6 +139,35 @@ bool snow_save_changes(SnowAHCI *a,const char *path)
     return a->disk && !a->commands && overlay_open(&a->disk->saved,path,a->disk->fd);
 }
 
+#ifdef PT_AHCI_TEST
+void snow_test_commit_hook(SnowAHCI *a,int (*hook)(void *))
+{
+    sqlite3_commit_hook(a->disk->saved.db,hook,NULL);
+}
+#endif
+
+bool snow_async_enable(SnowAHCI *a,X86SMP *clock)
+{
+    SnowDisk *d=a->disk;
+    if (!d || !d->saved.db || a->commands || d->commits) return false;
+    d->clock=clock;
+    d->commits=dispatch_group_create();
+    return d->commits!=NULL;
+}
+
+static void commit_job(void *context)
+{
+    CommitJob *job=context;
+#ifdef PT_XNU_PROFILE
+    uint64_t start=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#endif
+    job->ok=overlay_sql(job->overlay,"COMMIT");
+    if (!job->ok) overlay_sql(job->overlay,"ROLLBACK");
+#ifdef PT_XNU_PROFILE
+    job->elapsed=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-start;
+#endif
+}
+
 static bool saved_part(SnowDisk *d,uint64_t page,unsigned at,uint8_t *buf,size_t n,bool write)
 {
     SnowOverlay *o=&d->saved;
@@ -158,6 +208,48 @@ static bool saved_part(SnowDisk *d,uint64_t page,unsigned at,uint8_t *buf,size_t
        sqlite3_step(o->put)==SQLITE_DONE;
     sqlite3_reset(o->put);
     return ok;
+}
+
+// A read command visits consecutive disk pages even when its guest DMA
+// buffers are scattered. Keep the current SQLite row across fragments,
+// opening the cursor only if the bitmap indicates a possible saved page.
+typedef struct {
+    uint64_t last, page;
+    const uint8_t *data;
+    sqlite3_stmt *stmt;
+} SavedRead;
+
+static bool saved_read(SnowDisk *d,SavedRead *r,uint64_t offset,uint8_t *buf,size_t n)
+{
+    while (n) {
+        uint64_t page=offset/PAGE;
+        unsigned at=offset%PAGE;
+        size_t part=n<PAGE-at ? n : PAGE-at;
+        if (!r->stmt && overlay_may_have(&d->saved,page)) {
+            r->stmt=d->saved.range;
+            if (sqlite3_bind_int64(r->stmt,1,page)!=SQLITE_OK ||
+                sqlite3_bind_int64(r->stmt,2,r->last)!=SQLITE_OK) return false;
+        }
+        if (r->stmt && r->page!=UINT64_MAX && (!r->data || r->page<page)) {
+            int result=sqlite3_step(r->stmt);
+            if (result==SQLITE_DONE) {
+                r->page=UINT64_MAX; // Do not step again after DONE.
+                r->data=NULL;
+            } else {
+                if (result!=SQLITE_ROW || sqlite3_column_type(r->stmt,1)!=SQLITE_BLOB ||
+                    sqlite3_column_bytes(r->stmt,1)!=PAGE) return false;
+                r->page=sqlite3_column_int64(r->stmt,0);
+                r->data=sqlite3_column_blob(r->stmt,1);
+                if (!r->data || r->page<page || r->page>r->last) return false;
+            }
+        }
+        if (r->data && r->page==page) memcpy(buf,r->data+at,part);
+        else if (!base_read(d,offset,buf,part)) return false;
+        offset+=part;
+        buf+=part;
+        n-=part;
+    }
+    return true;
 }
 
 // A temporary session keeps the original bounded RAM overlay.
@@ -226,6 +318,7 @@ static bool config(X86Bus *bus, uint32_t addr, unsigned bytes, uint64_t *v, bool
         return true;
     }
     ++a->probes;
+    if (store) snow_ahci_poll(a,true);
     uint32_t *reg = a->config+index;
     if (store) {
         uint32_t bits = (index == 1 ? 0x407 : index == 9 ? 0xfffff000 :
@@ -255,6 +348,28 @@ static uint8_t *dma(X86Memory *m, uint64_t address, size_t size)
 {
     if (address >= m->size || size > m->size-address) return NULL;
     return m->ram + address;
+}
+
+// The installed system occupies GPT entry two. Read through the same
+// overlay as the guest, and never pass guest-supplied strings to the EFI tree.
+bool snow_root_guid(SnowAHCI *a,uint8_t guid[16])
+{
+    static const uint8_t hfs[16]={0,0x53,0x46,0x48,0,0,0xaa,0x11,
+                                   0xaa,0x11,0,0x30,0x65,0x43,0xec,0xac};
+    uint8_t header[512],entry[128];
+    SnowDisk *d=a->disk;
+    if (!d || d->pending_header || !transfer(d,512,header,sizeof header,false) ||
+        memcmp(header,"EFI PART",8) || word(header+80)<2 || word(header+84)!=128) return false;
+    uint64_t table=pair(header+72);
+    if (table<2 || table>=d->size/512 ||
+        !transfer(d,table*512+128,entry,sizeof entry,false) ||
+        memcmp(entry,hfs,16) || !memcmp(entry+16,(uint8_t[16]){0},16) ||
+        pair(entry+32)<=table || pair(entry+32)>pair(entry+40) ||
+        pair(entry+40)>=d->size/512) return false;
+    // EFI stores the first three UUID fields little endian.
+    static const unsigned order[]={3,2,1,0,5,4,7,6,8,9,10,11,12,13,14,15};
+    for (unsigned i=0;i<16;i++) guid[i]=entry[16+order[i]];
+    return true;
 }
 
 static void identify(uint64_t sectors, bool probe, uint16_t *id)
@@ -296,9 +411,10 @@ static bool issue(SnowAHCI *a, X86Memory *m, uint8_t *h, uint8_t *rx, uint32_t *
     if (!(f[1]&128)) return true; // software reset control FIS
     bool write = false, extended = false;
     switch (op) {
-    case 0xe0: // STANDBY IMMEDIATE. No spindle or deferred writes.
+    case 0xe6: // ATA SLEEP. The virtual disk has no spindle or volatile write cache.
+    case 0xe0: // STANDBY IMMEDIATE.
 #ifdef PT_NATIVE_PROBE
-        printf("AHCI standby immediate on port %d\n",port!=a->port);
+        printf("AHCI power command %#x on port %d\n",op,port!=a->port);
 #endif
         return true;
     case 0xe7: case 0xea: case 0xef: case 0x91: case 0xc6: return true;
@@ -323,7 +439,7 @@ static bool issue(SnowAHCI *a, X86Memory *m, uint8_t *h, uint8_t *rx, uint32_t *
     if (!sectors) sectors = extended ? 65536 : 256;
     if (op == 0xec) { sectors=1; lba=0; }
     uint64_t capacity=a->disk->size/512;
-#ifdef PT_NATIVE_PROBE
+#if defined(PT_NATIVE_PROBE) || defined(PT_SNOW_BRIDGE)
     if (port!=a->port) capacity=16384;
 #endif
     if (lba>=capacity || sectors>capacity-lba) return false;
@@ -345,21 +461,28 @@ static bool issue(SnowAHCI *a, X86Memory *m, uint8_t *h, uint8_t *rx, uint32_t *
     if (op == 0xec) identify(capacity,port!=a->port,id);
     SnowOverlay *saved=&a->disk->saved;
     bool transaction=write && port==a->port && saved->db;
-#if defined(PT_NATIVE_PROBE) && defined(PT_XNU_PROFILE)
+#ifdef PT_XNU_PROFILE
     int changes=transaction ? sqlite3_total_changes(saved->db) : 0;
 #endif
     if (transaction && !overlay_sql(saved,"BEGIN IMMEDIATE")) return false;
+    bool range=!write && port==a->port && saved->db && bytes>PAGE;
+    SavedRead cursor={.last=(lba*512+bytes-1)/PAGE};
     uint32_t offset = 0;
     for (unsigned i=0; i<used; i++) {
         if (op == 0xec) memcpy(parts[i].data,(uint8_t *)id+offset,parts[i].size);
-#ifdef PT_NATIVE_PROBE
+#if defined(PT_NATIVE_PROBE) || defined(PT_SNOW_BRIDGE)
         else if (port!=a->port) {
             uint8_t *data=a->probe_disk+lba*512+offset;
             if (write) memcpy(data,parts[i].data,parts[i].size);
             else memcpy(parts[i].data,data,parts[i].size);
         }
 #endif
-        else if (!transfer(a->disk,lba*512+offset,parts[i].data,parts[i].size,write)) {
+        else if (range) {
+            if (!saved_read(a->disk,&cursor,lba*512+offset,parts[i].data,parts[i].size)) {
+                if (cursor.stmt) sqlite3_reset(cursor.stmt);
+                return false;
+            }
+        } else if (!transfer(a->disk,lba*512+offset,parts[i].data,parts[i].size,write)) {
             if (transaction) overlay_sql(saved,"ROLLBACK");
             return false;
         }
@@ -367,22 +490,33 @@ static bool issue(SnowAHCI *a, X86Memory *m, uint8_t *h, uint8_t *rx, uint32_t *
             a->ram_written(a->ram_written_ctx,(uint64_t)(parts[i].data-m->ram),parts[i].size);
         offset += parts[i].size;
     }
-#if defined(PT_NATIVE_PROBE) && defined(PT_XNU_PROFILE)
-    uint64_t start_commit=transaction ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
-#endif
-    if (transaction && !overlay_sql(saved,"COMMIT")) {
-        overlay_sql(saved,"ROLLBACK");
-        return false;
-    }
-#if defined(PT_NATIVE_PROBE) && defined(PT_XNU_PROFILE)
+    if (cursor.stmt) sqlite3_reset(cursor.stmt);
     if (transaction) {
-        uint64_t elapsed=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-start_commit;
-        a->commit_ns+=elapsed;
-        if (elapsed>a->max_commit_ns) a->max_commit_ns=elapsed;
+        SnowDisk *d=a->disk;
+        d->job.overlay=saved;
+        if (d->commits && !(port[CI] & (port[CI]-1))) {
+            d->pending_header=h;
+            d->pending_rx=rx;
+            d->pending_slot=__builtin_ctz(port[CI]);
+            d->pending_bytes=bytes;
+            d->ram=m->ram;
+#ifdef PT_XNU_PROFILE
+            d->changes=changes;
+#endif
+            if (d->clock) __atomic_store_n(&d->clock->disk_wait,1,__ATOMIC_RELEASE);
+            dispatch_group_async_f(d->commits,
+                dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),&d->job,commit_job);
+            return true;
+        }
+        commit_job(&d->job);
+        if (!d->job.ok) return false;
+#ifdef PT_XNU_PROFILE
+        a->commit_ns+=d->job.elapsed;
+        if (d->job.elapsed>a->max_commit_ns) a->max_commit_ns=d->job.elapsed;
         a->transactions++;
         if (sqlite3_total_changes(saved->db)==changes) a->unchanged++;
-    }
 #endif
+    }
     if (op == 0xec || op == 0x20 || op == 0x24) {
         memset(rx+0x20,0,20);
         rx[0x20]=0x5f; rx[0x21]=0x60; rx[0x22]=0x58; rx[0x2f]=0x50;
@@ -402,11 +536,55 @@ static bool issue(SnowAHCI *a, X86Memory *m, uint8_t *h, uint8_t *rx, uint32_t *
 static void signal_port(SnowAHCI *a)
 {
     if (a->port[IS] & a->port[IE]) a->is |= 1;
-#ifdef PT_NATIVE_PROBE
+#if defined(PT_NATIVE_PROBE) || defined(PT_SNOW_BRIDGE)
     if (a->probe_port[IS]&a->probe_port[IE]) a->is|=2;
 #endif
     if ((a->ghc&2) && a->is && !(a->config[1]&1024)) __atomic_fetch_or(&a->bus.levels, 1u<<19, __ATOMIC_RELEASE);
     else __atomic_fetch_and(&a->bus.levels, ~(1u<<19), __ATOMIC_RELEASE);
+}
+
+static void finish_slot(SnowAHCI *a,uint8_t *ram,unsigned slot,uint32_t *p,uint8_t *rx,bool ok)
+{
+    if (!ok) a->failures++;
+    p[TFD] = ok ? 0x50 : 0x451;
+    if (rx) {
+        uint8_t *fis=rx+0x40;
+        memset(fis,0,20);
+        fis[0]=0x34; fis[1]=0x40; fis[2]=p[TFD]; fis[3]=p[TFD]>>8;
+        fis[4]=fis[12]=1; fis[7]=0x40;
+        if (a->ram_written) a->ram_written(a->ram_written_ctx,(uint64_t)(rx-ram)+0x40,20);
+    }
+    p[CI] &= ~(1u<<slot);
+    p[IS] |= ok ? 1 : TFES|1;
+}
+
+void snow_ahci_poll(SnowAHCI *a,bool wait)
+{
+    SnowDisk *d=a->disk;
+    if (!d || !d->pending_header) return;
+    if (dispatch_group_wait(d->commits,wait ? DISPATCH_TIME_FOREVER : DISPATCH_TIME_NOW)) return;
+    if (d->job.ok) {
+        a->written_sectors+=d->pending_bytes/512;
+        memcpy(d->pending_header+4,&d->pending_bytes,4);
+        if (a->ram_written)
+            a->ram_written(a->ram_written_ctx,(uint64_t)(d->pending_header-d->ram)+4,4);
+    }
+#ifdef PT_XNU_PROFILE
+    uint64_t elapsed=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-d->started;
+    a->service_ns+=elapsed;
+    if (elapsed>a->max_service_ns) a->max_service_ns=elapsed;
+    if (d->job.ok) {
+        a->write_ns+=elapsed;
+        a->commit_ns+=d->job.elapsed;
+        if (d->job.elapsed>a->max_commit_ns) a->max_commit_ns=d->job.elapsed;
+        a->transactions++;
+        if (sqlite3_total_changes(d->saved.db)==d->changes) a->unchanged++;
+    }
+#endif
+    finish_slot(a,d->ram,d->pending_slot,a->port,d->pending_rx,d->job.ok);
+    d->pending_header=NULL;
+    if (d->clock) __atomic_store_n(&d->clock->disk_wait,0,__ATOMIC_RELEASE);
+    signal_port(a);
 }
 
 static void complete(SnowAHCI *a, X86Memory *m, unsigned slot, uint32_t *p)
@@ -415,26 +593,23 @@ static void complete(SnowAHCI *a, X86Memory *m, unsigned slot, uint32_t *p)
     uint8_t *list = dma(m,base,1024), *rx = dma(m,fb,256);
     bool ready = (a->config[1]&4) && list && rx && !(base&1023) && !(fb&255) &&
                  (p[CMD]&17) == 17;
-#if defined(PT_NATIVE_PROBE) && defined(PT_XNU_PROFILE)
+#ifdef PT_XNU_PROFILE
     uint64_t start=clock_gettime_nsec_np(CLOCK_UPTIME_RAW), written=a->written_sectors;
 #endif
     bool ok = ready && issue(a,m,list+slot*32,rx,p);
-#if defined(PT_NATIVE_PROBE) && defined(PT_XNU_PROFILE)
+    if (a->disk->pending_header) {
+#ifdef PT_XNU_PROFILE
+        a->disk->started=start;
+#endif
+        return;
+    }
+#ifdef PT_XNU_PROFILE
     uint64_t elapsed=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-start;
     a->service_ns+=elapsed;
+    if (elapsed>a->max_service_ns) a->max_service_ns=elapsed;
     if (a->written_sectors!=written) a->write_ns+=elapsed;
 #endif
-    if (!ok) a->failures++;
-    p[TFD] = ok ? 0x50 : 0x451;
-    if (ready) {
-        uint8_t *fis=rx+0x40;
-        memset(fis,0,20);
-        fis[0]=0x34; fis[1]=0x40; fis[2]=p[TFD]; fis[3]=p[TFD]>>8;
-        fis[4]=fis[12]=1; fis[7]=0x40;
-        if (a->ram_written) a->ram_written(a->ram_written_ctx,(uint64_t)(rx-m->ram)+0x40,20);
-    }
-    p[CI] &= ~(1u<<slot);
-    p[IS] |= ok ? 1 : TFES|1;
+    finish_slot(a,m->ram,slot,p,ready ? rx : NULL,ok);
 }
 
 static void reset(SnowAHCI *a)
@@ -442,7 +617,7 @@ static void reset(SnowAHCI *a)
     memset(a->port,0,sizeof(a->port));
     a->port[TFD]=0x50; a->port[SIG]=0x101; a->port[SSTS]=0x123;
     a->port[CMD]=6;
-#ifdef PT_NATIVE_PROBE
+#if defined(PT_NATIVE_PROBE) || defined(PT_SNOW_BRIDGE)
     memcpy(a->probe_port,a->port,sizeof a->port);
 #endif
     a->ghc=0x80000000; a->is=0;
@@ -453,11 +628,14 @@ static bool mmio(X86Bus *bus, X86Memory *mem, uint64_t pa, unsigned bytes, uint6
 {
     SnowAHCI *a = (SnowAHCI *)bus;
     if ((pa & ~4095ull) != a->config[9] || bytes != 4 || !(a->config[1]&2)) return false;
+    // Serialize register mutations (including reset and flush) behind
+    // the outstanding write. Reads can poll CI without blocking.
+    snow_ahci_poll(a,store);
     ++a->accesses;
     uint32_t offset = pa & 4095, value = *v;
     uint32_t *p = a->port;
     unsigned ports=1;
-#ifdef PT_NATIVE_PROBE
+#if defined(PT_NATIVE_PROBE) || defined(PT_SNOW_BRIDGE)
     if (a->probe_disk) {
         ports=3;
         if (offset>=0x180 && offset<0x200) {
@@ -488,7 +666,7 @@ static bool mmio(X86Bus *bus, X86Memory *mem, uint64_t pa, unsigned bytes, uint6
             break;
         case CI:
             p[CI] |= value;
-            while (p[CI]) complete(a,mem,__builtin_ctz(p[CI]),p);
+            while (p[CI] && !a->disk->pending_header) complete(a,mem,__builtin_ctz(p[CI]),p);
             break;
         }
     } else if (!store) {
@@ -517,7 +695,17 @@ bool snow_attach(SnowAHCI *a, const char *path)
 bool snow_detach(SnowAHCI *a)
 {
     if (!a->disk) return true;
-    bool ok=overlay_close(&a->disk->saved);
+    bool ok=true;
+    if (a->disk->commits) {
+        // Shutdown may have already dropped DMA hooks. Only join here.
+        dispatch_group_wait(a->disk->commits,DISPATCH_TIME_FOREVER);
+        if (a->disk->pending_header) {
+            ok=a->disk->job.ok;
+            if (a->disk->clock) __atomic_store_n(&a->disk->clock->disk_wait,0,__ATOMIC_RELEASE);
+        }
+        dispatch_release(a->disk->commits);
+    }
+    ok=overlay_close(&a->disk->saved) && ok;
     if (a->disk->map) munmap((void *)a->disk->map, a->disk->length);
     if (a->disk->fd >= 0) close(a->disk->fd);
     for (unsigned i=0; i<8192; i++) {

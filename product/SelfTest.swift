@@ -26,11 +26,62 @@ func productSelfTest() throws {
     try check(NativeSnow.panel(for: panelScreen, choice: "1920x1080") == "1920x1080", "Explicit panel")
     try check(NativeSnow.panel(for: panelScreen, choice: "bad") == "1600x900", "Invalid panel falls back")
     try check(NativeSnow.processors(choice: 0) == 1 && NativeSnow.processors(choice: 7) == 1, "One processor by default")
+    try check(NativeSnow.audioEnvironment(enabled: true, check: false) == ["PT_XNU_ADAPT_AUDIO": "1"] &&
+              NativeSnow.audioEnvironment(enabled: false, check: false).isEmpty &&
+              NativeSnow.audioEnvironment(enabled: true, check: true).isEmpty, "Adaptive audio opt-in")
     try check(NativeSnow.processorEnvironment(1).isEmpty, "One processor needs no settings")
     try check(NativeSnow.processorEnvironment(NativeSnow.processors(choice: 2))
                   == ["PT_XNU_SMP": "2", "PT_XNU_SMP_HVF": "1"], "Two processors use the hypervisor path")
     #endif
     try NativeSnow.validate(intelDisk)
+    try check(NativeSnow.overlay(intelDisk).lastPathComponent == "Snow Leopard.qcow2.ptolemy.sqlite",
+              "Preserve the saved disk path")
+    try check(NativeSnow.stopMessage(73, crashed: false) != NativeSnow.stopMessage(75, crashed: false),
+              "Distinguish save open and finalization failures")
+    try check(NativeSnow.stopMessage(74, crashed: false).contains("Energy Saver")
+              && NativeSnow.stopMessage(11, crashed: true).contains("signal"), "Sleep and crash recovery")
+    #if SNOW_PRIMARY
+    let media = root.appendingPathComponent("Boot")
+    try fm.createDirectory(at: media, withIntermediateDirectories: false)
+    for name in ["mach_kernel", "Extensions.mkext"] { try Data([1]).write(to: media.appendingPathComponent(name)) }
+    let localKey = root.appendingPathComponent("test-only")
+    try Data(repeating: 65, count: 64).write(to: localKey)
+    try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: localKey.path)
+    var sessions = Set<String>()
+    let viewer = Process()
+    viewer.environment = [:]
+    try check(NativeSnow.canSend("mute", to: viewer) && !NativeSnow.canSend("files", to: viewer) &&
+              NativeSnow.canSend("pause", to: viewer) && !NativeSnow.canSend("shutdown", to: viewer) && !NativeSnow.canSend("export", to: viewer) &&
+              !NativeSnow.canSend("reset", to: viewer), "Snow Leopard viewer commands")
+    viewer.environment = ["PT_SNOW_TOOLS": "fixture"]
+    try check(NativeSnow.canSend("files", to: viewer) && NativeSnow.canSend("shutdown", to: viewer) && NativeSnow.canSend("export", to: viewer), "File transfer and guest shutdown require tools")
+    for mode in SnowNetwork.allCases {
+        let preferred = NativeSnow.processors
+        for count in [1, 2] {
+            let child = try NativeSnow.process(disk: intelDisk, folder: media, key: localKey, save: false,
+                                               network: mode, processorOverride: count)
+            try check(child.environment?["PT_SNOW_NET"] == (mode == .off ? nil : mode.rawValue), "Ethernet mode")
+            let session = child.environment?["PT_SNOW_WINDOW_ID"] ?? ""
+            try check(UUID(uuidString: session) != nil && sessions.insert(session).inserted,
+                      "Interactive window commands must target a unique session")
+            let dual = count == 2 && mode == .off
+            try check(child.environment?["PT_XNU_SMP"] == (dual ? "2" : nil)
+                      && child.environment?["PT_XNU_SMP_HVF"] == (dual ? "1" : nil), "CPU choice with Ethernet")
+            try check(NativeSnow.offerSingleCPU(child, code: 4, crashed: false) == dual
+                      && NativeSnow.offerSingleCPU(child, code: 11, crashed: true) == dual
+                      && !NativeSnow.offerSingleCPU(child, code: 75, crashed: false), "One-session CPU recovery")
+        }
+        try check(NativeSnow.processors == preferred, "Recovery preserves CPU preference")
+        let diagnostic = try NativeSnow.process(disk: intelDisk, folder: media, key: localKey, check: true, network: mode)
+        try check(diagnostic.environment?["PT_SNOW_NET"] == nil, "Offline by default for checks")
+        try check(diagnostic.environment?["PT_SNOW_WINDOW_ID"] == nil, "Diagnostics ignore window commands")
+    }
+    for (save, diagnostic) in [(false,false), (true,false), (true,true)] {
+        let child = try NativeSnow.process(disk: intelDisk, folder: media, key: localKey, check: diagnostic, save: save)
+        let expected = save && !diagnostic ? NativeSnow.overlay(intelDisk).path : nil
+        try check(child.environment?["PT_XNU_OVERLAY"] == expected, "Only saved interactive sessions use an overlay")
+    }
+    #endif
     var v2 = qcow
     v2[7] = 2
     try v2.write(to: intelDisk)

@@ -41,7 +41,12 @@ static PtRadeon *optics_create(int metal, int async_cp, uint8_t *ram, size_t byt
         .cp_thread = async_cp
     };
     static const OpticsExecutor reference = {.draw = optics_draw_reference};
-    optics_frontend_set_executor(metal ? optics_metal_executor() : &reference);
+    // Avoid building fixed Metal pipelines while a vCPU holds the platform
+    // lock on the first draw. Guest shaders are still compiled on demand.
+    OpticsExecutor executor = metal ? *optics_metal_executor() : reference;
+    if (metal && async_cp)
+        executor.create = optics_metal_create_prepared;
+    optics_frontend_set_executor(&executor);
     PtRadeon *card = NULL;
     return pt_radeon_create(&card, &config) ? NULL : card;
 }

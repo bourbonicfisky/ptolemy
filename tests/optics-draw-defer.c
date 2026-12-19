@@ -131,6 +131,9 @@ int main(void) {
     start = now_ns();
     while (!atomic_load(&busy) || (unsigned)atomic_load(&busy) == retries)
         assert(now_ns() - start < 5000000000ull);
+    // Even a continuously busy viewer must return during compilation.
+    assert(!optics_frontend_scan_ready(d, 0));
+    assert(!optics_frontend_scan_ready(d, 1));
     mmio(CP_RB_CNTL, 9);
     wptr = 0;
     atomic_store(&compiling, 0);
@@ -143,6 +146,8 @@ int main(void) {
     while (vr(SCRATCH) != 4)
         assert(now_ns() - start < 5000000000ull);
     assert(atomic_load(&drawn) == 3);
+    while (!optics_frontend_scan_ready(d, 0))
+        assert(now_ns() - start < 5000000000ull);
     OpticsFrontendStats s;
     optics_frontend_stats(d, &s);
     assert(!s.failed && s.draws == 3 && !s.draws_refused);
