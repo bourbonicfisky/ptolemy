@@ -2,6 +2,9 @@
 #import <AppKit/AppKit.h>
 #include <stdatomic.h>
 #include "xnu-window.h"
+#ifdef PT_SNOW_MEDIA
+#include "../../../include/block.h"
+#endif
 #include "xnu-pointer.h"
 #include "../../../include/pointer_math.h"
 #ifdef PT_XNU_PRIMARY
@@ -36,19 +39,25 @@ static void release_input(void)
 }
 
 static BOOL guestPaused; // AppKit thread only
+static atomic_bool guestCursorShown=true;
+void pt_xnu_cursor(bool shown) { atomic_store_explicit(&guestCursorShown,shown,memory_order_relaxed); }
+static NSString *const autoCaptureKey=@"SnowAutoCaptureMouse";
 @interface GuestView : NSImageView
 @property(nonatomic) int scaleMode;
 @property(nonatomic,readonly) BOOL captured;
+@property(nonatomic,weak) NSMenuItem *captureItem;
 - (void)releaseGuestInput;
 - (void)toggleCapture:(NSMenuItem *)sender;
+- (void)toggleAutoCapture:(NSMenuItem *)sender;
+- (void)autoCaptureTick;
 @end
 
 @implementation GuestView {
     uint8_t buttons;
     double wheelX,wheelY,dx,dy;
     CGPoint cursorOrigin;
-    BOOL previousCoalescing;
-    __weak NSMenuItem *captureItem;
+    BOOL previousCoalescing, autoCaptured;
+    XnuAutoCapture autoState;
 #ifdef PT_SNOW_BRIDGE
     BOOL sharingBusy;
 #endif
@@ -60,30 +69,63 @@ static BOOL guestPaused; // AppKit thread only
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 - (void)toggleCapture:(NSMenuItem *)sender
 {
-    if (_captured) { [self releaseGuestInput]; return; }
-    if (guestPaused || !NSApp.active || !self.window.keyWindow || self.window.attachedSheet ||
-        NSApp.modalWindow || ![self.window makeFirstResponder:self] || !self.image) return;
+    if (_captured) {
+        xnu_auto_released(&autoState);
+        [self releaseGuestInput];
+        return;
+    }
     if (NSApp.currentEvent.type==NSEventTypeKeyDown && NSApp.currentEvent.isARepeat) return;
+    if ([self beginCapture:YES]) autoCaptured=NO;
+}
+- (BOOL)captureAllowed
+{
+    return !guestPaused && NSApp.active && self.window.keyWindow && !self.window.attachedSheet &&
+        !NSApp.modalWindow && self.image;
+}
+- (void)toggleAutoCapture:(NSMenuItem *)sender
+{
+    BOOL on=![NSUserDefaults.standardUserDefaults boolForKey:autoCaptureKey];
+    [NSUserDefaults.standardUserDefaults setBool:on forKey:autoCaptureKey];
+    sender.state=on ? NSControlStateValueOn : NSControlStateValueOff;
+    if (!on && _captured && autoCaptured) [self releaseGuestInput];
+}
+// Ten times a second on the AppKit thread: follow the guest cursor.
+- (void)autoCaptureTick
+{
+    uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    xnu_auto_cursor(&autoState,atomic_load_explicit(&guestCursorShown,memory_order_relaxed),now);
+    BOOL eligible=[NSUserDefaults.standardUserDefaults boolForKey:autoCaptureKey] && [self captureAllowed] &&
+        self.window.firstResponder==self &&
+        NSPointInRect([self convertPoint:self.window.mouseLocationOutsideOfEventStream fromView:nil],[self imageRect]);
+    switch (xnu_auto_decide(&autoState,_captured,autoCaptured,eligible,now)) {
+    case XNU_AUTO_CAPTURE: if ([self beginCapture:NO]) autoCaptured=YES; break;
+    case XNU_AUTO_RELEASE: [self releaseGuestInput]; break;
+    default: break;
+    }
+}
+- (BOOL)beginCapture:(BOOL)announce
+{
+    if (![self captureAllowed] || ![self.window makeFirstResponder:self]) return NO;
     CGEventRef sample=CGEventCreate(NULL);
-    if (!sample) return;
+    if (!sample) return NO;
     cursorOrigin=CGEventGetLocation(sample);
     CFRelease(sample);
     NSPoint center=[self.window convertPointToScreen:[self convertPoint:
         NSMakePoint(NSMidX(self.bounds),NSMidY(self.bounds)) toView:nil]];
     center.y=NSMaxY(NSScreen.screens.firstObject.frame)-center.y;
-    if (CGWarpMouseCursorPosition(center)!=kCGErrorSuccess) { NSBeep(); return; }
+    if (CGWarpMouseCursorPosition(center)!=kCGErrorSuccess) { if (announce) NSBeep(); return NO; }
     if (CGAssociateMouseAndMouseCursorPosition(false)!=kCGErrorSuccess) {
         CGWarpMouseCursorPosition(cursorOrigin);
-        NSBeep();
-        return;
+        if (announce) NSBeep();
+        return NO;
     }
     [self releaseGuestInput];
     previousCoalescing=NSEvent.mouseCoalescingEnabled;
     NSEvent.mouseCoalescingEnabled=NO;
     _captured=YES;
     [NSCursor hide];
-    captureItem=sender;
-    sender.title=@"Release Mouse (Control-Option)";
+    self.captureItem.title=@"Release Mouse (Control-Option)";
+    return YES;
 }
 - (void)releaseGuestInput
 {
@@ -93,7 +135,8 @@ static BOOL guestPaused; // AppKit thread only
         CGWarpMouseCursorPosition(cursorOrigin);
         [NSCursor unhide];
         _captured=NO;
-        captureItem.title=@"Capture Mouse";
+        autoCaptured=NO;
+        self.captureItem.title=@"Capture Mouse";
     }
     dx=dy=0;
     buttons=0;
@@ -114,7 +157,11 @@ static BOOL guestPaused; // AppKit thread only
 {
     if (event.keyCode>=256) return;
     NSEventModifierFlags release=NSEventModifierFlagOption|NSEventModifierFlagControl;
-    if (_captured && (event.modifierFlags & release)==release) { [self releaseGuestInput]; return; }
+    if (_captured && (event.modifierFlags & release)==release) {
+        xnu_auto_released(&autoState);
+        [self releaseGuestInput];
+        return;
+    }
     unsigned usage=mac_to_usb[event.keyCode];
     if (usage==57) {
         [self sendKey:event pressed:YES];
@@ -170,6 +217,7 @@ static BOOL guestPaused; // AppKit thread only
     double y=(p.y-NSMinY(rect))/NSHeight(rect);
     if (!self.isFlipped) y=1-y;
     int32_t ax=xnu_tablet_axis(x), ay=xnu_tablet_axis(y);
+    if (event.type==NSEventTypeMouseMoved) xnu_auto_moved(&autoState,clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
     pthread_mutex_lock(&inputLock);
     if (inputs) pt_hid_pointer(inputs+PT_HID_TABLET,buttons,ax,ay,0);
     pthread_mutex_unlock(&inputLock);
@@ -313,6 +361,10 @@ bool pt_xnu_present(const uint8_t *pixels, uint64_t steps, unsigned width, unsig
     NSMenu *menu=[[NSMenu alloc] initWithTitle:@"Machine"];
     [bar addItemWithTitle:@"Machine" action:nil keyEquivalent:@""].submenu=menu;
     NSMutableArray *commands=[NSMutableArray arrayWithObject:@[@"Pause",@"pause"]];
+    [commands addObject:@[@"Restart…",@"reset"]];
+#ifdef PT_SNOW_MEDIA
+    [commands addObjectsFromArray:@[@[@"Insert Disk Image…",@"insert"],@[@"Eject Disk Image",@"eject-cd"]]];
+#endif
 #ifdef PT_SNOW_BRIDGE
     if (getenv("PT_SNOW_TOOLS")) [commands addObject:@[@"Shut Down…",@"shutdown"]];
 #endif
@@ -333,6 +385,13 @@ bool pt_xnu_present(const uint8_t *pixels, uint64_t steps, unsigned width, unsig
     NSMenuItem *capture=[display addItemWithTitle:@"Capture Mouse" action:@selector(toggleCapture:) keyEquivalent:@"g"];
     capture.target=view;
     capture.keyEquivalentModifierMask=NSEventModifierFlagControl|NSEventModifierFlagCommand;
+    view.captureItem=capture;
+    [NSUserDefaults.standardUserDefaults registerDefaults:@{autoCaptureKey:@YES}];
+    NSMenuItem *automatic=[display addItemWithTitle:@"Capture Mouse Automatically" action:@selector(toggleAutoCapture:)
+                                      keyEquivalent:@""];
+    automatic.target=view;
+    automatic.toolTip=@"Capture the mouse while a game hides the Snow Leopard cursor, and release it when the cursor returns.";
+    automatic.state=[NSUserDefaults.standardUserDefaults boolForKey:autoCaptureKey] ? NSControlStateValueOn : NSControlStateValueOff;
     [display addItem:NSMenuItem.separatorItem];
     int mode=0;
     for (NSString *name in @[@"Fit",@"Integer Scale",@"Stretch"]) {
@@ -379,12 +438,60 @@ bool pt_xnu_present(const uint8_t *pixels, uint64_t steps, unsigned width, unsig
         [self sound:nil];
         return;
     }
-    if (![@[@"show",@"display",@"fullscreen",@"screenshot",@"files",@"export",@"shutdown"] containsObject:command]) return;
+    if (![@[@"show",@"display",@"fullscreen",@"screenshot",@"files",@"export",@"shutdown",@"reset",@"insert",@"eject-cd",@"eject-disk"] containsObject:command]) return;
     if (screen.attachedSheet || NSApp.modalWindow) return;
     if (view.captured) [view releaseGuestInput];
     if ([screen isMiniaturized]) [screen deminiaturize:nil];
     [screen makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
+    if ([command isEqualToString:@"reset"]) {
+        // The same as the reset button of a computer: the guest gets no
+        // chance to save. A normal restart is the guest's own Apple menu.
+        NSAlert *alert=[NSAlert new];
+        alert.messageText=@"Restart Snow Leopard now?";
+        alert.informativeText=@"This resets the machine without shutting down. Unsaved work in open applications "
+            @"will be lost. To restart normally, choose Restart from the guest Apple menu.";
+        [alert addButtonWithTitle:@"Cancel"];
+        [alert addButtonWithTitle:@"Restart"];
+        if ([alert runModal]!=NSAlertSecondButtonReturn || atomic_load(&closing)) return;
+        if (guestPaused) [self performWindowCommand:@"pause"];
+        pt_xnu_reset();
+        return;
+    }
+#ifdef PT_SNOW_MEDIA
+    if ([command isEqualToString:@"insert"]) {
+        NSOpenPanel *panel=[NSOpenPanel openPanel];
+        panel.prompt=@"Insert";
+        panel.message=@"Choose a disk image (.iso, .cdr, .toast, .img or an uncompressed .dmg) for Snow Leopard. "
+            @"It is inserted read-only.";
+        if ([panel runModal]!=NSModalResponseOK || !panel.URL || atomic_load(&closing)) return;
+        const char *path=panel.URL.fileSystemRepresentation;
+        int kind=pt_block_media(path);
+        int e=kind==PT_MEDIA_ATTACH ? EFTYPE : pt_xnu_media_insert(path,kind==PT_MEDIA_OPTICAL);
+        if (e) {
+            NSAlert *alert=[NSAlert new];
+            alert.messageText=[NSString stringWithFormat:@"“%@” could not be inserted.",panel.URL.lastPathComponent];
+            alert.informativeText=e==EFTYPE ? @"Only uncompressed images can be inserted while Snow Leopard is running. "
+                @"Convert a compressed image with Disk Utility (Images → Convert → DVD/CD master) and insert the result." :
+                [NSString stringWithUTF8String:strerror(e)];
+            [alert runModal];
+        }
+        return;
+    }
+    if ([command hasPrefix:@"eject-"]) {
+        int e=pt_xnu_media_eject(false);
+        if (e==EPERM) {
+            NSAlert *alert=[NSAlert new];
+            alert.messageText=@"Snow Leopard is using this disk.";
+            alert.informativeText=@"Eject the disk in Snow Leopard first (drag it to the Trash or press Command-E). "
+                @"Removing it now is like pulling out a drive that is in use.";
+            [alert addButtonWithTitle:@"Cancel"];
+            [alert addButtonWithTitle:@"Remove Anyway"];
+            if ([alert runModal]==NSAlertSecondButtonReturn && !atomic_load(&closing)) pt_xnu_media_eject(true);
+        } else if (e) NSBeep();
+        return;
+    }
+#endif
 #ifdef PT_SNOW_BRIDGE
     if ([command isEqualToString:@"shutdown"] && getenv("PT_SNOW_TOOLS")) {
         NSAlert *alert=[NSAlert new];
@@ -534,6 +641,9 @@ int main(int argc, char **argv)
         if (!check) {
 #ifdef PT_XNU_PRIMARY
             [delegate installWindowMenu];
+            NSTimer *follow=[NSTimer timerWithTimeInterval:0.1 target:view selector:@selector(autoCaptureTick)
+                                                  userInfo:nil repeats:YES];
+            [NSRunLoop.mainRunLoop addTimer:follow forMode:NSRunLoopCommonModes];
             screen.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
             NSString *session=NSProcessInfo.processInfo.environment[@"PT_SNOW_WINDOW_ID"];
             if (session.length) {
@@ -565,6 +675,13 @@ int main(int argc, char **argv)
         atomic_store(&closing,true);
         pt_xnu_pause(false);
         dispatch_group_wait(worker,DISPATCH_TIME_FOREVER);
+        if (status==78) {
+            // The guest restarted: start the machine again from power-on in
+            // this process, keeping the launcher's session and window id.
+            execv(argv[0],argv);
+            perror("restart");
+            return 2;
+        }
         return status == 5 && !check ? 0 : status;
     }
 }

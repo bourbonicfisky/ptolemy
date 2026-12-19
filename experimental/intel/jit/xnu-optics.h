@@ -22,6 +22,10 @@ typedef struct {
 #ifdef PT_XNU_PRIMARY
     bool enabled, blank, mask;
     unsigned deferred_scans, scan_retries;
+    bool cursor_shown; // the hardware cursor had a visible pixel at the last scan
+#ifdef PT_XNU_PROFILE
+    uint32_t cursor_mode, cursor_addr, cursor_size;
+#endif
     uint32_t scan_width, scan_height, scan_pitch;
 #endif
     unsigned probes, registers, pixels, kicks, errors;
@@ -226,18 +230,36 @@ static inline bool snow_gpu_access(SnowGPU *g, uint64_t pa, unsigned n, uint64_t
 static inline void snow_cursor(SnowGPU *g,uint8_t *frame,uint32_t base)
 {
     uint32_t mode=0;
-    if (pt_radeon_mmio(g->card,0x6400,(uint8_t *)&mode,4,0) || (mode&0x301)!=0x301) return;
+    bool enabled=!pt_radeon_mmio(g->card,0x6400,(uint8_t *)&mode,4,0) && (mode&0x301)==0x301;
     uint32_t addr=0,size=0,pos=0,hot=0;
-    if (pt_radeon_mmio(g->card,0x6408,(uint8_t *)&addr,4,0) ||
-        pt_radeon_mmio(g->card,0x6410,(uint8_t *)&size,4,0) ||
-        pt_radeon_mmio(g->card,0x6414,(uint8_t *)&pos,4,0) ||
-        pt_radeon_mmio(g->card,0x6418,(uint8_t *)&hot,4,0)) return;
-    unsigned width=(size>>16)+1,height=(size&65535)+1;
-    if (width>64 || height>64 || addr<base || addr-base>(64<<20)-16384) return;
+    uint8_t pixels[64*64*4];
+    unsigned width=0,height=0;
+    bool valid=enabled && !pt_radeon_mmio(g->card,0x6408,(uint8_t *)&addr,4,0) &&
+        !pt_radeon_mmio(g->card,0x6410,(uint8_t *)&size,4,0) &&
+        !pt_radeon_mmio(g->card,0x6414,(uint8_t *)&pos,4,0) &&
+        !pt_radeon_mmio(g->card,0x6418,(uint8_t *)&hot,4,0);
+    if (valid) {
+        width=(size>>16)+1;
+        height=(size&65535)+1;
+        valid=width<=64 && height<=64 && addr>=base && addr-base<=(64<<20)-16384 &&
+            !pt_radeon_vram(g->card,addr-base,pixels,256*height,0);
+    }
+    // A hidden cursor is a disabled plane or an image with no opaque pixel.
+    // The viewer captures the mouse while a game keeps the cursor hidden.
+    bool shown=false;
+    for (unsigned i=3;valid && !shown && i<256*height;i+=4) shown=pixels[i]!=0;
     int left=(int)((pos>>16)&8191)-(int)((hot>>16)&63);
     int top=(int)(pos&8191)-(int)(hot&63);
-    uint8_t pixels[64*64*4];
-    if (pt_radeon_vram(g->card,addr-base,pixels,256*height,0)) return;
+    // Parked beyond the visible mode also hides it.
+    if (left>=(int)g->scan_width || top>=(int)g->scan_height) shown=false;
+#ifdef PT_XNU_PROFILE
+    if (shown!=g->cursor_shown || mode!=g->cursor_mode || addr!=g->cursor_addr || size!=g->cursor_size)
+        printf("Guest cursor %s mode=%#x addr=%#x size=%#x pos=%#x hot=%#x scan=%ux%u at guest_ms=%llu\n",shown ? "shown" : "hidden",
+               mode,addr,size,pos,hot,g->scan_width,g->scan_height,(unsigned long long)(g->guest_ns/1000000u));
+    g->cursor_mode=mode; g->cursor_addr=addr; g->cursor_size=size;
+#endif
+    g->cursor_shown=shown;
+    if (!shown) return;
     for (unsigned y=0;y<height;y++) for (unsigned x=0;x<width;x++) {
         unsigned px=left+x,py=top+y;
         if (px>=g->scan_width || py>=g->scan_height) continue;

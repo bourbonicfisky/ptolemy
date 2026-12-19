@@ -34,6 +34,10 @@ if [ -n "${PT_TEST_DESKTOP:-}" ]; then
 fi
 clang -arch arm64 -O2 -Wall -Wextra -Werror -fobjc-arc jit/test-snow-drop.m -framework Foundation -o "$work/test-drop"
 "$work/test-drop"
+clang -arch arm64 -std=c11 -O2 -Wall -Wextra -Werror -Wno-nonportable-include-path -iquote ../../include \
+    jit/test-snow-media.c ../../src/ohci.c ../../src/hid.c ../../src/usb_msc.c ../../src/scsi.c ../../src/block.c \
+    ../../src/platform.c -o "$work/test-snow-media"
+"$work/test-snow-media"
 clang -arch arm64 -std=c11 -O2 -Wall -Wextra -Werror -I../../include jit/test-snow-net.c \
     ../../src/net_user.c ../../src/ohci.c ../../src/hid.c ../../src/platform.c -o "$work/test-net"
 "$work/test-net"

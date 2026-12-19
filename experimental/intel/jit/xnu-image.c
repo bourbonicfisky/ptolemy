@@ -106,7 +106,21 @@ static void acpi(uint8_t *ram, bool desktop)
     p[88] = 4;
     p[89] = 2;
     p[91] = 4;
-    table(p, "FACP", 116, 1);
+    // ACPI 2.0 layout so the guest can restart: its platform driver only
+    // resets through the FADT reset register (I/O port 0xcf9, value 6).
+    // Without one PEHaltRestart returns and the kernel spins forever.
+    put32(p+112, 1u << 10); // RESET_REG_SUP
+    static const uint8_t reset_reg[12] = { 1, 8, 0, 0, 0xf9, 0x0c };
+    memcpy(p+116, reset_reg, sizeof reset_reg);
+    p[128] = 6;
+    put32(p+140, DSDT); // X_DSDT
+    static const uint8_t pm1_event[12] = { 1, 32, 0, 0, 0x00, 0x04 };
+    static const uint8_t pm1_control[12] = { 1, 16, 0, 0, 0x04, 0x04 };
+    static const uint8_t pm_timer[12] = { 1, 32, 0, 0, 0x08, 0x04 };
+    memcpy(p+148, pm1_event, sizeof pm1_event);
+    memcpy(p+172, pm1_control, sizeof pm1_control);
+    memcpy(p+208, pm_timer, sizeof pm_timer);
+    table(p, "FACP", 244, 3);
     memcpy(ram+FACS, "FACS", 4);
     put32(ram+FACS+4, 64);
     // Scope (\_PR) { Processor (CPU0, 0, 0, 0) {} [Processor (CPU1, 1, 0, 0) {}] }

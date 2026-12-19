@@ -18,21 +18,28 @@ profile=
 if [ "${PT_XNU_PROFILE:-0}" = 1 ]; then profile=-DPT_XNU_PROFILE; fi
 if [ "${PT_XNU_PRIMARY:-0}" = 1 ]; then
     : "${PT_XNU_OPTICS:?primary display requires Optics}"
-    profile="$profile -DPT_XNU_PRIMARY -DPT_SNOW_BRIDGE -DPT_SNOW_NET"
+    profile="$profile -DPT_XNU_PRIMARY -DPT_SNOW_BRIDGE -DPT_SNOW_NET -DPT_SNOW_MEDIA"
     clang -arch x86_64 -mmacosx-version-min=10.6 -nostdlib -Wl,-e,_start -Wl,-no_pie \
         -O2 -Wall -lSystem -framework Cocoa -framework IOKit -lobjc \
         "$src/../guest-share.m" "$src/../guest-start.s" -o "$out/guest-share"
 fi
+# The project headers are searched for quoted includes only: on a
+# case-insensitive volume -I would let <Block.h> (from dispatch.h) find the
+# project's block.h, and that lookup makes later builds see the file under
+# the wrong case.
 build() {
     name=$1
     shift
-    if [ "${PT_XNU_PRIMARY:-0}" = 1 ]; then set -- "$@" "$src/snow-bridge.c" "$src/../../../src/net_user.c"; fi
+    if [ "${PT_XNU_PRIMARY:-0}" = 1 ]; then
+        set -- "$@" "$src/snow-bridge.c" "$src/../../../src/net_user.c" "$src/../../../src/block.c" \
+            "$src/../../../src/scsi.c" "$src/../../../src/usb_msc.c"
+    fi
     if [ -n "${PT_XNU_OPTICS:-}" ]; then
         set -- "$@" -DPT_XNU_OPTICS "$PT_XNU_OPTICS" -framework Foundation -framework Metal -lc++
     fi
     set -- "$@" -DPT_XNU_AUDIO "$src/../../../src/audio.c" "$src/../../../src/audio_macos.c" "$src/../../../src/dma.c" -framework AudioUnit -framework AudioToolbox -DPT_X86_HVF -framework Hypervisor
     clang $profile -arch arm64 -std=c11 -O3 -flto -Wall -Wextra -Werror \
-        "$src/x86-mmu.c" "$src/x86-system.c" "$src/x86-dbt.c" -I"$src/../../../include" \
+        "$src/x86-mmu.c" "$src/x86-system.c" "$src/x86-dbt.c" -iquote "$src/../../../include" -Wno-nonportable-include-path \
         "$src/../../../src/platform.c" "$src/../../../src/hid.c" "$src/../../../src/ohci.c" \
         "$src/x86-ahci.c" -lsqlite3 \
         "$src/xnu-image.c" "$src/xnu-run.c" "$@" -o "$out/$name"

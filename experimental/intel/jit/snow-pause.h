@@ -41,8 +41,14 @@ static inline void snow_pause_point(X86SMP *smp)
             pauseGate.start=x86_smp_host_counter();
         while (atomic_load(&pauseGate.requested))
             pthread_cond_wait(&pauseGate.resume,&pauseGate.mutex);
-        if (smp && pauseGate.parked==smp->ncpu)
-            smp->host_t0_cnt+=x86_smp_host_counter()-pauseGate.start;
+        if (smp && pauseGate.parked==smp->ncpu) {
+            uint64_t now=x86_smp_host_counter();
+            __atomic_fetch_add(&smp->host_t0_cnt,now-pauseGate.start,__ATOMIC_SEQ_CST);
+            // The pause is accounted for: no vCPU counts as stalled by it.
+            for (unsigned c=0;c<smp->ncpu;c++)
+                if (__atomic_load_n(&smp->vcpu[c].beat_cnt,__ATOMIC_SEQ_CST))
+                    __atomic_store_n(&smp->vcpu[c].beat_cnt,now,__ATOMIC_SEQ_CST);
+        }
         --pauseGate.parked;
     }
     pthread_mutex_unlock(&pauseGate.mutex);

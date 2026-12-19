@@ -14,9 +14,17 @@ Switching to a new disk starts with networking off.
   uses the existing Ptolemy user network backend. There is no port forwarding
   or automatic web gateway.
 
-With Ethernet off, **Machine → Snow Leopard Processors** defaults to one
-processor. Two processors remain experimental. Both Ethernet modes use one
-processor and preserve the offline preference. After a guest kernel
+**Machine → Snow Leopard Processors** defaults to one processor. Two
+processors remain experimental, with or without Ethernet. Snow Leopard
+panics when a processor ignores interrupts for a quarter of a second
+("pmap_flush_tlbs() timeout", "Spinlock acquisition timed out"), and it
+took a virtual processor whose host thread was stuck in device work for
+exactly that. The stall guard now stops the guest clock while a processor
+is stuck outside translated code, and takes out a stall that both shared,
+as when one works under the platform lock and the other queues for it. A
+host thread descheduled in the middle of translated code is not covered.
+`PT_XNU_SMP_STALL_GUARD=0` turns the guard off for comparison, and profile
+builds report its holds and every stall over 20 ms at exit. After a guest kernel
 panic, virtual CPU stop or viewer crash with two processors, **Restart with
 1 Processor** retries the session without changing the saved CPU preference.
 Changes from a temporary session are lost when it stops.
@@ -117,6 +125,22 @@ releases pressed inputs and silences playback. **Resume** restores the
 previous sound setting. Finish any transfer before pausing. The launcher
 and Dock also offer **Pause or Resume**.
 
+Choosing **Restart** from the guest Apple menu restarts the machine in the
+same window: the guest shuts down, writes the ACPI reset register and the
+viewer starts again from power-on with the same disk, session and settings.
+A temporary session keeps its changes across the restart. **Machine →
+Restart…** in the viewer, and **Restart** in the launcher, reset the
+machine at once like a reset button, after a warning; the guest gets no
+chance to save. Run a diagnostic check with `PT_XNU_CHECK_RESTART=1` to
+restart from the guest once and require the same check to pass again, or a
+profile build with `PT_XNU_TEST_RESET=<seconds>` for one host reset.
+Profile builds have two more timed hooks. `PT_XNU_TEST_MEDIA=<image>`
+inserts that image 30 seconds after start, ejects it at 60 and stops at 75
+(`PT_XNU_TEST_SECONDS` changes the stop). `PT_XNU_TEST_STALL_MS=<ms>` stops
+the first processor's host thread for that long about once a second, with
+`PT_XNU_TEST_STALL_LOCK=1` under the platform lock: with two processors
+and `PT_XNU_SMP_STALL_GUARD=0` this reproduces the guest's TLB flush panic.
+
 The viewer’s **View** menu provides **Fit**, **Integer Scale** and
 **Stretch**. Integer Scale uses whole physical pixels on Retina displays
 and falls back to Fit when the frame is larger than the available pixels.
@@ -125,10 +149,24 @@ screen and Control-Command-S to save the guest framebuffer as PNG.
 **View → Sound** offers mute and 25%, 50%, 75% or 100% volume.
 **Move to Other Display** works in windowed mode.
 
-For games, use **View → Capture Mouse** (Control-Command-G) to send
-relative motion to the USB mouse. Press Control-Option to release it.
-Pausing or switching away also releases capture. Desktop pointing uses
-the absolute USB tablet by default.
+**Machine → Insert Disk Image…** gives the running machine a disk image
+without a restart. A CD or DVD master (.iso, .cdr, .toast) appears as a
+USB DVD drive, any other uncompressed image as a read-only USB disk. One
+image is in the machine at a time; inserting another replaces it.
+**Machine → Eject Disk Image** unplugs it. While Snow Leopard has the
+volume mounted the viewer asks first: eject it in Snow Leopard, or choose
+Remove Anyway. Compressed images must be converted first. The image is
+not part of a saved session and is gone after a restart.
+
+For games, the viewer sends relative motion to the USB mouse while the
+mouse is captured. **View → Capture Mouse Automatically** (on by default)
+captures it when a game hides the Snow Leopard cursor and keeps it hidden
+while you move the pointer over the guest, and releases it when the cursor
+returns. The cursor disappearing while you type does not capture. Use
+**View → Capture Mouse** (Control-Command-G) to capture by hand. Press
+Control-Option to release; after that the mouse stays free until the guest
+has shown its cursor again. Pausing or switching away also releases
+capture. Desktop pointing uses the absolute USB tablet by default.
 
 1. With the guest stopped, select **Machine → Enable Snow Leopard Sharing Tools**.
 2. Start Snow Leopard and open **PTTOOLS** in Finder. Choose one option.

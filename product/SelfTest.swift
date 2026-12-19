@@ -29,6 +29,8 @@ func productSelfTest() throws {
     try check(NativeSnow.audioEnvironment(enabled: true, check: false) == ["PT_XNU_ADAPT_AUDIO": "1"] &&
               NativeSnow.audioEnvironment(enabled: false, check: false).isEmpty &&
               NativeSnow.audioEnvironment(enabled: true, check: true).isEmpty, "Adaptive audio opt-in")
+    try check(NativeSnow.activeProcessors(2, network: .nat) == 2 && NativeSnow.activeProcessors(2, network: .isolated) == 2 &&
+              NativeSnow.activeProcessors(0, network: .nat) == 1, "Ethernet keeps the chosen processors")
     try check(NativeSnow.processorEnvironment(1).isEmpty, "One processor needs no settings")
     try check(NativeSnow.processorEnvironment(NativeSnow.processors(choice: 2))
                   == ["PT_XNU_SMP": "2", "PT_XNU_SMP_HVF": "1"], "Two processors use the hypervisor path")
@@ -52,7 +54,7 @@ func productSelfTest() throws {
     viewer.environment = [:]
     try check(NativeSnow.canSend("mute", to: viewer) && !NativeSnow.canSend("files", to: viewer) &&
               NativeSnow.canSend("pause", to: viewer) && !NativeSnow.canSend("shutdown", to: viewer) && !NativeSnow.canSend("export", to: viewer) &&
-              !NativeSnow.canSend("reset", to: viewer), "Snow Leopard viewer commands")
+              NativeSnow.canSend("reset", to: viewer) && NativeSnow.canSend("insert", to: viewer) && NativeSnow.canSend("eject-cd", to: viewer), "Snow Leopard viewer commands")
     viewer.environment = ["PT_SNOW_TOOLS": "fixture"]
     try check(NativeSnow.canSend("files", to: viewer) && NativeSnow.canSend("shutdown", to: viewer) && NativeSnow.canSend("export", to: viewer), "File transfer and guest shutdown require tools")
     for mode in SnowNetwork.allCases {

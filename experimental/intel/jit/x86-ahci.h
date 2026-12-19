@@ -32,3 +32,9 @@ void snow_ahci_poll(SnowAHCI *, bool wait);
 bool snow_attach(SnowAHCI *, const char *);
 bool snow_root_guid(SnowAHCI *, uint8_t guid[16]);
 bool snow_detach(SnowAHCI *);
+// A temporary session's changes across a guest restart. Export writes them to
+// a new unlinked file and returns its descriptor, or -1. Import reads such a
+// descriptor into a freshly attached disk before its first command and
+// closes it. Sessions with saved changes need neither.
+int snow_changes_export(SnowAHCI *);
+bool snow_changes_import(SnowAHCI *,int fd);

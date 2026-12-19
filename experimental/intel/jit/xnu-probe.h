@@ -101,7 +101,7 @@ static uint64_t probe_clock(uint64_t guest_ticks)
 typedef struct {
     uint64_t next, poll, launch_start_ns;
     unsigned at, stage, click, baseline, stable;
-    bool shutdown, submitted, halo, timedemo;
+    bool shutdown, restart, submitted, halo, timedemo;
     uint32_t pid;
     uint64_t deadline;
 #ifdef PT_XNU_PROFILE
@@ -318,6 +318,7 @@ static int probe_tick(Probe *p,SnowBoard *b,uint64_t guest_ticks,uint8_t *frame,
     // Only the emulated keyboard receives this sequence. Replace the shell
     // so Terminal has no running child to prompt about during logout.
     static const char stop[]="..exec osascript -e 'tell application \"finder\" to shut down'\n";
+    static const char again[]="..exec osascript -e 'tell application \"finder\" to restart'\n";
     // Finder Go > Applications, type-select the installed game, then Open.
     static const char launch[]="A....halo..O";
     unsigned seen=p->halo ? 0 : b->sata.bus.gpu_stage;
@@ -358,11 +359,11 @@ static int probe_tick(Probe *p,SnowBoard *b,uint64_t guest_ticks,uint8_t *frame,
         if (stage!=p->stage+1 || stage>6) return 2;
         p->stage=stage;
         if (stage==6) {
-            if (!p->shutdown) return 1;
+            if (!p->shutdown && !p->restart) return 1;
             p->at=0;
         }
     }
-    const char *sequence=p->stage==6 ? stop : start;
+    const char *sequence=p->stage==6 ? (p->restart ? again : stop) : start;
 #ifdef PT_SNOW_BRIDGE
     if (check_sharing) {
         sequence="U..terminalO......open /volumes/pttools/start@command\n";

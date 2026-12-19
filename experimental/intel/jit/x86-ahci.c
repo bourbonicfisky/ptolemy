@@ -692,6 +692,65 @@ bool snow_attach(SnowAHCI *a, const char *path)
     return true;
 }
 
+int snow_changes_export(SnowAHCI *a)
+{
+    SnowDisk *d=a->disk;
+    if (!d || d->saved.db) return -1;
+    char path[]="/tmp/ptolemy-restart.XXXXXX";
+    const char *tmp=getenv("TMPDIR");
+    char local[1024];
+    int fd=-1;
+    if (tmp && snprintf(local,sizeof local,"%s/ptolemy-restart.XXXXXX",tmp)<(int)sizeof local) {
+        fd=mkstemp(local);
+        if (fd>=0) unlink(local);
+    }
+    if (fd<0) {
+        fd=mkstemp(path);
+        if (fd>=0) unlink(path);
+    }
+    if (fd<0) return -1;
+    uint64_t head[2]={UINT64_C(0x3152545350544e53),d->size};
+    bool ok=write(fd,head,sizeof head)==(ssize_t)sizeof head;
+    for (unsigned i=0; ok && i<8192; i++)
+        for (Changed *c=d->buckets[i]; ok && c; c=c->next)
+            ok=write(fd,&c->page,8)==8 && write(fd,c->data,PAGE)==PAGE;
+    if (!ok || lseek(fd,0,SEEK_SET)) { close(fd); return -1; }
+    return fd;
+}
+
+bool snow_changes_import(SnowAHCI *a,int fd)
+{
+    SnowDisk *d=a->disk;
+    uint64_t head[2], page;
+    bool ok=d && !d->saved.db && !a->commands && !d->dirty &&
+        read(fd,head,sizeof head)==(ssize_t)sizeof head &&
+        head[0]==UINT64_C(0x3152545350544e53) && head[1]==d->size;
+    while (ok) {
+        ssize_t got=read(fd,&page,8);
+        if (!got) break;
+        Changed *c=NULL;
+        ok=got==8 && page<(d->size+PAGE-1)/PAGE && d->dirty<MAX_DIRTY && (c=calloc(1,sizeof *c)) &&
+            read(fd,c->data,PAGE)==PAGE;
+        if (ok) {
+            // Each page appears once in an export; a repeat would only shadow.
+            c->page=page;
+            c->next=d->buckets[page%8192];
+            d->buckets[page%8192]=c;
+            d->dirty++;
+        } else free(c);
+    }
+    close(fd);
+    if (!ok && d && !d->saved.db) {
+        // All or nothing: a partial carry would be a corrupt disk.
+        for (unsigned i=0; i<8192; i++) {
+            for (Changed *c=d->buckets[i], *next; c; c=next) { next=c->next; free(c); }
+            d->buckets[i]=NULL;
+        }
+        d->dirty=0;
+    }
+    return ok;
+}
+
 bool snow_detach(SnowAHCI *a)
 {
     if (!a->disk) return true;

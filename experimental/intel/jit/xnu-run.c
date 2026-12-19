@@ -11,10 +11,41 @@
 #include "xnu-image.h"
 #include "x86-dbt.h"
 #include "xnu-observe.h"
+#ifdef PT_SNOW_MEDIA
+#include "snow-media.h"
+// The running machine's media slot, for the viewer's threads.
+static pthread_mutex_t xnu_media_lock=PTHREAD_MUTEX_INITIALIZER;
+static SnowMedia *xnu_media;
+int pt_xnu_media_insert(const char *path,bool optical)
+{
+    pthread_mutex_lock(&xnu_media_lock);
+    int e=xnu_media ? snow_media_insert(xnu_media,path,optical) : ENXIO;
+    pthread_mutex_unlock(&xnu_media_lock);
+    return e;
+}
+int pt_xnu_media_eject(bool force)
+{
+    pthread_mutex_lock(&xnu_media_lock);
+    int e=xnu_media ? snow_media_eject(xnu_media,force) : ENXIO;
+    pthread_mutex_unlock(&xnu_media_lock);
+    return e;
+}
+int pt_xnu_media_state(void)
+{
+    pthread_mutex_lock(&xnu_media_lock);
+    int state=xnu_media ? snow_media_state(xnu_media) : SNOW_MEDIA_EMPTY;
+    pthread_mutex_unlock(&xnu_media_lock);
+    return state;
+}
+#endif
+// Set by the viewer's Restart command (or the timed test below): the run
+// ends with status 78 at the next instruction boundary.
+static _Atomic bool xnu_host_reset;
 #ifdef PT_XNU_WINDOW
 #include "xnu-window.h"
 #include "snow-pause.h"
 void pt_xnu_pause(bool pause) { snow_pause_set(pause); }
+void pt_xnu_reset(void) { atomic_store(&xnu_host_reset,true); snow_pause_set(false); }
 #endif
 #include "xnu-usb.h"
 #include "xnu-snapshot.h"
@@ -735,8 +766,25 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
 #ifdef PT_XNU_WINDOW
     if (!desktop && !check) limit=UINT64_MAX;
 #endif
+#ifdef PT_XNU_PROFILE
+#ifdef PT_SNOW_MEDIA
+    const char *test_media=getenv("PT_XNU_TEST_MEDIA");
+    int test_media_stage=0;
+    if (test_media) limit=UINT64_MAX;
+#endif
+#ifdef PT_XNU_PROFILE
+    uint64_t test_stall_ns=getenv("PT_XNU_TEST_STALL_MS") ? strtoull(getenv("PT_XNU_TEST_STALL_MS"),NULL,10)*1000000u : 0;
+    // Start once the second processor is up and the desktop is loading.
+    uint64_t test_stall_next=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)+UINT64_C(8000000000);
+#endif
+    uint64_t test_reset_ns=getenv("PT_XNU_TEST_RESET") && !getenv("PT_XNU_RESTARTS") ?
+        strtoull(getenv("PT_XNU_TEST_RESET"),NULL,10)*1000000000ull : 0;
+#endif
 #ifdef PT_NATIVE_PROBE
     Probe probe={.shutdown=getenv("PT_XNU_CHECK_SHUTDOWN")!=NULL};
+    // PT_XNU_CHECK_RESTART=1: after the guest check, restart from the guest
+    // and require the same check to pass again in the restarted machine.
+    probe.restart=getenv("PT_XNU_CHECK_RESTART") && !getenv("PT_XNU_RESTARTS");
     probe.halo=desktop && !board->probe_disk && getenv("PT_XNU_CHECK_HALO")!=NULL;
     probe.timedemo=probe.halo && getenv("PT_XNU_TIMEDEMO")!=NULL;
 #ifdef PT_XNU_PROFILE
@@ -784,6 +832,26 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
 #endif
     uint64_t last_desk_ticks=0;
     for (uint64_t i = 0; i < limit; ++i) {
+        if (s->smp) {
+            x86_smp_beat(s->smp,0,true);
+#ifdef PT_XNU_PROFILE
+            // PT_XNU_TEST_STALL_MS: stop this processor's host thread for that
+            // long about once a second, as a slow device operation would.
+            if (test_stall_ns && !(i&0xfff)) {
+                uint64_t t=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                if (t>=test_stall_next) {
+                    test_stall_next=t+1000000000u+test_stall_ns;
+                    struct timespec nap={(time_t)(test_stall_ns/1000000000u),(long)(test_stall_ns%1000000000u)};
+                    // PT_XNU_TEST_STALL_LOCK=1: under the platform lock, so
+                    // that the other processor queues for it.
+                    bool locked=getenv("PT_XNU_TEST_STALL_LOCK")!=NULL;
+                    if (locked) os_unfair_lock_lock(&s->smp->platform_lock);
+                    nanosleep(&nap,NULL);
+                    if (locked) os_unfair_lock_unlock(&s->smp->platform_lock);
+                }
+            }
+#endif
+        }
 #ifdef PT_XNU_WINDOW
         snow_pause_point(s->smp);
         if (board && !(i & 0xfffff)) {
@@ -797,6 +865,7 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
                 bool refresh=!s->smp || snow_refresh_ready(g);
                 if (refresh) snow_scan(g,mem->ram+X86_VIDEO_BASE);
                 if (s->smp) os_unfair_lock_unlock(&s->smp->platform_lock);
+                if (refresh) pt_xnu_cursor(g->cursor_shown);
                 // A zero width still checks window closure without queuing pixels.
                 if (!pt_xnu_present(mem->ram+X86_VIDEO_BASE,i,refresh ? g->scan_width : 0,g->scan_height)) return 5;
             }
@@ -922,6 +991,34 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
         unsigned native=0;
         scene_sample(0,mem,s);
         if (s->smp) xnu_hang_sample(0, mem, s);
+#ifdef PT_XNU_PROFILE
+        // PT_XNU_TEST_RESET=<host seconds>: one host reset, as the viewer's
+        // Restart command would request, for tests without a person.
+#ifdef PT_SNOW_MEDIA
+        // PT_XNU_TEST_MEDIA=<image>: insert at 30 host seconds, eject (as
+        // the guest allows) at 60, to exercise hot-plug without a window.
+        if (test_media && !(i&0xffff)) {
+            uint64_t at=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-xnu_t0_ns;
+            if (test_media_stage==0 && at>=UINT64_C(30000000000)) {
+                int kind=pt_block_media(test_media);
+                printf("Test media insert kind=%d result=%d\n",kind,snow_media_insert(xnu_media,test_media,kind==PT_MEDIA_OPTICAL));
+                test_media_stage=1;
+            } else if (test_media_stage==1 && at>=UINT64_C(60000000000)) {
+                int e=snow_media_eject(xnu_media,false);
+                printf("Test media eject result=%d%s\n",e,e==EPERM ? " (guest holds it, forcing)" : "");
+                if (e==EPERM) snow_media_eject(xnu_media,true);
+                test_media_stage=2;
+            } else if (test_media_stage==2 && at>=(getenv("PT_XNU_TEST_SECONDS") ? strtoull(getenv("PT_XNU_TEST_SECONDS"),NULL,10) : 75)*UINT64_C(1000000000)) {
+                puts("Test media finished");
+                return 0;
+            }
+        }
+#endif
+        if (test_reset_ns && !(i&0xffff) && clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-xnu_t0_ns>=test_reset_ns) {
+            test_reset_ns=0;
+            atomic_store(&xnu_host_reset,true);
+        }
+#endif
 #ifdef PT_NATIVE_PROBE
         if (launch_fail_ns) {
             uint64_t waited=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-launch_fail_ns;
@@ -995,6 +1092,12 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
 #endif
         if (native) i+=native-1;
         *steps=i+1;
+        if (!result.status && (s->reset_request || (s->smp && __atomic_load_n(&s->smp->reset,__ATOMIC_ACQUIRE))
+            || atomic_load_explicit(&xnu_host_reset,memory_order_relaxed))) {
+            bool guest=s->reset_request || (s->smp && __atomic_load_n(&s->smp->reset,__ATOMIC_ACQUIRE));
+            puts(guest ? "Guest requested restart" : "Restart requested from the host");
+            return 78;
+        }
         if (!result.status && ((s->pm_control & 0x3c00)==0x3400 ||
             (s->smp && __atomic_load_n(&s->smp->power_off,__ATOMIC_ACQUIRE)))) {
             puts("Guest requested ACPI power off");
@@ -1275,6 +1378,7 @@ static void *ap_vcpu_main(void *opaque)
         if (dbt) x86_dbt_flush(dbt);
         printf("SMP AP1 started via SIPI vector=0x%02x (phys 0x%x)\n", vec, vec << 12);
         while (!__atomic_load_n(&smp->stop, __ATOMIC_ACQUIRE)) {
+            x86_smp_beat(smp,1,true);
 #ifdef PT_XNU_WINDOW
             snow_pause_point(smp);
 #endif
@@ -1307,7 +1411,7 @@ static void *ap_vcpu_main(void *opaque)
             if (dbt) xnu_x87_fallback(1,&mem,&cpu,true);
             // S5 is platform-wide. Do not execute code past the power-off
             // instruction while the boot CPU observes the shared latch.
-            if (!r.status && (cpu.pm_control & 0x3c00)==0x3400) {
+            if (!r.status && ((cpu.pm_control & 0x3c00)==0x3400 || cpu.reset_request)) {
                 x86_smp_wake_all(smp);
                 goto out;
             }
@@ -1335,6 +1439,7 @@ static void *ap_vcpu_main(void *opaque)
         }
     }
 out:
+    __atomic_store_n(&v->beat_cnt,0,__ATOMIC_SEQ_CST); // gone, not stalled
 #ifdef PT_XNU_WINDOW
     snow_pause_stop();
 #endif
@@ -1438,6 +1543,18 @@ int main(int argc, char **argv)
     } else if (disk && snow_root_guid(board,guid)) {
         root_guid=guid;
     }
+    // A restarted temporary session receives its disk changes from the
+    // previous process image (see the end of this function).
+    const char *carry=getenv("PT_XNU_RESTART_FD");
+    if (carry) {
+        int fd=atoi(carry);
+        unsetenv("PT_XNU_RESTART_FD");
+        if (!failure && disk && !overlay && fd>2 && !snow_changes_import(board,fd)) {
+            fputs("Cannot restore this session's changes after restart.\n",stderr);
+            failure=75;
+        } else if (!failure && disk && !overlay && fd>2) puts("Restart: temporary changes restored");
+        else if (fd>2) close(fd);
+    }
     X86System cpu={0};
     bool valid = !failure && (!archive || drivers) &&
         xnu_load_root(image,n,drivers,bytes,&mem,&cpu,symbols,root_guid);
@@ -1447,6 +1564,10 @@ int main(int argc, char **argv)
     if (valid && (ncpu > 1 || smp_uni)) {
         smp_active = x86_smp_init(&smp_state, ncpu, size);
         if (smp_active) {
+            // PT_XNU_SMP_STALL_GUARD=0 leaves the guest clock running while a
+            // processor's host thread is stuck (for comparison only).
+            const char *guard=getenv("PT_XNU_SMP_STALL_GUARD");
+            if (guard && !strcmp(guard,"0")) smp_state.stall_grace_cnt=0;
             for (unsigned i = 0; i < 3; i++) smp_state.hpet_match[i] = cpu.hpet_match[i];
             smp_state.io_id = cpu.io_id;
             memcpy(smp_state.routes, cpu.routes, sizeof smp_state.routes);
@@ -1466,6 +1587,11 @@ int main(int argc, char **argv)
             !getenv("PT_XNU_SAVE_SNAPSHOT") && !getenv("PT_XNU_LOAD_SNAPSHOT") &&
             snow_async_enable(board,&smp_state)) puts("AHCI asynchronous saved writes enabled");
         snow_usb_init(&machine,&mem);
+#ifdef PT_SNOW_MEDIA
+        pthread_mutex_lock(&xnu_media_lock);
+        xnu_media=&machine.media;
+        pthread_mutex_unlock(&xnu_media_lock);
+#endif
 #ifdef PT_SNOW_NET
         const char *net_mode=getenv("PT_SNOW_NET");
 #ifdef PT_NATIVE_PROBE
@@ -1650,10 +1776,19 @@ int main(int argc, char **argv)
 #endif
 #ifdef PT_XNU_PROFILE
     // Both CPU threads are stopped, so the two timing domains are stable.
-    if (smp_active)
+    if (smp_active) {
+        printf("SMP stall guard holds=%" PRIu64 " held_ms=%" PRIu64 " max_ms=%" PRIu64 " gave_up=%" PRIu64 "\n",
+               smp_state.holds,smp_state.held_cnt*1000/smp_state.cnt_freq,
+               smp_state.max_held_cnt*1000/smp_state.cnt_freq,smp_state.hold_timeouts);
+        for (unsigned c=0;c<smp_state.ncpu;c++) {
+            X86SMPVCPU *v=&smp_state.vcpu[c];
+            printf("SMP host stalls cpu%u over_20ms=%" PRIu64 " over_100ms=%" PRIu64 " max_ms=%" PRIu64 " total_ms=%" PRIu64 "\n",
+                   c,v->gaps_20ms,v->gaps_100ms,v->max_gap_cnt*1000/smp_state.cnt_freq,v->gap_cnt*1000/smp_state.cnt_freq);
+        }
         printf("SMP timing max_warp_us=%" PRIu64 " max_usb_late_us=%" PRIu64 " usb_backlogs=%" PRIu64
                " max_service_wait_us=%" PRIu64 "\n",smp_state.max_warp_ticks/2000,
                smp_state.max_usb_late/2000,smp_state.usb_backlogs,smp_state.max_service_wait/1000);
+    }
 #endif
     if (smp_active) x86_smp_destroy(&smp_state);
 #ifdef PT_COMPARE_ROOT
@@ -1782,12 +1917,41 @@ int main(int argc, char **argv)
             pt_radeon_close(g->card);
         }
 #endif
+#ifdef PT_SNOW_MEDIA
+        pthread_mutex_lock(&xnu_media_lock);
+        xnu_media=NULL;
+        pthread_mutex_unlock(&xnu_media_lock);
+#endif
         snow_usb_destroy(&machine);
 #if defined(PT_NATIVE_PROBE) || defined(PT_SNOW_BRIDGE)
         free(board->probe_disk);
 #endif
+        if (status==78 && !failure && !overlay) {
+            int fd=snow_changes_export(board);
+            char number[16];
+            snprintf(number,sizeof number,"%d",fd);
+            if (fd<0 || setenv("PT_XNU_RESTART_FD",number,1)) {
+                fputs("Cannot keep this session's changes for restart.\n",stderr);
+                failure=75;
+            }
+        }
         if (!snow_detach(board) && !failure) failure=75;
     }
     if (mem.ram) munmap(mem.ram, mem.size);
+    if (!failure && status==78) {
+        // The caller replaces this process image: every device and thread
+        // starts again from power-on, with the same arguments and session.
+        const char *count=getenv("PT_XNU_RESTARTS");
+        char number[16];
+        snprintf(number,sizeof number,"%d",count ? atoi(count)+1 : 1);
+        setenv("PT_XNU_RESTARTS",number,1);
+        unsetenv("PT_XNU_LOAD_SNAPSHOT");
+        fflush(NULL);
+#ifndef PT_XNU_WINDOW
+        execv(argv[0],argv);
+        perror("restart");
+        return 2;
+#endif
+    }
     return failure ? failure : status;
 }

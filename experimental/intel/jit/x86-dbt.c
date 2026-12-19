@@ -9864,6 +9864,8 @@ static unsigned run_slice(X86DBT *c,X86Memory *mem,X86System *s,unsigned budget,
     X86SMP *smp=s->smp;
     unsigned id=s->apic_id;
     if (!smp) return run_blocks(c,mem,s,budget,watch,recovery);
+    // Device work since the top of the loop may have kept this vCPU away.
+    x86_smp_beat(smp,id,true);
     __atomic_add_fetch(&smp->vcpu[id].slice_seq,1u,__ATOMIC_SEQ_CST);
     unsigned n=run_blocks(c,mem,s,budget,watch,recovery);
     __atomic_add_fetch(&smp->vcpu[id].slice_seq,1u,__ATOMIC_SEQ_CST);

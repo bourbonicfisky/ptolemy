@@ -41,6 +41,12 @@ typedef struct {
     // Diagnostics, written only by the owning vCPU thread (relaxed atomics).
     uint64_t steps, idle_ns, idle_sleeps, idle_spins;
     uint64_t wait_deadline; // atomic: timer deadline while halted (0 = none)
+    // Host counter at this vCPU's last visit to its dispatch loop, zero
+    // while it is halted or parked (atomic). See x86_smp_beat.
+    uint64_t beat_cnt;
+    uint64_t hold_skip; // owner: peer beat a hold already gave up on
+    // Diagnostics, owner thread only: stalls of 20 ms and more.
+    uint64_t max_gap_cnt, gaps_20ms, gaps_100ms, gap_cnt;
     pthread_mutex_t wake_mu;
     pthread_cond_t wake_cv;
 } X86SMPVCPU;
@@ -59,6 +65,12 @@ typedef struct X86SMP {
     // Ticks a vCPU keeps polling for a wake before it sleeps, while another
     // vCPU is running (PT_XNU_SMP_SPIN_US).
     uint64_t spin_ticks;
+    // Stall guard (two processors): nonzero while one vCPU keeps the guest
+    // clock still for a peer that is stuck in host code (atomic).
+    uint64_t hold_cnt;
+    os_unfair_lock stall_lock; // serializes vCPUs back from a stall
+    uint64_t stall_grace_cnt, stall_limit_cnt; // 0 grace = guard off
+    uint64_t holds, held_cnt, max_held_cnt, hold_timeouts; // written under the hold
     uint32_t disk_wait; // atomic: guest deadline depends on a host commit
     uint64_t device_next_ticks; // atomic: next device frame deadline (0 = none)
     uint64_t warps, warped_ticks;
@@ -77,6 +89,7 @@ typedef struct X86SMP {
     uint32_t pci_address;
     uint16_t pm_enable, pm_control;
     uint32_t power_off; // latched S5 from either CPU
+    uint32_t reset; // latched platform reset request from either CPU
     uint8_t pic_mask[2];
     // Per-vCPU LAPIC destination IDs / LDRs (atomic for cross-vCPU IPI lookup).
     uint32_t ldr[X86_MAX_VCPUS];
@@ -99,6 +112,7 @@ static inline bool x86_smp_init(X86SMP *smp, unsigned ncpu, size_t ram_size)
     smp->ncpu = ncpu;
     smp->platform_lock = OS_UNFAIR_LOCK_INIT;
     smp->warp_lock = OS_UNFAIR_LOCK_INIT;
+    smp->stall_lock = OS_UNFAIR_LOCK_INIT;
     const char *warp_env = getenv("PT_XNU_SMP_WARP");
     smp->warp = !warp_env || atoi(warp_env) != 0;
     const char *spin_env = getenv("PT_XNU_SMP_SPIN_US");
@@ -116,6 +130,8 @@ static inline bool x86_smp_init(X86SMP *smp, unsigned ncpu, size_t ram_size)
     smp->cnt_freq = frq;
     smp->host_t0_cnt = cnt;
     smp->tsc_offset = 0;
+    smp->stall_grace_cnt = smp->cnt_freq / 50; // 20 ms
+    smp->stall_limit_cnt = smp->cnt_freq;      // 1 s
     smp->code_pages_cap = ram_size >> 12;
     if (smp->code_pages_cap) {
         smp->code_pages = calloc(smp->code_pages_cap, 1);
@@ -165,7 +181,8 @@ static inline uint64_t x86_smp_host_counter(void)
 static inline uint64_t x86_smp_now_ticks(const X86SMP *smp)
 {
     uint64_t now=x86_smp_host_counter();
-    uint64_t dt = now >= smp->host_t0_cnt ? now - smp->host_t0_cnt : 0;
+    uint64_t t0 = __atomic_load_n(&smp->host_t0_cnt, __ATOMIC_RELAXED);
+    uint64_t dt = now >= t0 ? now - t0 : 0;
     uint64_t off = __atomic_load_n(&smp->tsc_offset, __ATOMIC_RELAXED);
     return x86_smp_elapsed_ticks(dt,smp->cnt_freq) + off;
 }
@@ -443,9 +460,116 @@ static inline void x86_smp_end_wait(X86SMP *smp, X86SMPVCPU *v)
     if (smp->warp) os_unfair_lock_unlock(&smp->warp_lock);
 }
 
+// Stall guard. The guest clock follows the host's, so a vCPU thread that is
+// stuck in host code (a long device operation, a lock, a page-in) looks to
+// its peer like a processor that ignores interrupts. Snow Leopard panics
+// after a quarter of a second of that ("pmap_flush_tlbs() timeout",
+// "Spinlock acquisition timed out"). Every vCPU calls this at the top of its
+// dispatch loop and again before each translated slice: checkpoints where it
+// executes no guest code and holds no device lock. A vCPU that has not
+// passed one for the grace time, and is not inside a slice, is away: it has
+// seen nothing of the guest clock since. A vCPU that finds its peer away
+// stops here until the peer is back and then removes from the clock the time
+// neither of them ran, including what passed before it arrived if it was
+// away itself (the usual case: one works under the platform lock, the other
+// queues for it). Neither executes guest code while the clock base moves:
+// the returning peer waits below for the hold to end. A vCPU about to halt
+// passes guard false: it only waits out a hold, it does not start one.
+static inline bool x86_smp_away(const X86SMPVCPU *v, const X86SMPVCPU *o, uint64_t beat, uint64_t now, uint64_t grace)
+{
+    return beat && now >= beat && now - beat >= grace && beat != v->hold_skip &&
+        !(__atomic_load_n(&o->slice_seq, __ATOMIC_ACQUIRE) & 1);
+}
+
+// The peer holds the clock for this vCPU. Let it finish moving the base.
+static inline void x86_smp_held(X86SMP *smp, X86SMPVCPU *v)
+{
+    while (__atomic_load_n(&smp->hold_cnt, __ATOMIC_SEQ_CST) && !__atomic_load_n(&smp->stop, __ATOMIC_ACQUIRE)) {
+#if defined(__aarch64__)
+        __asm__ volatile("yield");
+#endif
+    }
+    __atomic_store_n(&v->beat_cnt, x86_smp_host_counter(), __ATOMIC_SEQ_CST);
+}
+
+static inline void x86_smp_beat(X86SMP *smp, unsigned self, bool guard)
+{
+    X86SMPVCPU *v = &smp->vcpu[self];
+    uint64_t now = x86_smp_host_counter();
+    uint64_t last = __atomic_load_n(&v->beat_cnt, __ATOMIC_RELAXED), gap = last ? now - last : 0;
+    if (gap >= smp->cnt_freq / 50) {
+        v->gaps_20ms++;
+        v->gap_cnt += gap;
+        if (gap >= smp->cnt_freq / 10) v->gaps_100ms++;
+        if (gap > v->max_gap_cnt) v->max_gap_cnt = gap;
+    }
+    uint64_t grace = smp->stall_grace_cnt;
+    if (smp->ncpu != 2 || !grace) {
+        __atomic_store_n(&v->beat_cnt, now, __ATOMIC_SEQ_CST);
+        return;
+    }
+    X86SMPVCPU *o = &smp->vcpu[!self];
+    uint64_t stale = __atomic_load_n(&o->beat_cnt, __ATOMIC_SEQ_CST);
+    bool away = guard && x86_smp_away(v, o, stale, now, grace);
+    if (gap <= grace && !away) {
+        // The usual case. Publish, then look for a hold: its owner looks
+        // for this beat after raising it, so one of the two sees the other.
+        __atomic_store_n(&v->beat_cnt, now, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&smp->hold_cnt, __ATOMIC_SEQ_CST)) x86_smp_held(smp, v);
+        return;
+    }
+    // Back from a stall, or the peer is in one. Both may arrive together.
+    os_unfair_lock_lock(&smp->stall_lock);
+    if (__atomic_load_n(&smp->hold_cnt, __ATOMIC_SEQ_CST)) {
+        __atomic_store_n(&v->beat_cnt, now, __ATOMIC_SEQ_CST);
+        os_unfair_lock_unlock(&smp->stall_lock);
+        x86_smp_held(smp, v);
+        return;
+    }
+    stale = __atomic_load_n(&o->beat_cnt, __ATOMIC_SEQ_CST);
+    away = guard && x86_smp_away(v, o, stale, now, grace);
+    if (away) {
+        __atomic_store_n(&smp->hold_cnt, now | 1, __ATOMIC_SEQ_CST);
+        // The peer passed a checkpoint just now: it may be in guest code.
+        if (__atomic_load_n(&o->beat_cnt, __ATOMIC_SEQ_CST) != stale) {
+            __atomic_store_n(&smp->hold_cnt, 0, __ATOMIC_SEQ_CST);
+            away = false;
+        }
+    }
+    if (!away) {
+        __atomic_store_n(&v->beat_cnt, now, __ATOMIC_SEQ_CST);
+        os_unfair_lock_unlock(&smp->stall_lock);
+        return;
+    }
+    os_unfair_lock_unlock(&smp->stall_lock);
+    // Neither has run since the later of the two went away.
+    uint64_t mine = gap > grace ? last + grace : now, from = stale + grace > mine ? stale + grace : mine;
+    if (from > now) from = now;
+    bool expired = false;
+    struct timespec nap = { 0, 100000 };
+    for (;;) {
+        if (__atomic_load_n(&o->beat_cnt, __ATOMIC_SEQ_CST) != stale ||
+            __atomic_load_n(&smp->stop, __ATOMIC_ACQUIRE)) break;
+        // The peer may be waiting for this vCPU to act: never hold for long,
+        // nor twice for one stall.
+        if (x86_smp_host_counter() - now >= smp->stall_limit_cnt) { expired = true; break; }
+        nanosleep(&nap, NULL);
+    }
+    uint64_t end = x86_smp_host_counter(), held = end - from;
+    __atomic_fetch_add(&smp->host_t0_cnt, held, __ATOMIC_SEQ_CST);
+    smp->holds++;
+    smp->held_cnt += held;
+    if (held > smp->max_held_cnt) smp->max_held_cnt = held;
+    if (expired) { smp->hold_timeouts++; v->hold_skip = stale; }
+    __atomic_store_n(&v->beat_cnt, end, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&smp->hold_cnt, 0, __ATOMIC_SEQ_CST);
+}
+
 static inline void x86_smp_wait(X86SMP *smp, unsigned self, uint64_t deadline_ticks, bool check_monitor)
 {
     X86SMPVCPU *v = &smp->vcpu[self];
+    x86_smp_beat(smp, self, false);
+    __atomic_store_n(&v->beat_cnt, 0, __ATOMIC_SEQ_CST); // a halted processor is not stalled
     uint64_t now = x86_smp_now_ticks(smp);
     uint64_t wait_ns = 1000000u; // 1 ms cap so external PCI/USB IRQs stay crisp
     if (deadline_ticks) {

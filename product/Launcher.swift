@@ -1259,7 +1259,7 @@ enum NativeSnow {
     }
     static var resolution: String { panel(for: hostScreen(), choice: preference) }
     static let audioKey = "NativeSnowAdaptiveAudio"
-    static let windowCommands: Set<String> = ["show", "fullscreen", "display", "mute", "screenshot", "pause"]
+    static let windowCommands: Set<String> = ["show", "fullscreen", "display", "mute", "screenshot", "pause", "reset", "insert", "eject-cd", "eject-disk"]
     static func canSend(_ command: String, to child: Process) -> Bool {
         windowCommands.contains(command) || (["files", "export", "shutdown"].contains(command) && child.environment?["PT_SNOW_TOOLS"] != nil)
     }
@@ -1276,8 +1276,12 @@ enum NativeSnow {
         count == 2 ? ["PT_XNU_SMP": "2", "PT_XNU_SMP_HVF": "1"] : [:]
     }
     static func activeProcessors(_ selected: Int, network: SnowNetwork) -> Int {
-        // Saved desktops have hit a kernel panic with SMP and USB Ethernet.
-        network == .off ? processors(choice: selected) : 1
+        // Ethernet used to force one processor: saved desktops hit kernel
+        // panics ("pmap_flush_tlbs() timeout") when one processor's host
+        // thread stalled. The stall guard (x86_smp_beat) now keeps the guest
+        // clock still for those, with or without Ethernet.
+        _ = network
+        return processors(choice: selected)
     }
     static var specs: String { specs(for: activeProcessors(processors, network: SnowNetwork.remembered(for: disk))) }
     static func specs(for count: Int) -> String {
@@ -1557,8 +1561,8 @@ final class SnowSetup: NSObject {
         detail.toolTip = nil
         switch network {
         case .off: netHint.stringValue = "Snow Leopard will start without an Ethernet adapter."
-        case .isolated: netHint.stringValue = "Private address only. No internet or local network access. Ethernet uses one processor in this preview."
-        case .nat: netHint.stringValue = "Allows outbound connections to the internet and your local network. Ethernet uses one processor in this preview."
+        case .isolated: netHint.stringValue = "Private address only. No internet or local network access."
+        case .nat: netHint.stringValue = "Allows outbound connections to the internet and your local network."
         }
         do {
             guard let disk else { throw InstallError("Choose an installed disk to continue.") }

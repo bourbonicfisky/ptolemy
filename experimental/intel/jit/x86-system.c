@@ -3148,7 +3148,7 @@ static X86Step port_transfer(Decode *d,uint64_t a,unsigned bytes,bool out)
     uint16_t *pm_enable = p ? &p->pm_enable : &s->pm_enable;
     uint16_t *pm_control = p ? &p->pm_control : &s->pm_control;
     uint64_t now = sys_now_ticks(s);
-    bool bad = false;
+    bool bad = false, reset = false;
     if ((a == 0x21 || a == 0xa1) && bytes == 1) {
         if (out) pic_mask[a >> 7] = b;
         else b = pic_mask[a >> 7];
@@ -3178,10 +3178,23 @@ static X86Step port_transfer(Decode *d,uint64_t a,unsigned bytes,bool out)
             if (p && (b & 0x3c00)==0x3400)
                 __atomic_store_n(&p->power_off,1u,__ATOMIC_RELEASE);
         } else b = *pm_control | 1; // SCI enabled
+    } else if (a == 0xcf9 && bytes == 1) {
+        // Reset control register: a write with bits 1 and 2 resets the platform.
+        if (!out) b = 0;
+        else if ((b & 6) == 6) reset = true;
+    } else if ((a == 0x60 || a == 0x64) && bytes == 1) {
+        // No keyboard controller, only its reset line: status reads as idle
+        // and command 0xfe pulses reset. Nothing reads these before a restart.
+        if (!out) b = 0;
+        else if (a == 0x64 && b == 0xfe) reset = true;
     } else if (a == 0x408 && bytes == 4 && !out) {
         // ACPI 24-bit timer, 3.579545 MHz from the virtual 2 GHz TSC.
         b = ((__uint128_t)now * 3579545 / 2000000000) & 0xffffff;
     } else bad = true;
+    if (reset) {
+        s->reset_request = true;
+        if (p) __atomic_store_n(&p->reset,1u,__ATOMIC_RELEASE);
+    }
     if (p) os_unfair_lock_unlock(&p->platform_lock);
     // Only S5 is advertised. Keep a rejected sleep request distinct from
     // an unknown instruction and preserve the exact port and control word.

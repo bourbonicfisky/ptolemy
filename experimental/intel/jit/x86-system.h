@@ -48,6 +48,7 @@ typedef struct {
     unsigned apic_reads;
     uint32_t svr, tpr, ldr, dfr, lvt[6];
     uint16_t pm_enable, pm_control;
+    bool reset_request; // the guest asked for a platform reset
     uint64_t monitored_line;
     unsigned idle_waits;
     bool monitor_armed;

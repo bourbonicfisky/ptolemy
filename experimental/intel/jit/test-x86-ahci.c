@@ -285,6 +285,26 @@ int main(int argc, char **argv)
     issue(0x25,16,16384);
     issue(0x25,4,sizeof(ram)-2);
     assert(board.failures==2 && board.port[8]==0x451);
+    // A guest restart carries a temporary session's changes to the next attach.
+    int carry=snow_changes_export(&board);
+    assert(carry>=0);
+    assert(snow_detach(&board));
+    start(path);
+    assert(snow_changes_import(&board,carry));
+    issue(0x25,4,16384);
+    assert(ram[16384]==0xaa && ram[16895]==0xaa);
+    issue(0x25,10,16384);
+    assert(!ram[16384] && !board.failures);
+    assert(!snow_changes_import(&board,open("/dev/null",O_RDONLY))); // only before the first command
+    assert(snow_detach(&board));
+    start(path);
+    char junk[]="carry.XXXXXX";
+    int bad=mkstemp(junk);
+    assert(bad>=0 && !unlink(junk) && write(bad,"not a carry file",16)==16 && !lseek(bad,0,SEEK_SET));
+    assert(!snow_changes_import(&board,bad));
+    issue(0x25,4,16384);
+    assert(ram[16384]==0x55 && !board.failures);
+    puts("PASS temporary changes carried across a restart, rejected when late or malformed");
     assert(snow_detach(&board));
     start(path);
     char overlay[]="changes.XXXXXX";

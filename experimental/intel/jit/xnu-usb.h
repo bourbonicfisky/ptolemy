@@ -13,6 +13,9 @@
 #ifdef PT_SNOW_NET
 #include "snow-net.h"
 #endif
+#ifdef PT_SNOW_MEDIA
+#include "snow-media.h"
+#endif
 
 // The same controller, HID descriptors and host queues as the PowerPC board.
 // All transfers and interrupt assertions are owned by the CPU thread.
@@ -25,6 +28,9 @@ typedef struct {
     PtOhci ohci;
 #ifdef PT_SNOW_NET
     SnowNet net;
+#endif
+#ifdef PT_SNOW_MEDIA
+    SnowMedia media;
 #endif
 #ifdef PT_XNU_AUDIO
     SnowAudio audio;
@@ -119,6 +125,9 @@ static inline void snow_usb_init(SnowBoard *b, X86Memory *mem)
     PtUsbDevice speaker={&b->audio,snow_audio_reset,snow_audio_address,snow_audio_packet};
     pt_ohci_storage(&b->ohci,&speaker);
 #endif
+#ifdef PT_SNOW_MEDIA
+    snow_media_init(&b->media,&b->ohci);
+#endif
     b->ohci.bus_master=0;
     b->next_frame=2000000;
 }
@@ -139,6 +148,9 @@ static inline bool snow_usb_tick(SnowBoard *b, uint64_t ticks)
     }
 #endif
     bool dma=false;
+#ifdef PT_SNOW_MEDIA
+    snow_media_tick(&b->media,ticks);
+#endif
     // Guest time is 2 GHz. Bound catch-up after a long MWAIT.
     for (unsigned count=0;count<32 && b->next_frame<=ticks;count++) {
         if (!pt_ohci_needs_clock(&b->ohci)) {
@@ -159,6 +171,9 @@ static inline void snow_usb_destroy(SnowBoard *b)
 {
 #ifdef PT_SNOW_NET
     snow_net_close(&b->net);
+#endif
+#ifdef PT_SNOW_MEDIA
+    snow_media_destroy(&b->media);
 #endif
 #ifdef PT_XNU_AUDIO
     SnowAudio *a=&b->audio;

@@ -1103,6 +1103,31 @@ int main(void)
     s.smp=NULL;
     x86_smp_destroy(&power_smp);
     puts("PASS platform power off from second CPU");
+    // Reset control and the keyboard controller's reset pulse, one or two CPUs.
+    static const uint8_t reset_out[]={0xee,0xee,0xec,0xee};
+    setup(reset_out,sizeof reset_out);
+    s.frame.gpr[2]=0xcf9;
+    s.frame.gpr[0]=2; // reset type selected, not triggered
+    advance(1);
+    assert(!s.reset_request);
+    s.frame.gpr[0]=6;
+    advance(1);
+    assert(s.reset_request);
+    s.reset_request=false;
+    s.frame.gpr[2]=0x64;
+    advance(1);
+    assert(!(s.frame.gpr[0]&255) && !s.reset_request); // idle status
+    X86SMP reset_smp;
+    assert(x86_smp_init(&reset_smp,2,sizeof pages));
+    s.smp=&reset_smp;
+    s.apic_id=1;
+    s.frame.gpr[0]=0xfe;
+    advance(1);
+    assert(s.reset_request && reset_smp.reset);
+    s.smp=NULL;
+    s.reset_request=false;
+    x86_smp_destroy(&reset_smp);
+    puts("PASS platform reset by port 0xcf9 and by keyboard controller command 0xfe");
     short_exchange();
     compatibility();
     mapping_changes();

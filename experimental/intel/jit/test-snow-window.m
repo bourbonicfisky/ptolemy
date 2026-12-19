@@ -12,6 +12,8 @@ const PtPanelMode *xnu_panel;
 bool xnu_select_panel(const char *mode) { (void)mode; return false; }
 int pt_xnu_run(int argc,char **argv) { (void)argc; (void)argv; abort(); }
 void pt_xnu_pause(bool pause) { paused=pause; }
+static bool resets;
+void pt_xnu_reset(void) { resets=true; }
 void pt_audio_set_gain(float g) { gain=g; }
 int main(void)
 {
@@ -49,6 +51,35 @@ int main(void)
         assert(capture.target==view && [capture.keyEquivalent isEqual:@"g"]);
         [view toggleCapture:capture]; // No active window, must refuse.
         assert(!view.captured);
+        assert([display itemWithTitle:@"Capture Mouse Automatically"].target==view && view.captureItem==capture);
+        pt_xnu_cursor(false);
+        [view autoCaptureTick]; // Offscreen and inactive: never eligible.
+        assert(!view.captured);
+        pt_xnu_cursor(true);
+        const uint64_t ms=1000000;
+        XnuAutoCapture a={0};
+        xnu_auto_cursor(&a,false,1000*ms); // typing hides the cursor
+        assert(!xnu_auto_decide(&a,false,false,true,5000*ms));
+        for (unsigned i=0;i<20;i++) xnu_auto_moved(&a,5000*ms+i*ms); // a quick flick before the guest reacts
+        assert(!xnu_auto_decide(&a,false,false,true,5030*ms));
+        xnu_auto_cursor(&a,true,5040*ms); // and the guest shows it again
+        assert(!xnu_auto_decide(&a,false,false,true,9000*ms));
+        xnu_auto_cursor(&a,false,10000*ms); // a game hides it and keeps it hidden
+        for (unsigned i=0;i<20;i++) xnu_auto_moved(&a,10100*ms+i*10*ms);
+        assert(!xnu_auto_decide(&a,false,false,true,10450*ms)); // too soon after it was hidden
+        assert(!xnu_auto_decide(&a,false,false,false,10800*ms)); // pointer elsewhere
+        assert(xnu_auto_decide(&a,false,false,true,10800*ms)==XNU_AUTO_CAPTURE);
+        assert(!xnu_auto_decide(&a,true,true,true,20000*ms));
+        xnu_auto_released(&a); // Control-Option while the game still hides it
+        assert(!xnu_auto_decide(&a,false,false,true,30000*ms));
+        xnu_auto_cursor(&a,true,31000*ms);
+        assert(!xnu_auto_decide(&a,true,true,true,31100*ms)); // a brief flash is not a release
+        assert(xnu_auto_decide(&a,true,true,true,31250*ms)==XNU_AUTO_RELEASE);
+        assert(!xnu_auto_decide(&a,true,false,true,40000*ms)); // a capture the user asked for stays
+        xnu_auto_cursor(&a,false,41000*ms);
+        for (unsigned i=0;i<8;i++) xnu_auto_moved(&a,41100*ms+i*100*ms);
+        assert(xnu_auto_decide(&a,false,false,true,42000*ms)==XNU_AUTO_CAPTURE); // declined ended with the cursor's return
+        puts("PASS automatic capture: typing and quick motion ignored, sustained hidden motion captures, return releases");
         PtHid devices[3];
         for (unsigned i=0;i<3;i++) pt_hid_init(devices+i,i);
         pt_xnu_input(devices);

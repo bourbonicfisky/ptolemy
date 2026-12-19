@@ -56,17 +56,29 @@ void pt_ohci_init(PtOhci *o, PtRam ram, PtHid *keyboard, PtHid *mouse, PtHid *ta
             o->device[k] = nd_ohci_hid(hid[k]);
     nd_ohci_reset(o);
 }
-void pt_ohci_storage(PtOhci *o, const PtUsbDevice *device) {
-    o->device[3] = device ? *device : (PtUsbDevice){0};
-    o->ports[3] = 0x10000 | 0x100 | (device ? 1 : 0);
-    o->reset_ticks[3] = 0;
-    if (o->default_port == 3)
+void pt_ohci_plug(PtOhci *o, unsigned port, const PtUsbDevice *device) {
+    if (port < 3 || port >= o->nports)
+        return;
+    o->device[port] = device ? *device : (PtUsbDevice){0};
+    o->ports[port] = 0x10000 | 0x100 | (device ? 1 : 0);
+    o->reset_ticks[port] = 0;
+    if (o->default_port == (int)port)
         o->default_port = -1;
     o->reg[3] |= 0x40;
     nd_ohci_irq(o);
 }
+void pt_ohci_storage(PtOhci *o, const PtUsbDevice *device) {
+    pt_ohci_plug(o, 3, device);
+}
+void pt_ohci_ports(PtOhci *o, unsigned count) {
+    if (count < 4 || count > sizeof o->ports / sizeof *o->ports)
+        return;
+    o->nports = count;
+    nd_ohci_reset(o);
+}
 void pt_ohci_camera(PtOhci *o, const PtUsbDevice *device) {
-    o->nports = 5;
+    if (o->nports < 5)
+        o->nports = 5;
     o->device[4] = *device;
     nd_ohci_reset(o);
 }
