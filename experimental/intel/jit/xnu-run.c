@@ -13,6 +13,40 @@
 #include "x86-dbt.h"
 #include "xnu-observe.h"
 #include "snow-idle.h"
+#include "../../../include/cpu_pace.h"
+static _Atomic unsigned xnu_cpu_speed=100;
+unsigned pt_xnu_cpu_speed(unsigned percent)
+{
+    if (percent>=1 && percent<=100) atomic_store_explicit(&xnu_cpu_speed,percent,memory_order_relaxed);
+    return atomic_load_explicit(&xnu_cpu_speed,memory_order_relaxed);
+}
+static inline void xnu_apply_cpu_pace(PtCpuPace *pace, uint64_t *budget, X86SMP *smp, unsigned apic_id)
+{
+    unsigned speed=atomic_load_explicit(&xnu_cpu_speed,memory_order_relaxed);
+    if (speed>=100) {
+        if (pace->percent) *pace=(PtCpuPace){0};
+        return;
+    }
+    if (*budget>16384) *budget=16384;
+    for (;;) {
+        uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        uint64_t resume=pt_cpu_pace(pace,speed,now);
+        if (!resume || now>=resume) break;
+        uint64_t wait_ns=resume-now;
+        if (wait_ns>1000000) wait_ns=1000000;
+        struct timespec ts={0,(long)wait_ns};
+        nanosleep(&ts,NULL);
+        if (smp) {
+            x86_smp_beat(smp,apic_id,true);
+            if (__atomic_load_n(&smp->stop,__ATOMIC_ACQUIRE)) break;
+        }
+        unsigned next=atomic_load_explicit(&xnu_cpu_speed,memory_order_relaxed);
+        if (next!=speed) {
+            speed=next;
+            if (speed>=100) { *pace=(PtCpuPace){0}; break; }
+        }
+    }
+}
 #ifdef PT_SNOW_MEDIA
 #include "snow-media.h"
 // The running machine's media slot, for the viewer's threads.
@@ -988,6 +1022,7 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
 #endif
     uint64_t last_desk_ticks=0, last_input_ticks=0;
     SnowIdleClock pace={0};
+    PtCpuPace cpu_pace={0};
 #ifdef PT_XNU_AUDIO
     SnowPlaybackClock playback={0};
     const char *sync_audio=getenv("PT_XNU_AUDIO_CLOCK");
@@ -1056,9 +1091,17 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
             if (tools_auto<0) tools_auto=getenv("PT_SNOW_TOOLS") && getenv("PT_SNOW_TOOLS_AUTO");
             if (!tools_online && sb_status()) {
                 tools_online=true;
+                if (sb_updated()) {
+                    atomic_store(&xnu_tools_pending,false);
+                    tools_auto=0;
+                    puts("Sharing helper online");
+                } else {
+                    puts("Sharing helper outdated; will upgrade from PTTOOLS");
+                }
+            } else if (tools_online && tools_auto>0 && sb_updated()) {
                 atomic_store(&xnu_tools_pending,false);
                 tools_auto=0;
-                puts("Sharing helper online");
+                puts("Sharing helper upgraded");
             }
             if (tools_auto>0) {
                 if (!pt_xnu_desktop()) {
@@ -1441,6 +1484,7 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
                 (check && board && seen[SPAWN] && seen[SYSCALL] && seen[MOUNT] && seen[INIT]) ||
                 (check && !board && seen[TIMER] && (kext || pc<XNU_BASE)))
                 budget=1;
+            xnu_apply_cpu_pace(&cpu_pace,&budget,s->smp,0);
             native=x86_dbt_dispatch(dbt,mem,s,(unsigned)budget,user ? NULL : watch);
             if (board && board->commands!=commands && !board->ram_written) x86_dbt_flush(dbt);
         }
@@ -1834,6 +1878,7 @@ static void *ap_vcpu_main(void *opaque)
         mem.cr3 = 0;
         if (dbt) x86_dbt_flush(dbt);
         printf("SMP AP1 started via SIPI vector=0x%02x (phys 0x%x)\n", vec, vec << 12);
+        PtCpuPace ap_pace={0};
         while (!__atomic_load_n(&smp->stop, __ATOMIC_ACQUIRE)) {
             x86_smp_beat(smp,1,true);
 #ifdef PT_XNU_WINDOW
@@ -1856,7 +1901,9 @@ static void *ap_vcpu_main(void *opaque)
                 }
             }
             if (dbt) {
-                unsigned n = x86_dbt_dispatch(dbt, &mem, &cpu, 131072, watch);
+                uint64_t ap_budget=131072;
+                xnu_apply_cpu_pace(&ap_pace,&ap_budget,smp,1);
+                unsigned n = x86_dbt_dispatch(dbt, &mem, &cpu, (unsigned)ap_budget, watch);
                 if (n) {
                     a->steps += n;
                     __atomic_store_n(&v->steps, a->steps, __ATOMIC_RELAXED);
@@ -2121,6 +2168,11 @@ int main(int argc, char **argv)
     if (valid && disk) snow_efi_restore(board,mem.ram+X86_EFI_VARS);
 #endif
     cpu.fast_x87 = !getenv("PT_XNU_EXACT_X87");
+    const char *speed_env=getenv("PT_CPU_SPEED");
+    if (speed_env && *speed_env) {
+        long pct=strtol(speed_env,NULL,10);
+        if (pct>=1 && pct<=100) atomic_store_explicit(&xnu_cpu_speed,(unsigned)pct,memory_order_relaxed);
+    }
     X86SMP smp_state;
     bool smp_active = false;
     if (valid && (ncpu > 1 || smp_uni)) {

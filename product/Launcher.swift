@@ -44,6 +44,7 @@ enum Art {
     static let metal = image("launcher-metal.jpg")
     /* The system's emblem: assets/guest-<name>.png, 256 px (NSImage(named:) keeps it once loaded). */
     static func tile(_ guest: Guest) -> NSImage? { guest == .bios ? NSApp.applicationIconImage : NSImage(named: "guest-\(guest.rawValue)") }
+    static let snowTile = image("guest-snow-leopard.png") ?? NSImage(systemSymbolName: "snowflake", accessibilityDescription: "Snow Leopard")
     /* Inside the stage: Lucida Grande, the system font of both guests (it is still installed on macOS), else the system's. */
     static let cjk = ["ja", "zh-Hans"].contains(Bundle.main.preferredLocalizations.first ?? "")
     static func font(_ size: CGFloat, bold: Bool = false) -> NSFont {
@@ -603,12 +604,12 @@ final class StageView: NSView {
         dock.look = k
         dock.items.forEach { $0.isEnabled = model.actionsEnabled }
         let has = model.guest != nil
-        plate.image = model.snow ? NSImage(systemSymbolName: "snowflake", accessibilityDescription: "Snow Leopard") : model.guest.flatMap(Art.tile)
+        plate.image = model.snow ? Art.snowTile : model.guest.flatMap(Art.tile)
         plate.isHidden = !has
         hint.isHidden = has
         dock.isHidden = !has
         [sharedHead, sharedText, netHead, netText].forEach { $0.isHidden = !has || (model.snow && model.snowNetwork.isEmpty) }
-        dock.items.last?.title = model.snow ? "Remove…" : "Move to Trash…"
+        dock.items.last?.title = model.snow ? PT("Remove…") : PT("Move to Trash…")
         if model.busy { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
         spinner.appearance = NSAppearance(named: .aqua)  // on the white well
         needsLayout = true
@@ -734,7 +735,7 @@ final class MachineCell: NSTableCellView {
         name.stringValue = m.name
         system.stringValue = m.system
         state.stringValue = m.state
-        tile.image = m.guest.flatMap(Art.tile) ?? NSImage(systemSymbolName: m.snow ? "snowflake" : "questionmark.square.dashed", accessibilityDescription: nil)
+        tile.image = m.snow ? Art.snowTile : (m.guest.flatMap(Art.tile) ?? NSImage(systemSymbolName: "questionmark.square.dashed", accessibilityDescription: nil))
         dot.isHidden = !m.running
     }
 }
@@ -1366,34 +1367,34 @@ func mainMenu(target: AnyObject) -> NSMenu {
             ]))
     #if SNOW_PRIMARY
     let choices = (["auto"] + NativeSnow.panels).map { mode -> NSMenuItem in
-        let title = mode == "auto" ? "Fit to Display" : mode.replacingOccurrences(of: "x", with: " × ")
+        let title = mode == "auto" ? PT("Fit to Display") : mode.replacingOccurrences(of: "x", with: " × ")
         let entry = item(title, #selector(PtolemyApp.chooseSnowPanel(_:)), to: target)
         entry.representedObject = mode
         entry.state = NativeSnow.preference == mode ? .on : .off
         return entry
     }
-    let machine = bar.item(withTitle: "Machine")?.submenu
-    machine?.insertItem(menu("Snow Leopard Resolution", choices), at: 2)
-    machine?.insertItem(item("Snow Leopard Setup…", #selector(PtolemyApp.setupSnow), to: target), at: 2)
-    let save = item("Keep Snow Leopard Changes", #selector(PtolemyApp.toggleSnowChanges(_:)), to: target)
+    let machine = bar.item(withTitle: PT("Machine"))?.submenu
+    machine?.insertItem(menu(PT("Snow Leopard Resolution"), choices), at: 2)
+    machine?.insertItem(item(PT("Snow Leopard Setup…"), #selector(PtolemyApp.setupSnow), to: target), at: 2)
+    let save = item(PT("Keep Snow Leopard Changes"), #selector(PtolemyApp.toggleSnowChanges(_:)), to: target)
     save.state = NativeSnow.keepChanges ? .on : .off
     machine?.insertItem(save, at: 4)
-    let sharing = item("Enable Snow Leopard Sharing Tools", #selector(PtolemyApp.toggleSharing(_:)), to: target)
+    let sharing = item(PT("Enable Snow Leopard Sharing Tools"), #selector(PtolemyApp.toggleSharing(_:)), to: target)
     sharing.state = NativeSnow.sharing ? .on : .off
     machine?.insertItem(sharing, at: 5)
     let cores = [1, 2].map { count -> NSMenuItem in
-        let entry = item(count == 1 ? "1 Processor" : "2 Processors (Experimental)",
+        let entry = item(count == 1 ? PT("1 Processor") : PT("2 Processors (Experimental)"),
                          #selector(PtolemyApp.chooseSnowProcessors(_:)), to: target)
         entry.tag = count
         entry.state = NativeSnow.processors == count ? .on : .off
         return entry
     }
-    machine?.insertItem(menu("Snow Leopard Processors", cores), at: 4)
-    let audio = item("Adaptive Snow Leopard Audio (Experimental)", #selector(PtolemyApp.toggleSnowAudio(_:)), to: target)
+    machine?.insertItem(menu(PT("Snow Leopard Processors"), cores), at: 4)
+    let audio = item(PT("Adaptive Snow Leopard Audio (Experimental)"), #selector(PtolemyApp.toggleSnowAudio(_:)), to: target)
     audio.state = NativeSnow.adaptiveAudio ? .on : .off
-    audio.toolTip = "Adjust playback timing to reduce crackling. May change how music sounds. Applies at next startup."
+    audio.toolTip = PT("Adjust playback timing to reduce crackling. May change how music sounds. Applies at next startup.")
     machine?.insertItem(audio, at: 7)
-    machine?.insertItem(item("Grow Snow Leopard Disk…", #selector(PtolemyApp.growSnowDisk), to: target), at: 8)
+    machine?.insertItem(item(PT("Grow Snow Leopard Disk…"), #selector(PtolemyApp.growSnowDisk), to: target), at: 8)
     #endif
     bar.addItem(
         menu(
@@ -1427,9 +1428,9 @@ enum SnowNetwork: String, CaseIterable {
     case off, isolated, nat
     var title: String {
         switch self {
-        case .off: return "Off"
-        case .isolated: return "Isolated (DHCP only)"
-        case .nat: return "Shared (NAT)"
+        case .off: return PT("Off")
+        case .isolated: return PT("Isolated (DHCP only)")
+        case .nat: return PT("Shared (NAT)")
         }
     }
     static let preferenceKey = "SnowEthernetMode"
@@ -1445,9 +1446,9 @@ enum SnowWeb: String, CaseIterable {
     static let key = "NativeSnowWeb"
     var title: String {
         switch self {
-        case .modern: return "Modern pages (WebKit)"
-        case .gateway: return "HTTPS gateway only"
-        case .direct: return "Direct connections"
+        case .modern: return PT("Modern pages (WebKit)")
+        case .gateway: return PT("HTTPS gateway only")
+        case .direct: return PT("Direct connections")
         }
     }
     static func saved(in d: UserDefaults) -> SnowWeb {
@@ -1490,7 +1491,7 @@ enum NativeSnow {
     static var resolution: String { panel(for: hostScreen(), choice: preference) }
     static let audioKey = "NativeSnowAdaptiveAudio"
     // Shut Down needs no helper: without one the viewer presses the power key.
-    static let windowCommands: Set<String> = ["quit-shutdown", "show", "fullscreen", "display", "mute", "screenshot", "pause", "reset", "shutdown",
+    static let windowCommands: Set<String> = ["quit-shutdown", "show", "fullscreen", "display", "mute", "screenshot", "pause", "cpu-speed", "reset", "shutdown",
                                               "forcequit", "insert", "insert-disk", "eject-cd", "eject-disk"]
     static func canSend(_ command: String, to child: Process) -> Bool {
         windowCommands.contains(command) || (["files", "export", "tools"].contains(command) && child.environment?["PT_SNOW_TOOLS"] != nil)
@@ -1523,6 +1524,32 @@ enum NativeSnow {
     static func memoryEnvironment(_ gigabytes: Int) -> [String: String] {
         memory(choice: gigabytes) == 1 ? [:] : ["PT_XNU_RAM": String(memory(choice: gigabytes))]
     }
+    static let speedKey = "NativeSnowCPUSpeed"
+    static let hostCore2MHz = [("M1", 1650), ("M2", 1850), ("M3", 2150), ("M4", 2600), ("M5", 2900)].first { hostChip.hasPrefix("Apple " + $0.0) }?.1 ?? 2600
+    static var speedSteps: [(percent: Int, name: String)] {
+        var steps = [(percent: Int, name: String)]()
+        for mhz in [800, 1000, 1200, 1500, 1660, 1830, 2000, 2160, 2400] {
+            let p = Int((Double(mhz) * 100 / Double(hostCore2MHz)).rounded())
+            if p >= 1 && p <= 99 && p != steps.last?.percent {
+                steps.append((p, (mhz < 1830 ? "Core Duo " : "Core 2 Duo ") + mhzText(mhz)))
+            }
+        }
+        let top = steps.last?.percent ?? 0
+        for p in [50, 75] where p > top + 10 { steps.append((p, "M · \(p)%")) }
+        return steps + [(100, "M")]
+    }
+    static func speed(_ value: Int) -> Int { (1...100).contains(value) ? value : 100 }
+    static var cpuSpeed: Int {
+        let v = UserDefaults.standard.integer(forKey: speedKey)
+        return v == 0 ? 100 : speed(v)
+    }
+    static func speedEnvironment(_ percent: Int, check: Bool = false) -> [String: String] {
+        guard !check else { return [:] }
+        var env = ["PT_CPU_STEPS": speedSteps.map { "\($0.percent):\($0.name)" }.joined(separator: "|")]
+        let clamped = speed(percent)
+        if clamped < 100 { env["PT_CPU_SPEED"] = String(clamped) }
+        return env
+    }
     static var specs: String { specs(for: activeProcessors(processors, network: SnowNetwork.remembered(for: disk))) }
     static func specs(for count: Int, memory gigabytes: Int = memory) -> String {
         return "Radeon X1600 · \(videoMemory) MB · Metal · \(count == 2 ? "2 CPUs" : "1 CPU") · \(gigabytes) GB · "
@@ -1537,12 +1564,12 @@ enum NativeSnow {
     static var keepChanges: Bool { UserDefaults.standard.bool(forKey: saveKey) }
     static var note: String {
         #if SNOW_PRIMARY
-        if !hasSessionChoice { return "Choose whether to keep changes when you first start Snow Leopard." }
+        if !hasSessionChoice { return PT("Choose whether to keep changes when you first start Snow Leopard.") }
         if keepChanges {
-            return "Changes are saved beside the disk. Shut down from the guest Apple menu before closing."
+            return PT("Changes are saved beside the disk. Shut down from the guest Apple menu before closing.")
         }
         #endif
-        return "Temporary session. Closing the guest window discards changes. Saved overlays are not loaded."
+        return PT("Temporary session. Closing the guest window discards changes. Saved overlays are not loaded.")
     }
     static let fm = FileManager.default
     static var hasSessionChoice: Bool { UserDefaults.standard.object(forKey: saveKey) != nil }
@@ -1708,7 +1735,8 @@ enum NativeSnow {
         let child = Process()
         child.executableURL = viewer
         child.arguments = [check ? "--check-desktop" : "--disk", disk.path] + files.map { $0.path }
-        child.environment = ["PT_OSK_FILE": key.path, "HOME": fm.homeDirectoryForCurrentUser.path,
+        child.environment = ["PT_OSK_FILE": key.path, "PT_GUEST_SYSTEM": "Snow Leopard",
+                             "HOME": fm.homeDirectoryForCurrentUser.path,
                              "TMPDIR": fm.temporaryDirectory.path, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
         #if SNOW_PRIMARY
         if let installer, !check { child.environment?["PT_SNOW_INSTALLER"] = installer.path }
@@ -1729,6 +1757,7 @@ enum NativeSnow {
         let count = activeProcessors(processorOverride ?? processors, network: check ? .off : network)
         child.environment?.merge(processorEnvironment(count)) { _, new in new }
         child.environment?.merge(memoryEnvironment(memory)) { _, new in new }
+        child.environment?.merge(speedEnvironment(cpuSpeed, check: check)) { _, new in new }
         if !check && network != .off {
             child.environment?["PT_SNOW_NET"] = network.rawValue
         }
@@ -1802,6 +1831,7 @@ struct SnowMachine: Codable, Equatable {
     var smc: String?
     var panel = "auto"
     var processors = 1
+    var cpuSpeed: Int?      // 1..100%; nil: 100 (unrestricted)
     var videoMemory: Int?
     var renderScale: String?
     var web: String?
@@ -1841,6 +1871,8 @@ enum SnowLibrary {
         machine.smc = d.url(forKey: "NativeSnowSMC")?.path
         machine.panel = d.string(forKey: "NativeSnowPanel") ?? "auto"
         machine.processors = d.integer(forKey: "NativeSnowProcessors") == 2 ? 2 : 1
+        let spd = d.integer(forKey: "NativeSnowCPUSpeed")
+        machine.cpuSpeed = (1...99).contains(spd) ? spd : nil
         machine.memory = [2, 4].contains(d.integer(forKey: "NativeSnowMemory")) ? d.integer(forKey: "NativeSnowMemory") : 1
         machine.keepChanges = d.object(forKey: NativeSnow.saveKey) as? Bool
         machine.sharing = d.object(forKey: NativeSnow.sharingKey) as? Bool ?? true
@@ -1861,6 +1893,7 @@ enum SnowLibrary {
         url(machine.smc, "NativeSnowSMC")
         d.set(machine.panel, forKey: "NativeSnowPanel")
         d.set(machine.processors, forKey: "NativeSnowProcessors")
+        if let spd = machine.cpuSpeed, (1...99).contains(spd) { d.set(spd, forKey: "NativeSnowCPUSpeed") } else { d.removeObject(forKey: "NativeSnowCPUSpeed") }
         d.set([2, 4].contains(machine.memory ?? 1) ? machine.memory ?? 1 : 1, forKey: "NativeSnowMemory")
         if let keep = machine.keepChanges { d.set(keep, forKey: NativeSnow.saveKey) } else { d.removeObject(forKey: NativeSnow.saveKey) }
         d.set(machine.sharing, forKey: NativeSnow.sharingKey)
@@ -2045,9 +2078,10 @@ final class SnowSetup: NSObject {
     private let nameField = NSTextField(string: "")
     private let panel = NSPopUpButton(frame: .zero, pullsDown: false)
     private let cores = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let speed = SpeedSlider()
     private let ram = NSPopUpButton(frame: .zero, pullsDown: false)
-    private let tools = NSButton(checkboxWithTitle: "Sharing tools: clipboard, files, drag and drop", target: nil, action: nil)
-    private let audio = NSButton(checkboxWithTitle: "Adaptive audio (experimental)", target: nil, action: nil)
+    private let tools = NSButton(checkboxWithTitle: PT("Sharing tools: clipboard, files, drag and drop"), target: nil, action: nil)
+    private let audio = NSButton(checkboxWithTitle: PT("Adaptive audio (experimental)"), target: nil, action: nil)
     var hasName: Bool { !nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     var name: String {
         let text = nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2055,6 +2089,7 @@ final class SnowSetup: NSObject {
     }
     var resolution: String { panel.selectedItem?.representedObject as? String ?? "auto" }
     var processors: Int { cores.indexOfSelectedItem == 1 ? 2 : 1 }
+    var cpuSpeed: Int { speed.percent }
     var memory: Int { NativeSnow.memory(choice: ram.selectedTag()) }
     var sharing: Bool { tools.state == .on }
     var adaptiveAudio: Bool { audio.state == .on }
@@ -2067,57 +2102,70 @@ final class SnowSetup: NSObject {
         self.key = key
         self.installer = installer
         super.init()
-        alert.messageText = machine == nil ? "Set up Snow Leopard" : "Snow Leopard Settings"
-        alert.informativeText = "Choose an installed QCOW2 disk, or make a new disk and choose your Snow Leopard installer image, and your own AppleSMC file."
-        alert.addButton(withTitle: "Start")
-        alert.addButton(withTitle: "Cancel")
-        alert.addButton(withTitle: "Save")
+        alert.messageText = machine == nil ? PT("Set up Snow Leopard") : PT("Snow Leopard Settings")
+        alert.informativeText = PT("Choose an installed QCOW2 disk, or make a new disk and choose your Snow Leopard installer image, and your own AppleSMC file.")
+        alert.addButton(withTitle: PT("Start"))
+        alert.addButton(withTitle: PT("Cancel"))
+        alert.addButton(withTitle: PT("Save"))
         startable = canStart
         nameField.stringValue = machine?.name ?? ""
         nameField.placeholderString = "Snow Leopard"
         for mode in ["auto"] + NativeSnow.panels {
-            panel.addItem(withTitle: mode == "auto" ? "Fit to Display" : mode.replacingOccurrences(of: "x", with: " × "))
+            panel.addItem(withTitle: mode == "auto" ? PT("Fit to Display") : mode.replacingOccurrences(of: "x", with: " × "))
             panel.lastItem?.representedObject = mode
         }
         let chosen = machine?.panel ?? NativeSnow.preference
         panel.selectItem(at: max(0, (["auto"] + NativeSnow.panels).firstIndex(of: chosen) ?? 0))
-        cores.addItems(withTitles: ["1 processor", "2 processors (experimental)"])
+        cores.addItems(withTitles: [PT("1 processor"), PT("2 processors (experimental)")])
         cores.selectItem(at: (machine?.processors ?? NativeSnow.processors) == 2 ? 1 : 0)
+        speed.steps = NativeSnow.speedSteps
+        speed.minValue = 0
+        speed.maxValue = Double(speed.steps.count - 1)
+        speed.numberOfTickMarks = speed.steps.count
+        speed.allowsTickMarkValuesOnly = true
+        let savedSpeed = machine?.cpuSpeed ?? NativeSnow.cpuSpeed
+        speed.doubleValue = Double(speed.steps.firstIndex { $0.percent >= savedSpeed } ?? speed.steps.count - 1)
+        speed.isContinuous = true
+        speed.target = speed
+        speed.action = #selector(SpeedSlider.changed)
+        speed.widthAnchor.constraint(equalToConstant: 145).isActive = true
+        speed.setAccessibilityLabel(PT("CPU speed in percent"))
+        speed.changed()
         for gigabytes in NativeSnow.memoryChoices {
-            ram.addItem(withTitle: "\(gigabytes) GB")
+            ram.addItem(withTitle: PT("%@ GB", gigabytes))
             ram.lastItem?.tag = gigabytes
         }
         ram.selectItem(withTag: NativeSnow.memory(choice: machine?.memory ?? NativeSnow.memory))
-        ram.toolTip = "Takes effect at the next start."
+        ram.toolTip = PT("Takes effect at the next start.")
         tools.state = (machine?.sharing ?? NativeSnow.sharing) ? .on : .off
-        tools.toolTip = "Adds a PTTOOLS disk and installs the sharing helper in Snow Leopard when its desktop first appears. Any guest application can read what you send."
+        tools.toolTip = PT("Adds a PTTOOLS disk and installs the sharing helper in Snow Leopard when its desktop first appears. Any guest application can read what you send.")
         audio.state = (machine?.adaptiveAudio ?? NativeSnow.adaptiveAudio) ? .on : .off
-        audio.toolTip = "Adjust playback timing to reduce crackling. May change how music sounds."
+        audio.toolTip = PT("Adjust playback timing to reduce crackling. May change how music sounds.")
         var rows = [[NSView]]()
-        rows.append([NSTextField(labelWithString: "Name"), nameField, NSGridCell.emptyContentView])
-        for (i, name) in ["Disk", "Boot files", "AppleSMC", "Installer"].enumerated() {
-            let button = NSButton(title: "Choose…", target: self, action: #selector(pick(_:)))
+        rows.append([NSTextField(labelWithString: PT("Name")), nameField, NSGridCell.emptyContentView])
+        for (i, name) in [PT("Disk"), PT("Boot files"), "AppleSMC", PT("Installer")].enumerated() {
+            let button = NSButton(title: PT("Choose…"), target: self, action: #selector(pick(_:)))
             button.tag = i
-            button.setAccessibilityLabel("Choose " + name)
+            button.setAccessibilityLabel(PT("Choose %@", name))
             paths[i].lineBreakMode = .byTruncatingMiddle
             paths[i].setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             // A second button: a new blank disk, or no boot files or installer image at all.
             var buttons: [NSView] = [button]
             if i != 2 {
-                let other = NSButton(title: i == 0 ? "New…" : "None", target: self, action: i == 0 ? #selector(newDisk) : #selector(clear(_:)))
+                let other = NSButton(title: i == 0 ? PT("New…") : PT("None"), target: self, action: i == 0 ? #selector(newDisk) : #selector(clear(_:)))
                 other.tag = i
-                other.setAccessibilityLabel(i == 0 ? "New Disk" : "No " + name)
+                other.setAccessibilityLabel(i == 0 ? PT("New Disk") : PT("No %@", name))
                 buttons.append(other)
             }
             let pair = NSStackView(views: buttons)
             pair.spacing = 6
             rows.append([NSTextField(labelWithString: name), paths[i], pair])
         }
-        mode.addItems(withTitles: ["Choose a session…", "Keep changes beside the disk", "Temporary session"])
+        mode.addItems(withTitles: [PT("Choose a session…"), PT("Keep changes beside the disk"), PT("Temporary session")])
         mode.selectItem(at: NativeSnow.hasSessionChoice ? (NativeSnow.keepChanges ? 1 : 2) : 0)
         mode.target = self
         mode.action = #selector(update)
-        rows.append([NSTextField(labelWithString: "Session"), mode, NSGridCell.emptyContentView])
+        rows.append([NSTextField(labelWithString: PT("Session")), mode, NSGridCell.emptyContentView])
         ethernet.addItems(withTitles: SnowNetwork.allCases.map { $0.title })
         ethernet.selectItem(withTitle: (machine.flatMap { SnowNetwork(rawValue: $0.network) } ?? SnowNetwork.remembered(for: disk)).title)
         webMode.addItems(withTitles: SnowWeb.allCases.map { $0.title })
@@ -2125,23 +2173,26 @@ final class SnowSetup: NSObject {
         webMode.target = self
         webMode.action = #selector(update)
         for mb in NativeSnow.vramChoices {
-            video.addItem(withTitle: mb == 256 ? "256 MB (recommended for 1080p)" : "\(mb) MB")
+            video.addItem(withTitle: mb == 256 ? PT("256 MB (recommended for 1080p)") : PT("%@ MB", mb))
             video.lastItem?.tag = mb
         }
         video.selectItem(withTag: NativeSnow.vram(machine?.videoMemory ?? NativeSnow.videoMemory))
-        graphics.addItems(withTitles: renderScales.map { $0 == "1" ? "As the System Draws" : "\($0)× Sharper" })
+        graphics.addItems(withTitles: renderScales.map { $0 == "1" ? PT("As the System Draws") : PT("%@× Sharper", $0.replacingOccurrences(of: ".", with: Locale.current.decimalSeparator ?? ".")) })
         graphics.selectItem(at: renderScales.firstIndex(of: NativeSnow.scale(machine?.renderScale)) ?? 0)
         ethernet.target = self
         ethernet.action = #selector(update)
-        rows.append([NSTextField(labelWithString: "Network"), ethernet, NSGridCell.emptyContentView])
-        rows.append([NSTextField(labelWithString: "Web pages"), webMode, NSGridCell.emptyContentView])
-        rows.append([NSTextField(labelWithString: "Display"), panel, NSGridCell.emptyContentView])
-        rows.append([NSTextField(labelWithString: "Graphics memory"), video, NSGridCell.emptyContentView])
-        rows.append([NSTextField(labelWithString: "3D Graphics"), graphics, NSGridCell.emptyContentView])
-        rows.append([NSTextField(labelWithString: "Processors"), cores, NSGridCell.emptyContentView])
-        rows.append([NSTextField(labelWithString: "Memory"), ram, NSGridCell.emptyContentView])
-        rows.append([NSTextField(labelWithString: "Sharing"), tools, NSGridCell.emptyContentView])
-        rows.append([NSTextField(labelWithString: "Sound"), audio, NSGridCell.emptyContentView])
+        rows.append([NSTextField(labelWithString: PT("Network")), ethernet, NSGridCell.emptyContentView])
+        rows.append([NSTextField(labelWithString: PT("Web pages")), webMode, NSGridCell.emptyContentView])
+        rows.append([NSTextField(labelWithString: PT("Display")), panel, NSGridCell.emptyContentView])
+        rows.append([NSTextField(labelWithString: PT("Graphics memory")), video, NSGridCell.emptyContentView])
+        rows.append([NSTextField(labelWithString: PT("3D Graphics")), graphics, NSGridCell.emptyContentView])
+        rows.append([NSTextField(labelWithString: PT("Processors")), cores, NSGridCell.emptyContentView])
+        let pace = NSStackView(views: [speed, speed.label])
+        pace.spacing = 8
+        rows.append([NSTextField(labelWithString: PT("CPU Speed")), pace, NSGridCell.emptyContentView])
+        rows.append([NSTextField(labelWithString: PT("Memory")), ram, NSGridCell.emptyContentView])
+        rows.append([NSTextField(labelWithString: PT("Sharing")), tools, NSGridCell.emptyContentView])
+        rows.append([NSTextField(labelWithString: PT("Sound")), audio, NSGridCell.emptyContentView])
         let grid = NSGridView(views: rows)
         grid.rowSpacing = 5
         grid.rowAlignment = .firstBaseline
@@ -2166,10 +2217,10 @@ final class SnowSetup: NSObject {
         let picker = NSOpenPanel()
         picker.canChooseDirectories = button.tag == 1
         picker.canChooseFiles = button.tag != 1
-        picker.message = ["Choose a Snow Leopard disk (.qcow2).",
-                          "Choose a folder with mach_kernel and Extensions.mkext, to start from those instead of the disk’s own.",
-                          "Choose your owner-only 64-byte AppleSMC file.",
-                          "Choose a Snow Leopard installer image (.dmg, .iso, .cdr or .toast)."][button.tag]
+        picker.message = [PT("Choose a Snow Leopard disk (.qcow2)."),
+                          PT("Choose a folder with mach_kernel and Extensions.mkext, to start from those instead of the disk’s own."),
+                          PT("Choose your owner-only 64-byte AppleSMC file."),
+                          PT("Choose a Snow Leopard installer image (.dmg, .iso, .cdr or .toast).")][button.tag]
         guard picker.runModal() == .OK, let url = picker.url else { return }
         switch button.tag {
         case 0:
@@ -2192,15 +2243,15 @@ final class SnowSetup: NSObject {
     /// A blank disk for a new installation. It keeps its changes: there is nothing else on it.
     @objc private func newDisk() {
         let picker = NSSavePanel()
-        picker.message = "Name the new disk. It only takes the space Snow Leopard uses."
+        picker.message = PT("Name the new disk. It only takes the space Snow Leopard uses.")
         picker.nameFieldStringValue = "Snow Leopard.qcow2"
         let sizes = NSPopUpButton(frame: .zero, pullsDown: false)
         for gigabytes in NativeSnow.diskSizes {
-            sizes.addItem(withTitle: "\(gigabytes) GB")
+            sizes.addItem(withTitle: PT("%@ GB", gigabytes))
             sizes.lastItem?.tag = gigabytes
         }
         sizes.selectItem(withTag: 40)
-        let row = NSStackView(views: [NSTextField(labelWithString: "Size:"), sizes])
+        let row = NSStackView(views: [NSTextField(labelWithString: PT("Size:")), sizes])
         row.edgeInsets = NSEdgeInsets(top: 8, left: 12, bottom: 8, right: 12)
         picker.accessoryView = row
         guard picker.runModal() == .OK, var url = picker.url else { return }
@@ -2216,43 +2267,43 @@ final class SnowSetup: NSObject {
     @objc private func update() {
         let ownFiles = NativeSnow.bootFiles(folder).allSatisfy { FileManager.default.isReadableFile(atPath: $0.path) }
         for (i, (field, path)) in zip(paths, [disk, folder, key, installer]).enumerated() {
-            field.stringValue = path?.path ?? (i == 0 ? "Choose or make a disk" : "None")
+            field.stringValue = path?.path ?? (i == 0 ? PT("Choose or make a disk") : PT("None"))
             field.toolTip = path?.path
         }
         if !ownFiles {
-            paths[1].stringValue = "From the disk"
-            paths[1].toolTip = "The kernel and driver cache are read from the disk’s own system, or from the installer image while it has none."
+            paths[1].stringValue = PT("From the disk")
+            paths[1].toolTip = PT("The kernel and driver cache are read from the disk’s own system, or from the installer image while it has none.")
         }
         alert.buttons[0].isEnabled = false
         if alert.buttons.count > 2 { alert.buttons[2].isEnabled = false }
         detail.toolTip = nil
         webMode.isEnabled = network == .nat
         switch network {
-        case .off: netHint.stringValue = "Snow Leopard will start without an Ethernet adapter."
-        case .isolated: netHint.stringValue = "Private address only. No internet or local network access."
+        case .off: netHint.stringValue = PT("Snow Leopard will start without an Ethernet adapter.")
+        case .isolated: netHint.stringValue = PT("Private address only. No internet or local network access.")
         case .nat: netHint.stringValue = web == .modern
-            ? "Mac-rendered web pages, internet and local network access. On first use, apply USB Ethernet in Network preferences."
-            : "Allows internet and local network access. On first use, apply USB Ethernet in Network preferences."
+            ? PT("Mac-rendered web pages, internet and local network access. On first use, apply USB Ethernet in Network preferences.")
+            : PT("Allows internet and local network access. On first use, apply USB Ethernet in Network preferences.")
         }
         do {
-            guard let disk else { throw InstallError("Choose an installed disk to continue.") }
+            guard let disk else { throw InstallError(PT("Choose an installed disk to continue.")) }
             try NativeSnow.validate(disk)
             if let installer { try regular(installer) }
             let blank = NativeSnow.isBlank(disk)
-            guard !blank || installer != nil else { throw InstallError("This disk is blank. Choose a Snow Leopard installer image to install from.") }
-            guard NativeSnow.validKey(key) else { throw InstallError("Choose your own 64-byte AppleSMC file with owner-only permissions.") }
-            guard mode.indexOfSelectedItem > 0 else { throw InstallError("Choose whether to keep changes. Your original disk stays read-only.") }
+            guard !blank || installer != nil else { throw InstallError(PT("This disk is blank. Choose a Snow Leopard installer image to install from.")) }
+            guard NativeSnow.validKey(key) else { throw InstallError(PT("Choose your own 64-byte AppleSMC file with owner-only permissions.")) }
+            guard mode.indexOfSelectedItem > 0 else { throw InstallError(PT("Choose whether to keep changes. Your original disk stays read-only.")) }
             if !save { try NativeSnow.validateTemporarySession(disk) }
             if save && blank {
                 try NativeSnow.validateSaveLocation(disk)
-                detail.stringValue = "Starts from the installer image. Format the disk with Disk Utility from the installer’s Utilities menu, then install. The installation is kept in " + NativeSnow.overlay(disk).lastPathComponent + "."
+                detail.stringValue = PT("Starts from the installer image. Format the disk with Disk Utility from the installer’s Utilities menu, then install. The installation is kept in %@.", NativeSnow.overlay(disk).lastPathComponent)
                 detail.toolTip = NativeSnow.overlay(disk).path
             } else if save {
                 try NativeSnow.validateSaveLocation(disk)
-                detail.stringValue = "Changes are saved in " + NativeSnow.overlay(disk).lastPathComponent + " beside your original disk."
+                detail.stringValue = PT("Changes are saved in %@ beside your original disk.", NativeSnow.overlay(disk).lastPathComponent)
                 detail.toolTip = NativeSnow.overlay(disk).path
             } else {
-                detail.stringValue = "Starts from the original disk without loading saved changes. All changes in this session will be discarded."
+                detail.stringValue = PT("Starts from the original disk without loading saved changes. All changes in this session will be discarded.")
             }
             alert.buttons[0].isEnabled = startable
             if alert.buttons.count > 2 { alert.buttons[2].isEnabled = true }

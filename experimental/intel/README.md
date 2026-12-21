@@ -3,10 +3,13 @@
 ## Snow Leopard desktop settings
 
 Open Settings on a stopped machine. Choose **Graphics memory** (64, 128
-or 256 MiB, default 64), the preferred boot display, networking and web
-mode. **Save** keeps those choices without starting the machine. Drag a
-machine within the Snow Leopard section to reorder it. **Remove from
-List** leaves its files intact.
+or 256 MiB, default 64), the preferred boot display, **CPU Speed** (live-adjustable
+via **Machine → CPU Speed…** or the viewer's Dock menu, using `PT_CPU_SPEED` and
+`PT_CPU_STEPS`), networking and web mode. **Save** keeps those choices without
+starting the machine. Drag a machine within the Snow Leopard section to reorder it.
+**Remove from List** leaves its files intact. The launcher and Snow Leopard viewer
+follow the seven-language interface (`en`, `de`, `es`, `ja`, `pt-BR`, `ru`, `zh-Hans`)
+and use the Snow Leopard emblem (`assets/guest-snow-leopard.png`) in the sidebar and Dock.
 
 **3D Graphics** defaults to **As the System Draws** (native resolution).
 The 1.5× and 2× choices increase each dimension of eligible render targets.
@@ -14,14 +17,20 @@ For 1080p games with multisampling, use native resolution and 256 MiB
 graphics memory to reduce render target pressure. Reduce the game's
 sampling level if frame pacing suffers.
 
-For an existing guest, bring Finder to the front and use **Sharing →
-Install Sharing Tools in Snow Leopard…** once to upgrade, or open
-**PTTOOLS → Login.command** inside the guest. Wait for **Sharing ready**.
+For an existing guest, an outdated sharing helper is upgraded automatically
+after the desktop settles when automatic tools installation is enabled
+(`PT_SNOW_TOOLS_AUTO=1`), or you can bring Finder to the front and use
+**Sharing → Install Sharing Tools in Snow Leopard…** (or open
+**PTTOOLS → Login.command** inside the guest). Wait for **Sharing ready**.
 In **View → Fit**, **Resize Desktop with Window** asks Snow Leopard to
 switch to the closest available mode when resizing ends or full screen
 changes. **View → Desktop Resolution** selects a mode directly. The panel
 and guest driver determine which sizes are available. Without updated
 tools the viewer scales the current picture.
+
+When building `Ptolemy.app` with `PT_XNU_PRIMARY=1`, set `PT_SNOW_SDK` to
+compile the optional QuickTime H.264 component (`ptvideo.zip`) from source, or
+set `PT_SNOW_VIDEO=/path/to/ptvideo.zip` to bundle a prebuilt archive.
 
 The launcher uses graphical startup by default. Set `PT_XNU_VERBOSE=1`
 when launching the app to see the kernel console during startup.
@@ -259,7 +268,8 @@ This Mac's camera appears in Snow Leopard as a USB Video Class camera
 (`src/usb_uvc.c`); Snow Leopard's own driver uses it. The camera is on
 only while a guest program has it open, and the Mac asks for permission
 the first time. `PT_CAMERA=0` leaves it out; `PT_CAMERA=2` shows a moving
-test pattern instead of the camera.
+test pattern instead of the camera (verified end-to-end in Snow Leopard's
+Photo Booth on dual-core SMP: 131 frames at 640×480 in 4.4 s).
 
 For games, the viewer sends relative motion to the USB mouse while the
 mouse is captured. **View → Capture Mouse Automatically** (on by default)
@@ -313,9 +323,11 @@ the guest still releases when you let go outside the picture.
    completed item on the Desktop. Temporary drops and older helpers are
    limited to under 2 GiB. Temporary sessions have 2.5 GiB for all changed
    disk pages combined. The maximum is 4,096 entries including the top folder, with
-   32 levels below the root. Hidden children are skipped. Existing guest
-   destinations, hidden selections, names with colons, symbolic links and
-   .app bundles are unsupported. Only the data fork and name transfer.
+   32 levels below the root. Hidden children are skipped. `.app` bundles
+   and regular executable files preserve their executable permission bits
+   (`0700`) on unpack. Existing guest destinations, hidden selections,
+   names with colons and symbolic links remain unsupported. Only the data
+   fork, executable bit and name transfer.
    A dropped disk image arrives as a file and does not mount.
 
 5. To copy out, choose **Sharing → Get Files from the Machine…**.
@@ -324,9 +336,12 @@ the guest still releases when you let go outside the picture.
    Folders arrive as ZIP archives, including their contents. Keep the file
    or resulting archive under 2 GiB including framing. Existing files are never replaced.
 
-Choose **Machine → Shut Down…** to shut Snow Leopard down normally. With
-the helper running it asks Snow Leopard to quit applications and power
-off. Without it the viewer presses the keyboard's power key, as on a Mac
+Choose **Machine → Shut Down…** to shut Snow Leopard down normally. Background
+automatic clipboard sync is cancelled before shutdown, restart, pause, display
+resize or user file transfers so it cannot contend with them. With the helper
+running it asks Snow Leopard to quit applications and power off, and falls back
+to the USB keyboard power key if the helper request fails or times out. Without
+the helper the viewer presses the keyboard's power key directly, as on a Mac
 of that time, and Snow Leopard shows its own Restart, Sleep, Cancel, Shut
 Down dialog: confirm it there. Save documents when prompted. A paused
 guest resumes to handle the request. If you cancel logout after starting

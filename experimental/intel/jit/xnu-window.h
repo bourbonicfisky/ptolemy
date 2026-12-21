@@ -6,6 +6,8 @@ bool pt_xnu_frame_pending(void);
 bool pt_xnu_present(const uint8_t *pixels, uint64_t steps, unsigned width, unsigned height);
 #include "../../../include/hid.h"
 void pt_xnu_pause(bool pause);
+// Target CPU speed in percent (1..100). Pass 0 to query the current speed.
+unsigned pt_xnu_cpu_speed(unsigned percent);
 // Hard reset: the session ends with status 78 and main restarts it.
 void pt_xnu_reset(void);
 void pt_xnu_input(PtHid *);

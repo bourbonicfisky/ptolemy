@@ -181,12 +181,12 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         for machine in snowMachines {
             let live = intel != nil && liveSnow == machine.id
             rows.append(RowModel(guest: nil, name: machine.name, system: machine.diskURL?.lastPathComponent ?? "Mac OS X 10.6",
-                                 state: live ? "Running" : machine.disk == nil ? "Choose a disk" : "Stopped",
+                                 state: live ? PT("Running") : machine.disk == nil ? PT("Choose a disk") : PT("Stopped"),
                                  running: live, snow: true))
         }
         #else
         rows.append(RowModel(guest: nil, name: "Snow Leopard", system: snowDisk?.lastPathComponent ?? "Mac OS X 10.6",
-                             state: intel != nil ? "Running" : snowDisk == nil ? "Choose a disk" : "Stopped",
+                             state: intel != nil ? PT("Running") : snowDisk == nil ? PT("Choose a disk") : PT("Stopped"),
                              running: intel != nil, snow: true))
         #endif
         ui.sidebar.set(rows, selected: index)
@@ -215,7 +215,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
                 let net = SnowNetwork(rawValue: machine.network) ?? .off
                 let web = SnowWeb(rawValue: machine.web ?? "") ?? .modern
                 m.snowNetwork = net.title + (net == .nat ? " · " + web.title : "")
-                m.snowSharing = machine.sharing ? "Clipboard, dropped files, sound" : "Sound"
+                m.snowSharing = machine.sharing ? PT("Clipboard, dropped files, sound") : PT("Sound")
                 disk = machine.diskURL
                 other = intel != nil && liveSnow != machine.id
                 m.system = "Mac OS X 10.6" + (disk.map { " · " + $0.lastPathComponent } ?? "")
@@ -224,10 +224,10 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             let available = disk.map { FileManager.default.isReadableFile(atPath: $0.path) } ?? false
             let live = intel != nil && !other
             m.actionsEnabled = !busy
-            m.status = live ? "Running" : available ? "Ready" : "Choose a disk"
-            m.primary = live ? "Show Snow Leopard’s Window" : available ? "Start Snow Leopard" : "Choose Disk…"
+            m.status = live ? PT("Running") : available ? PT("Ready") : PT("Choose a disk")
+            m.primary = live ? PT("Show %@’s Window", "Snow Leopard") : available ? PT("Start %@", "Snow Leopard") : PT("Choose Disk…")
             m.primaryEnabled = live || (!busy && !other)
-            m.note = other ? "Another Snow Leopard machine is running." : NativeSnow.note
+            m.note = other ? PT("Another Snow Leopard machine is running.") : NativeSnow.note
             #if SNOW_PRIMARY
             if other {
                 m.specs = "Radeon X1600 · Metal"
@@ -237,7 +237,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
                                                memory: NativeSnow.memory(choice: Int(intel.environment?["PT_XNU_RAM"] ?? "") ?? 1))
                 }
                 if busy { m.note = message }
-                else if available { m.note = NativeSnow.keepChanges ? "Changes saved beside the disk" : "Temporary session" }
+                else if available { m.note = NativeSnow.keepChanges ? PT("Changes saved beside the disk") : PT("Temporary session") }
             }
             #endif
         } else if let item = item {
@@ -289,9 +289,9 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             m.primaryEnabled = !busy
         }
         primaryEnabled = m.primaryEnabled
-        NSApp.mainMenu?.item(withTitle: "File")?.submenu?.items.first {
+        NSApp.mainMenu?.item(withTitle: PT("File"))?.submenu?.items.first {
             $0.action == #selector(remove)
-        }?.title = m.snow ? "Remove from List…" : "Move to Trash…"
+        }?.title = m.snow ? PT("Remove from List…") : PT("Move to Trash…")
         ui.stage.show(m)
         ui.setPrimary(m.primary, showsWindow: live || (m.snow && m.status == PT("Running")))
         NSApp.mainMenu?.item(withTitle: PT("Machine"))?.submenu?.item(at: 0)?.title = m.primary
@@ -307,14 +307,10 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         let enabled = !NativeSnow.sharing
         if enabled {
             let alert = NSAlert()
-            alert.messageText = "Enable Snow Leopard sharing?"
-            alert.informativeText = """
-            This adds a PTTOOLS volume at startup. Open PTTOOLS in Snow Leopard. For saved sessions, run Login.command once to start sharing at login. Clear.command removes it. Use Start.command for a single session.
-
-            Use the viewer’s Sharing menu to send or receive plain text. Drop files and folders onto the viewer to copy them to the guest Desktop. Any guest app can read items you send.
-            """
-            alert.addButton(withTitle: "Enable")
-            alert.addButton(withTitle: "Cancel")
+            alert.messageText = PT("Enable Snow Leopard sharing?")
+            alert.informativeText = PT("This adds a PTTOOLS volume at startup. Open PTTOOLS in Snow Leopard. For saved sessions, run Login.command once to start sharing at login. Clear.command removes it. Use Start.command for a single session.\n\nUse the viewer’s Sharing menu to send or receive plain text. Drop files and folders onto the viewer to copy them to the guest Desktop. Any guest app can read items you send.")
+            alert.addButton(withTitle: PT("Enable"))
+            alert.addButton(withTitle: PT("Cancel"))
             guard alert.runModal() == .alertFirstButtonReturn else { return }
         }
         UserDefaults.standard.set(enabled, forKey: NativeSnow.sharingKey)
@@ -434,6 +430,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
                 d.set(network.rawValue, forKey: SnowNetwork.preferenceKey)
                 d.set(panel.resolution, forKey: NativeSnow.panelKey)
                 d.set(panel.processors, forKey: NativeSnow.processorsKey)
+                if panel.cpuSpeed < 100 { d.set(panel.cpuSpeed, forKey: NativeSnow.speedKey) } else { d.removeObject(forKey: NativeSnow.speedKey) }
                 d.set(panel.memory, forKey: NativeSnow.memoryKey)
                 d.set(panel.videoMemory, forKey: NativeSnow.vramKey)
                 d.set(panel.renderScale, forKey: NativeSnow.scaleKey)
@@ -503,17 +500,17 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
                         return
                     }
                     let failure = NSAlert()
-                    failure.messageText = "Snow Leopard stopped"
+                    failure.messageText = PT("Snow Leopard stopped")
                     failure.informativeText = NativeSnow.stopMessage(task.terminationStatus, crashed: crashed)
-                        + (save ? "" : " This temporary session has ended. Its changes were discarded.")
-                    failure.addButton(withTitle: "Close")
-                    failure.addButton(withTitle: "Show Log")
+                        + (save ? "" : PT(" This temporary session has ended. Its changes were discarded."))
+                    failure.addButton(withTitle: PT("Close"))
+                    failure.addButton(withTitle: PT("Show Log"))
                     let retry = crashed || ![73, 75, 76, 77].contains(task.terminationStatus)
                     let recover = NativeSnow.offerSingleCPU(task, code: task.terminationStatus, crashed: crashed)
                     if recover {
-                        failure.informativeText += " Restarting with one processor applies to this session only."
+                        failure.informativeText += PT(" Restarting with one processor applies to this session only.")
                     }
-                    if retry { failure.addButton(withTitle: recover ? "Restart with 1 Processor" : "Restart") }
+                    if retry { failure.addButton(withTitle: recover ? PT("Restart with 1 Processor") : PT("Restart")) }
                     NSApp.activate(ignoringOtherApps: true)
                     switch failure.runModal() {
                     case .alertSecondButtonReturn: NSWorkspace.shared.activateFileViewerSelecting([logURL])
@@ -529,7 +526,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             #if SNOW_PRIMARY
             defaults.set(network.rawValue, forKey: SnowNetwork.preferenceKey)
             defaults.set(save, forKey: NativeSnow.saveKey)
-            NSApp.mainMenu?.item(withTitle: "Machine")?.submenu?.items.first {
+            NSApp.mainMenu?.item(withTitle: PT("Machine"))?.submenu?.items.first {
                 $0.action == #selector(PtolemyApp.toggleSnowChanges(_:))
             }?.state = save ? .on : .off
             #endif
@@ -761,11 +758,11 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             let choice = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 240, height: 26), pullsDown: false)
             choice.addItems(withTitles: sizes.map { "\($0) GB" })
             let alert = NSAlert()
-            alert.messageText = "Grow the disk for “\(machine.name)”?"
-            alert.informativeText = "Ptolemy will switch to a larger copy including saved changes. The original stays in \(disk.deletingLastPathComponent().path). Allow room for two copies of the used space. Keep this disk shut down until the copy finishes."
+            alert.messageText = PT("Grow the disk for “%@”?", machine.name)
+            alert.informativeText = PT("Ptolemy will switch to a larger copy including saved changes. The original stays in %@. Allow room for two copies of the used space. Keep this disk shut down until the copy finishes.", disk.deletingLastPathComponent().path)
             alert.accessoryView = choice
-            alert.addButton(withTitle: "Grow Disk")
-            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: PT("Grow Disk"))
+            alert.addButton(withTitle: PT("Cancel"))
             guard alert.runModal() == .alertFirstButtonReturn else { return }
             let size = sizes[choice.indexOfSelectedItem]
             work {

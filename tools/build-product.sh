@@ -43,7 +43,7 @@ if test -f "$icons/app-icon-macos-1024.png"; then
     rm -rf "$tmp"
 fi
 # The pane's brushed metal (assets/launcher-art.py) and the systems' emblems (from the Ptolemy design kit).
-for f in launcher-metal.jpg guest-tiger.png guest-leopard.png guest-panther.png guest-jaguar.png guest-puma.png guest-cheetah.png guest-mac-os-9.png; do
+for f in launcher-metal.jpg guest-snow-leopard.png guest-tiger.png guest-leopard.png guest-panther.png guest-jaguar.png guest-puma.png guest-cheetah.png guest-mac-os-9.png; do
     if test -f "$icons/$f"; then cp -X "$icons/$f" build/Ptolemy.app/Contents/Resources/; fi
 done
 # Private build inputs only; release packets contain no firmware, guest binary or image.

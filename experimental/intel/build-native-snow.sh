@@ -41,6 +41,8 @@ if [ "${PT_XNU_PRIMARY:-0}" = 1 ]; then
     profile="$profile -DPT_SNOW_EFI -DPT_SNOW_VIDEO"
     if [ -n "${PT_SNOW_SDK:-}" ]; then
         sh "$src/../build-snow-video.sh" "$out"
+    elif [ -n "${PT_SNOW_VIDEO:-}" ] && [ -f "$PT_SNOW_VIDEO" ]; then
+        cp -X "$PT_SNOW_VIDEO" "$out/ptvideo.zip"
     else
         rm -f "$out/ptvideo.zip"
     fi

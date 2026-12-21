@@ -8,7 +8,7 @@
 | `metal-banner.jpg` | The README's graphics section: the mark from the header with text set in Inter (SIL Open Font License) |
 | `mark-transparent-1024.png` | The mark alone, with transparency |
 | `launcher-metal.jpg` | The launcher's brushed metal, made by `launcher-art.py` |
-| `guest-tiger.png`, `guest-leopard.png`, `guest-panther.png`, `guest-jaguar.png`, `guest-mac-os-9.png` | The systems' emblems in the launcher's list and pane, 256 px, from the Ptolemy design kit (1 December 2026) |
+| `guest-snow-leopard.png`, `guest-tiger.png`, `guest-leopard.png`, `guest-panther.png`, `guest-jaguar.png`, `guest-mac-os-9.png` | The systems' emblems in the launcher's list, pane, and running Dock icon, 256 px, from the Ptolemy design kit |
 
 The mark shows a Ptolemaic king's profile on a stone shaped after the Rosetta Stone. The images were generated for
 Ptolemy with an image model and are licensed with the project (GPL-2.0-or-later).

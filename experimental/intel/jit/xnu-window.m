@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #import <AppKit/AppKit.h>
+#include "../../../include/pt_localization.h"
+#include <mach-o/dyld.h>
 #include <stdatomic.h>
 #include "xnu-window.h"
 #ifdef PT_SNOW_MEDIA
@@ -77,7 +79,8 @@ static NSString *const upscaleKey=@"SnowSmoothScaling";
     unsigned shownWidth, shownHeight;
 #endif
 #ifdef PT_SNOW_BRIDGE
-    BOOL sharingBusy, clipboardFocused, clipboardPending, clipboardAligned;
+    BOOL sharingBusy, activeTransferIsUser, clipboardFocused, clipboardPending, clipboardAligned;
+    NSTimer *autoClipboardTimer;
     NSUInteger clipboardGeneration;
     NSInteger clipboardRequested, clipboardChange;
     NSString *clipboardBaseline;
@@ -282,7 +285,7 @@ static NSString *const upscaleKey=@"SnowSmoothScaling";
     NSEvent.mouseCoalescingEnabled=NO;
     _captured=YES;
     [NSCursor hide];
-    self.captureItem.title=@"Release Mouse (Control-Option)";
+    self.captureItem.title=PTL(@"Release Mouse (Control-Option)");
     return YES;
 }
 - (void)releaseGuestInput
@@ -294,7 +297,7 @@ static NSString *const upscaleKey=@"SnowSmoothScaling";
         [NSCursor unhide];
         _captured=NO;
         autoCaptured=NO;
-        self.captureItem.title=@"Capture Mouse";
+        self.captureItem.title=PTL(@"Capture Mouse");
     }
     dx=dy=0;
     buttons=0;
@@ -460,7 +463,7 @@ bool pt_xnu_frame_pending(void)
 
 static NSString *sessionTitle(void)
 {
-    return getenv("PT_XNU_OVERLAY") ? @"Saved changes" : @"Temporary session";
+    return getenv("PT_XNU_OVERLAY") ? PTL(@"Saved changes") : PTL(@"Temporary session");
 }
 
 bool pt_xnu_present(const uint8_t *pixels, uint64_t steps, unsigned width, unsigned height)
@@ -558,6 +561,88 @@ static void rememberImage(NSString *path)
     NSMenu *soundMenu;
     NSInteger volume;
     BOOL muted;
+    NSPanel *speedPanel;
+    NSSlider *speedSlider;
+    NSTextField *speedValue, *speedHint;
+    NSArray<NSNumber *> *speedPercents;
+    NSArray<NSString *> *speedNames;
+}
+- (void)adjustSpeed:(id)sender
+{
+    NSUInteger n=speedPercents.count;
+    unsigned wanted=sender!=speedSlider ? (sender ? 100 : 0) :
+        n ? speedPercents[(NSUInteger)(speedSlider.doubleValue+0.5)].unsignedIntValue :
+            (unsigned)(speedSlider.doubleValue+0.5);
+    unsigned value=pt_xnu_cpu_speed(wanted);
+    NSUInteger at=0;
+    while (at+1<n && speedPercents[at].unsignedIntValue<value) at++;
+    speedSlider.doubleValue=n ? (double)at : value;
+    speedValue.stringValue=[NSString stringWithFormat:@"%u%%",value];
+    speedHint.stringValue=n ? speedNames[at] : value>=100 ? PTL(@"100% is unrestricted.") : @"";
+}
+- (void)showSpeed:(id)sender
+{
+    (void)sender;
+    if (atomic_load(&closing)) return;
+    if (view.captured) [view releaseGuestInput];
+    if (!speedPanel) {
+        speedPanel=[[NSPanel alloc] initWithContentRect:NSMakeRect(0,0,314,114)
+            styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskUtilityWindow
+            backing:NSBackingStoreBuffered defer:NO];
+        speedPanel.title=PTL(@"CPU Speed");
+        speedPanel.floatingPanel=YES;
+        speedPanel.becomesKeyOnlyIfNeeded=YES;
+        speedPanel.releasedWhenClosed=NO;
+        speedPanel.collectionBehavior=NSWindowCollectionBehaviorFullScreenAuxiliary|
+                                      NSWindowCollectionBehaviorMoveToActiveSpace;
+        const char *steps=getenv("PT_CPU_STEPS");
+        NSMutableArray<NSNumber *> *percents=[NSMutableArray array];
+        NSMutableArray<NSString *> *names=[NSMutableArray array];
+        for (NSString *s in steps ? [@(steps) componentsSeparatedByString:@"|"] : @[]) {
+            NSRange colon=[s rangeOfString:@":"];
+            if (colon.location==NSNotFound || s.intValue<1 || s.intValue>100) continue;
+            [percents addObject:@(s.intValue)];
+            [names addObject:[s substringFromIndex:colon.location+1]];
+        }
+        speedPercents=percents.count>1 ? percents : nil;
+        speedNames=names;
+        speedSlider=speedPercents ? [NSSlider sliderWithValue:0 minValue:0 maxValue:(double)(percents.count-1)
+            target:self action:@selector(adjustSpeed:)] :
+            [NSSlider sliderWithValue:100 minValue:1 maxValue:100 target:self action:@selector(adjustSpeed:)];
+        if (speedPercents) {
+            speedSlider.numberOfTickMarks=(NSInteger)percents.count;
+            speedSlider.allowsTickMarkValuesOnly=YES;
+        }
+        speedSlider.frame=NSMakeRect(18,64,220,28);
+        speedSlider.continuous=YES;
+        [speedSlider setAccessibilityLabel:PTL(@"CPU Speed")];
+        speedValue=[NSTextField labelWithString:@""];
+        speedValue.font=[NSFont monospacedDigitSystemFontOfSize:15 weight:NSFontWeightMedium];
+        speedValue.frame=NSMakeRect(244,66,56,24);
+        NSButton *reset=[NSButton buttonWithTitle:PTL(@"Full Speed") target:self action:@selector(adjustSpeed:)];
+        reset.frame=NSMakeRect(190,12,111,32);
+        speedHint=[NSTextField labelWithString:PTL(@"100% is unrestricted.")];
+        speedHint.frame=NSMakeRect(20,16,164,20);
+        for (NSView *v in @[speedSlider,speedValue,reset,speedHint]) [speedPanel.contentView addSubview:v];
+        [speedPanel center];
+    }
+    [self adjustSpeed:nil];
+    [speedPanel orderFront:nil];
+}
+- (NSMenu *)applicationDockMenu:(NSApplication *)sender
+{
+    (void)sender;
+    if (atomic_load(&closing)) return nil;
+    NSMenu *m=[NSMenu new];
+    for (NSArray *entry in @[@[guestPaused ? PTL(@"Resume") : PTL(@"Pause"),@"pause"],
+                             @[PTL(@"CPU Speed…"),@"cpu-speed"],
+                             @[PTL(@"Restart…"),@"reset"],
+                             @[PTL(@"Shut Down…"),@"shutdown"]]) {
+        NSMenuItem *item=[m addItemWithTitle:entry[0] action:@selector(windowAction:) keyEquivalent:@""];
+        item.target=self;
+        item.representedObject=entry[1];
+    }
+    return m;
 }
 #ifdef PT_XNU_PRIMARY
 - (void)windowAction:(NSMenuItem *)sender
@@ -592,24 +677,25 @@ static void rememberImage(NSString *path)
         bar=[NSMenu new];
         NSMenuItem *app=[bar addItemWithTitle:@"Ptolemy" action:nil keyEquivalent:@""];
         app.submenu=[NSMenu new];
-        [app.submenu addItemWithTitle:@"Quit Ptolemy Viewer" action:@selector(terminate:) keyEquivalent:@""];
+        [app.submenu addItemWithTitle:PTL(@"Quit Ptolemy Viewer") action:@selector(terminate:) keyEquivalent:@""];
         NSApp.mainMenu=bar;
     }
-    NSMenu *menu=[[NSMenu alloc] initWithTitle:@"Machine"];
-    [bar addItemWithTitle:@"Machine" action:nil keyEquivalent:@""].submenu=menu;
-    NSMutableArray *commands=[NSMutableArray arrayWithObject:@[@"Pause",@"pause"]];
-    [commands addObjectsFromArray:@[@[@"Restart…",@"reset"],@[@"Shut Down…",@"shutdown"],
-                                    @[@"Force Restart…",@"hard-reset"],@[@"Force Power Off…",@"hard-off"],
-                                    @[@"Force Quit Applications…",@"forcequit"]]];
+    NSMenu *menu=[[NSMenu alloc] initWithTitle:PTL(@"Machine")];
+    [bar addItemWithTitle:PTL(@"Machine") action:nil keyEquivalent:@""].submenu=menu;
+    NSMutableArray *commands=[NSMutableArray arrayWithObject:@[PTL(@"Pause"),@"pause"]];
+    [commands addObjectsFromArray:@[@[PTL(@"CPU Speed…"),@"cpu-speed"],
+                                    @[PTL(@"Restart…"),@"reset"],@[PTL(@"Shut Down…"),@"shutdown"],
+                                    @[PTL(@"Force Restart…"),@"hard-reset"],@[PTL(@"Force Power Off…"),@"hard-off"],
+                                    @[PTL(@"Force Quit Applications…"),@"forcequit"]]];
 #ifdef PT_SNOW_MEDIA
-    [commands addObjectsFromArray:@[@[@"Insert Disk Image…",@"insert"],@[@"Recent Disk Images",@"recent"],
-                                    @[@"Insert External Disk (Experimental)…",@"insert-disk"],
-                                    @[@"Eject Disk Image",@"eject-cd"]]];
+    [commands addObjectsFromArray:@[@[PTL(@"Insert Disk Image…"),@"insert"],@[PTL(@"Recent Disk Images"),@"recent"],
+                                    @[PTL(@"Insert External Disk (Experimental)…"),@"insert-disk"],
+                                    @[PTL(@"Eject Disk Image"),@"eject-cd"]]];
 #endif
-    NSMenu *display=[[NSMenu alloc] initWithTitle:@"View"];
-    [bar addItemWithTitle:@"View" action:nil keyEquivalent:@""].submenu=display;
-    [commands addObjectsFromArray:@[@[@"Full Screen On or Off",@"fullscreen"],@[@"Move to Other Display",@"display"],
-                             @[@"Take Screenshot…",@"screenshot"]]];
+    NSMenu *display=[[NSMenu alloc] initWithTitle:PTL(@"View")];
+    [bar addItemWithTitle:PTL(@"View") action:nil keyEquivalent:@""].submenu=display;
+    [commands addObjectsFromArray:@[@[PTL(@"Full Screen On or Off"),@"fullscreen"],@[PTL(@"Move to Other Display"),@"display"],
+                             @[PTL(@"Take Screenshot…"),@"screenshot"]]];
     for (NSArray *entry in commands) {
         if ([entry[1] isEqual:@"fullscreen"]) menu=display;
         if ([entry[1] isEqual:@"insert"]) [menu addItem:NSMenuItem.separatorItem];
@@ -629,9 +715,9 @@ static void rememberImage(NSString *path)
     }
 #ifdef PT_SNOW_BRIDGE
     if (getenv("PT_SNOW_TOOLS")) {
-        NSMenu *modes=[[NSMenu alloc] initWithTitle:@"Desktop Resolution"];
+        NSMenu *modes=[[NSMenu alloc] initWithTitle:PTL(@"Desktop Resolution")];
         [display addItemWithTitle:modes.title action:nil keyEquivalent:@""].submenu=modes;
-        NSMenuItem *fit=[modes addItemWithTitle:@"Resize Desktop with Window" action:@selector(toggleDesktopResize:) keyEquivalent:@""];
+        NSMenuItem *fit=[modes addItemWithTitle:PTL(@"Resize Desktop with Window") action:@selector(toggleDesktopResize:) keyEquivalent:@""];
         fit.target=view;
         fit.state=[view resizeDesktop];
         [modes addItem:NSMenuItem.separatorItem];
@@ -643,33 +729,33 @@ static void rememberImage(NSString *path)
         }
     }
 #endif
-    NSMenuItem *capture=[display addItemWithTitle:@"Capture Mouse" action:@selector(toggleCapture:) keyEquivalent:@"g"];
+    NSMenuItem *capture=[display addItemWithTitle:PTL(@"Capture Mouse") action:@selector(toggleCapture:) keyEquivalent:@"g"];
     capture.target=view;
     capture.keyEquivalentModifierMask=NSEventModifierFlagControl|NSEventModifierFlagCommand;
     view.captureItem=capture;
     [NSUserDefaults.standardUserDefaults registerDefaults:@{autoCaptureKey:@YES}];
-    NSMenuItem *automatic=[display addItemWithTitle:@"Capture Mouse Automatically" action:@selector(toggleAutoCapture:)
+    NSMenuItem *automatic=[display addItemWithTitle:PTL(@"Capture Mouse Automatically") action:@selector(toggleAutoCapture:)
                                       keyEquivalent:@""];
     automatic.target=view;
-    automatic.toolTip=@"Capture the mouse while a game hides the Snow Leopard cursor, and release it when the cursor returns.";
+    automatic.toolTip=PTL(@"Capture the mouse while a game hides the Snow Leopard cursor, and release it when the cursor returns.");
     automatic.state=[NSUserDefaults.standardUserDefaults boolForKey:autoCaptureKey] ? NSControlStateValueOn : NSControlStateValueOff;
     [display addItem:NSMenuItem.separatorItem];
     int mode=0;
-    for (NSString *name in @[@"Fit",@"Integer Scale",@"Stretch"]) {
+    for (NSString *name in @[PTL(@"Fit"),PTL(@"Integer Scale"),PTL(@"Stretch")]) {
         NSMenuItem *item=[display addItemWithTitle:name action:@selector(scaling:) keyEquivalent:@""];
         item.target=self;
         item.tag=mode++;
         if (item.tag==XNU_FIT) item.state=NSControlStateValueOn;
     }
     [NSUserDefaults.standardUserDefaults registerDefaults:@{upscaleKey:@YES}];
-    NSMenuItem *smooth=[display addItemWithTitle:@"Smooth Scaling (MetalFX)" action:@selector(toggleUpscale:) keyEquivalent:@""];
+    NSMenuItem *smooth=[display addItemWithTitle:PTL(@"Smooth Scaling (MetalFX)") action:@selector(toggleUpscale:) keyEquivalent:@""];
     smooth.target=view;
-    smooth.toolTip=@"Sharpen the picture when the window shows Snow Leopard larger than its own resolution.";
+    smooth.toolTip=PTL(@"Sharpen the picture when the window shows Snow Leopard larger than its own resolution.");
     smooth.state=[NSUserDefaults.standardUserDefaults boolForKey:upscaleKey] ? NSControlStateValueOn : NSControlStateValueOff;
-    soundMenu=[[NSMenu alloc] initWithTitle:@"Sound"];
-    [display addItemWithTitle:@"Sound" action:nil keyEquivalent:@""].submenu=soundMenu;
+    soundMenu=[[NSMenu alloc] initWithTitle:PTL(@"Sound")];
+    [display addItemWithTitle:PTL(@"Sound") action:nil keyEquivalent:@""].submenu=soundMenu;
     for (NSNumber *number in @[@0,@100,@75,@50,@25]) {
-        NSString *name=number.intValue ? [NSString stringWithFormat:@"Volume %@%%",number] : @"Mute";
+        NSString *name=number.intValue ? [NSString stringWithFormat:PTL(@"Volume %d%%"),number.intValue] : PTL(@"Mute");
         NSMenuItem *item=[soundMenu addItemWithTitle:name action:@selector(sound:) keyEquivalent:@""];
         item.target=self;
         item.tag=number.integerValue;
@@ -706,7 +792,7 @@ static void rememberImage(NSString *path)
         item.representedObject=path;
         item.toolTip=path;
     }
-    if (!menu.numberOfItems) [menu addItemWithTitle:@"No Recent Images" action:nil keyEquivalent:@""].enabled=NO;
+    if (!menu.numberOfItems) [menu addItemWithTitle:PTL(@"No Recent Images") action:nil keyEquivalent:@""].enabled=NO;
 }
 - (void)insertRecent:(NSMenuItem *)sender { [self insertPath:sender.representedObject]; }
 // hdiutil, diskutil and the password prompt of a protected disk can take
@@ -718,7 +804,7 @@ static void rememberImage(NSString *path)
     inserting=YES;
     BOOL device=[path hasPrefix:@"/dev/"];
     NSString *before=screen.subtitle;
-    screen.subtitle=@"Preparing disk…";
+    screen.subtitle=PTL(@"Preparing disk…");
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
         int e=pt_xnu_media_insert(path.fileSystemRepresentation);
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -730,13 +816,13 @@ static void rememberImage(NSString *path)
                 return;
             }
             NSAlert *alert=[NSAlert new];
-            alert.messageText=[NSString stringWithFormat:@"“%@” could not be inserted.",path.lastPathComponent];
-            alert.informativeText=e==EBUSY ? (device ? @"A volume of this disk is in use on the Mac. Close the files and applications using it and try again." :
-                @"This image is already attached. Eject it on the Mac or in Snow Leopard and try again.") :
-                e==EPERM ? @"Snow Leopard is using the current disk. Eject it in Finder with Command-E before inserting another." :
-                e==EACCES ? @"The disk could not be opened for reading without an administrator’s permission." :
-                e==EFTYPE ? @"This is not a disk image Snow Leopard can read." :
-                e==EIO ? @"The Mac could not open this image. It may be damaged, encrypted or of an unknown kind." :
+            alert.messageText=[NSString stringWithFormat:PTL(@"“%@” could not be inserted."),path.lastPathComponent];
+            alert.informativeText=e==EBUSY ? (device ? PTL(@"A volume of this disk is in use on the Mac. Close the files and applications using it and try again.") :
+                PTL(@"This image is already attached. Eject it on the Mac or in Snow Leopard and try again.")) :
+                e==EPERM ? PTL(@"Snow Leopard is using the current disk. Eject it in Finder with Command-E before inserting another.") :
+                e==EACCES ? PTL(@"The disk could not be opened for reading without an administrator’s permission.") :
+                e==EFTYPE ? PTL(@"This is not a disk image Snow Leopard can read.") :
+                e==EIO ? PTL(@"The Mac could not open this image. It may be damaged, encrypted or of an unknown kind.") :
                 [NSString stringWithUTF8String:strerror(e)];
             [alert runModal];
         });
@@ -771,17 +857,16 @@ static void rememberImage(NSString *path)
     }
     NSAlert *alert=[NSAlert new];
     if (!choice.numberOfItems) {
-        alert.messageText=@"No external disk is connected.";
-        alert.informativeText=@"Connect a USB, FireWire or Thunderbolt disk, or a memory card, and try again.";
+        alert.messageText=PTL(@"No external disk is connected.");
+        alert.informativeText=PTL(@"Connect a USB, FireWire or Thunderbolt disk, or a memory card, and try again.");
         [alert runModal];
         return;
     }
-    alert.messageText=@"Insert an external disk into Snow Leopard";
-    alert.informativeText=@"The disk is unmounted from this Mac and given to Snow Leopard read-only. "
-        @"The Mac may ask for an administrator’s password to read it. It is mounted on the Mac again when you eject it.";
+    alert.messageText=PTL(@"Insert an external disk into Snow Leopard");
+    alert.informativeText=PTL(@"The disk is unmounted from this Mac and given to Snow Leopard read-only. The Mac may ask for an administrator’s password to read it. It is mounted on the Mac again when you eject it.");
     alert.accessoryView=choice;
-    [alert addButtonWithTitle:@"Insert"];
-    [alert addButtonWithTitle:@"Cancel"];
+    [alert addButtonWithTitle:PTL(@"Insert")];
+    [alert addButtonWithTitle:PTL(@"Cancel")];
     if ([alert runModal]!=NSAlertFirstButtonReturn || atomic_load(&closing)) return;
     [self insertPath:choice.selectedItem.representedObject];
 }
@@ -793,18 +878,23 @@ static void rememberImage(NSString *path)
         if (screen.attachedSheet || NSApp.modalWindow) return;
 #ifdef PT_SNOW_BRIDGE
         if ([view transferActive]) { NSBeep(); return; }
+        [view cancelAutoClipboard];
 #endif
         [view releaseGuestInput];
         guestPaused=!guestPaused;
         pt_xnu_pause(guestPaused);
         [self applySound];
-        screen.subtitle=guestPaused ? @"Paused" : @"";
-        for (NSMenuItem *item in [NSApp.mainMenu itemWithTitle:@"Machine"].submenu.itemArray)
-            if ([item.representedObject isEqual:@"pause"]) item.title=guestPaused ? @"Resume" : @"Pause";
+        screen.subtitle=guestPaused ? PTL(@"Paused") : @"";
+        for (NSMenuItem *item in [NSApp.mainMenu itemWithTitle:PTL(@"Machine")].submenu.itemArray)
+            if ([item.representedObject isEqual:@"pause"]) item.title=guestPaused ? PTL(@"Resume") : PTL(@"Pause");
         return;
     }
     if ([command isEqualToString:@"mute"]) {
         [self sound:nil];
+        return;
+    }
+    if ([command isEqualToString:@"cpu-speed"]) {
+        [self showSpeed:nil];
         return;
     }
     if (![@[@"show",@"display",@"fullscreen",@"screenshot",@"files",@"export",@"shutdown",@"reset",@"hard-reset",@"hard-off",@"quit-shutdown",@"insert",@"insert-disk",
@@ -820,10 +910,10 @@ static void rememberImage(NSString *path)
         if (force) {
             BOOL reset=[command isEqual:@"hard-reset"];
             NSAlert *alert=[NSAlert new];
-            alert.messageText=reset ? @"Force Snow Leopard to restart?" : @"Force Snow Leopard to power off?";
-            alert.informativeText=@"Open applications cannot save their work. Interrupting a disk write can damage the guest filesystem.";
-            [alert addButtonWithTitle:@"Cancel"];
-            [alert addButtonWithTitle:reset ? @"Force Restart" : @"Force Power Off"];
+            alert.messageText=reset ? PTL(@"Force Snow Leopard to restart?") : PTL(@"Force Snow Leopard to power off?");
+            alert.informativeText=PTL(@"Open applications cannot save their work. Interrupting a disk write can damage the guest filesystem.");
+            [alert addButtonWithTitle:PTL(@"Cancel")];
+            [alert addButtonWithTitle:reset ? PTL(@"Force Restart") : PTL(@"Force Power Off")];
             if ([alert runModal]!=NSAlertSecondButtonReturn || atomic_load(&closing)) return;
             if (guestPaused) [self performWindowCommand:@"pause"];
             if (reset) pt_xnu_reset(); else [screen close];
@@ -832,21 +922,22 @@ static void rememberImage(NSString *path)
         BOOL helper=NO;
 #ifdef PT_SNOW_BRIDGE
         if ([view transferActive]) {
-            [view sharingNotice:@"Wait for the current transfer to finish, then try again."];
+            [view sharingNotice:PTL(@"Wait for the current transfer to finish, then try again.")];
             return;
         }
+        [view cancelAutoClipboard];
         helper=getenv("PT_SNOW_TOOLS") && sb_status() && (!restart || sb_updated());
 #endif
         if (![command isEqual:@"quit-shutdown"]) {
             NSAlert *alert=[NSAlert new];
-            alert.messageText=restart ? @"Restart Snow Leopard?" : @"Shut down Snow Leopard?";
+            alert.messageText=restart ? PTL(@"Restart Snow Leopard?") : PTL(@"Shut down Snow Leopard?");
             NSString *info=!restart && !getenv("PT_XNU_OVERLAY") ?
-                @"This temporary session’s changes will be discarded." : @"Applications may ask you to save documents.";
+                PTL(@"This temporary session’s changes will be discarded.") : PTL(@"Applications may ask you to save documents.");
             if (!helper) info=[info stringByAppendingString:restart ?
-                @" Choose Restart in Snow Leopard’s power dialog." : @" Choose Shut Down in Snow Leopard’s power dialog."];
+                PTL(@" Choose Restart in Snow Leopard’s power dialog.") : PTL(@" Choose Shut Down in Snow Leopard’s power dialog.")];
             alert.informativeText=info;
-            [alert addButtonWithTitle:restart ? @"Restart" : @"Shut Down"];
-            [alert addButtonWithTitle:@"Cancel"];
+            [alert addButtonWithTitle:restart ? PTL(@"Restart") : PTL(@"Shut Down")];
+            [alert addButtonWithTitle:PTL(@"Cancel")];
             if ([alert runModal]!=NSAlertFirstButtonReturn || atomic_load(&closing)) return;
         }
         if (guestPaused) [self performWindowCommand:@"pause"];
@@ -859,9 +950,8 @@ static void rememberImage(NSString *path)
 #ifdef PT_SNOW_MEDIA
     if ([command isEqualToString:@"insert"]) {
         NSOpenPanel *panel=[NSOpenPanel openPanel];
-        panel.prompt=@"Insert";
-        panel.message=@"Choose a disk image (.iso, .cdr, .toast, .img, .dmg and others) or a .zip for Snow Leopard. "
-            @"It is inserted read-only.";
+        panel.prompt=PTL(@"Insert");
+        panel.message=PTL(@"Choose a disk image (.iso, .cdr, .toast, .img, .dmg and others) or a .zip for Snow Leopard. It is inserted read-only.");
         if ([panel runModal]!=NSModalResponseOK || !panel.URL || atomic_load(&closing)) return;
         [self insertPath:panel.URL.path];
         return;
@@ -871,11 +961,10 @@ static void rememberImage(NSString *path)
         int e=pt_xnu_media_eject(false);
         if (e==EPERM) {
             NSAlert *alert=[NSAlert new];
-            alert.messageText=@"Snow Leopard is using this disk.";
-            alert.informativeText=@"Eject the disk in Snow Leopard first (drag it to the Trash or press Command-E). "
-                @"Removing it now is like pulling out a drive that is in use.";
-            [alert addButtonWithTitle:@"Cancel"];
-            [alert addButtonWithTitle:@"Remove Anyway"];
+            alert.messageText=PTL(@"Snow Leopard is using this disk.");
+            alert.informativeText=PTL(@"Eject the disk in Snow Leopard first (drag it to the Trash or press Command-E). Removing it now is like pulling out a drive that is in use.");
+            [alert addButtonWithTitle:PTL(@"Cancel")];
+            [alert addButtonWithTitle:PTL(@"Remove Anyway")];
             if ([alert runModal]==NSAlertSecondButtonReturn && !atomic_load(&closing)) pt_xnu_media_eject(true);
         } else if (e) NSBeep();
         return;
@@ -990,6 +1079,32 @@ static void rememberImage(NSString *path)
 }
 @end
 
+static void pt_set_dock_icon(NSApplication *app)
+{
+    char path[PATH_MAX];
+    uint32_t size=sizeof path;
+    if (_NSGetExecutablePath(path,&size)!=0) return;
+    char *slash=strrchr(path,'/');
+    if (!slash) return;
+    slash[1]='\0';
+    const char *system=getenv("PT_GUEST_SYSTEM");
+    NSImage *icon=nil;
+    if (system && *system) {
+        NSString *slug=[[[NSString stringWithUTF8String:system] lowercaseString]
+                        stringByReplacingOccurrencesOfString:@" " withString:@"-"];
+        for (NSString *rel in @[[NSString stringWithFormat:@"%sguest-%@.png",path,slug],
+                                [NSString stringWithFormat:@"%s../Resources/guest-%@.png",path,slug]]) {
+            icon=[[NSImage alloc] initWithContentsOfFile:rel];
+            if (icon) break;
+        }
+    }
+    if (!icon) {
+        NSString *fallback=[NSString stringWithFormat:@"%s../Resources/Ptolemy.icns",path];
+        icon=[[NSImage alloc] initWithContentsOfFile:fallback];
+    }
+    if (icon) [app setApplicationIconImage:icon];
+}
+
 int main(int argc, char **argv)
 {
     // Media-enabled builds can load both boot files from the disk or
@@ -1006,6 +1121,7 @@ int main(int argc, char **argv)
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:check ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular];
+        if (!check) pt_set_dock_icon(app);
 #ifdef PT_XNU_PRIMARY
         if (!xnu_select_panel(getenv("PT_XNU_PANEL"))) return 1;
 #endif
@@ -1068,6 +1184,7 @@ int main(int argc, char **argv)
 #endif
             [screen makeKeyAndOrderFront:nil];
             [app activateIgnoringOtherApps:YES];
+            dispatch_async(dispatch_get_main_queue(), ^{ pt_set_dock_icon(app); });
         }
         dispatch_group_t worker = dispatch_group_create();
         __block int status = 0;

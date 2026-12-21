@@ -113,6 +113,17 @@ int main(void)
         }
         assert(!unpackDrop(bad,11,desktop));
         assert(!packDrop(@[[NSURL fileURLWithPath:file]],11));
+        // .app bundles and executable mode bits transfer cleanly while keeping regular files non-executable.
+        NSString *app=[root stringByAppendingPathComponent:@"Sample.app"];
+        NSString *macos=[app stringByAppendingPathComponent:@"Contents/MacOS"];
+        assert([fm createDirectoryAtPath:macos withIntermediateDirectories:YES attributes:nil error:NULL]);
+        NSString *bin=[macos stringByAppendingPathComponent:@"Sample"];
+        assert([data writeToFile:bin atomically:YES] && !chmod(bin.fileSystemRepresentation,0755));
+        NSData *appPkt=packDrop(@[[NSURL fileURLWithPath:app]],SB_TREE_MAX);
+        assert(appPkt && unpackDrop(appPkt.bytes,(unsigned)appPkt.length,desktop));
+        struct stat bst;
+        assert(!stat([desktop stringByAppendingPathComponent:@"Sample.app/Contents/MacOS/Sample"].fileSystemRepresentation,&bst) && (bst.st_mode&0100));
+        assert(!stat([desktop stringByAppendingPathComponent:@"café/folder/file"].fileSystemRepresentation,&bst) && !(bst.st_mode&0111));
         if (getenv("PT_TEST_DVD")) dvdDrop(root,desktop);
         assert([fm removeItemAtPath:root error:NULL]);
         puts("PASS nested, multiple, Unicode, binary, truncated, duplicate, traversal and symlink drops");

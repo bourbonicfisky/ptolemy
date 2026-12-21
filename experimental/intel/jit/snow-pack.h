@@ -28,13 +28,13 @@ static BOOL packWrite(SnowPack *out,const void *src,size_t n)
 
 // Emit leaf names and nesting markers only. Resolve descendants relative to
 // the already-open directory, never traversing a symlink in the dropped tree.
-static BOOL packHeader(SnowPack *out,NSString *leaf,uint64_t size)
+static BOOL packHeader(SnowPack *out,NSString *leaf,uint64_t size,BOOL exec)
 {
     NSData *name=[leaf dataUsingEncoding:NSUTF8StringEncoding];
     if (!name.length || name.length>255 || [leaf hasPrefix:@"."] ||
         [leaf containsString:@":"] || [leaf containsString:@"/"]) return NO;
-    uint32_t tag=size==UINT64_MAX ? SB_DIR : size>SB_MAX ? SB_WIDE : (uint32_t)size;
-    return packWrite(out,&tag,4) && (tag!=SB_WIDE || packWrite(out,&size,8)) &&
+    uint32_t tag=size==UINT64_MAX ? SB_DIR : exec ? SB_EXEC : size>SB_MAX ? SB_WIDE : (uint32_t)size;
+    return packWrite(out,&tag,4) && ((tag!=SB_WIDE && tag!=SB_EXEC) || packWrite(out,&size,8)) &&
            packWrite(out,name.bytes,name.length) && packWrite(out,"",1);
 }
 static BOOL packEnd(SnowPack *out)
@@ -54,7 +54,7 @@ static BOOL packNode(SnowPack *out,int parent,const char *path,NSString *leaf,
     BOOL ok=NO;
     if (fstat(fd,&st)==0) {
         if (S_ISREG(st.st_mode) && st.st_size>=0 &&
-            packHeader(out,leaf,st.st_size) && (uint64_t)st.st_size<=out->limit-out->length) {
+            packHeader(out,leaf,st.st_size,(st.st_mode&0111)!=0) && (uint64_t)st.st_size<=out->limit-out->length) {
             off_t left=st.st_size;
             while (left) {
                 ssize_t n=read(fd,out->buffer,MIN(left,SB_CHUNK));
@@ -64,8 +64,7 @@ static BOOL packNode(SnowPack *out,int parent,const char *path,NSString *leaf,
             }
             struct stat after;
             ok=!left && !fstat(fd,&after) && after.st_size==st.st_size;
-        } else if (S_ISDIR(st.st_mode) && ![leaf.pathExtension.lowercaseString isEqual:@"app"] &&
-                   packHeader(out,leaf,UINT64_MAX)) {
+        } else if (S_ISDIR(st.st_mode) && packHeader(out,leaf,UINT64_MAX,NO)) {
             DIR *dir=fdopendir(fd);
             if (dir) {
                 for (;;) {
@@ -100,7 +99,7 @@ static BOOL packSelections(SnowPack *out,NSArray<NSURL *> *urls)
         }
         count=1;
         NSString *name=[@"Ptolemy Drop " stringByAppendingString:[NSUUID.UUID.UUIDString substringToIndex:8]];
-        if (!packHeader(out,name,UINT64_MAX)) return NO;
+        if (!packHeader(out,name,UINT64_MAX,NO)) return NO;
     }
     for (NSURL *url in urls) {
         NSString *leaf=url.lastPathComponent;

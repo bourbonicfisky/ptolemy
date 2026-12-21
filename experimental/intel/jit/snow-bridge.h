@@ -9,6 +9,7 @@ enum { SB_SEND=1, SB_GET, SB_FILE, SB_TREE, SB_SHUTDOWN, SB_EXPORT, SB_RESTART, 
 // For a wide tree, c and the top 24 bits of d carry the framed byte count.
 #define SB_TREE_MAX (UINT64_C(16)<<30)
 #define SB_WIDE (UINT32_MAX-2u)
+#define SB_EXEC (UINT32_MAX-3u)
 enum { SB_PATH_MAX=4096, SB_TEXT_MAX=1024*1024, SB_MAX=0x7fffffff, SB_CHUNK=65536, SB_DEPTH=32, SB_ITEMS=4096 };
 // A tree contains one root. Each record starts with a little-endian file
 // length or directory marker, then a NUL-terminated UTF-8 leaf and contents.

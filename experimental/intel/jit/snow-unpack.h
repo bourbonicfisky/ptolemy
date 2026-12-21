@@ -38,8 +38,10 @@ static NSString *unpackNode(SnowTree *tree,NSString *parent,uint32_t length,unsi
 {
     if (depth>SB_DEPTH || ++tree->items>SB_ITEMS) return nil;
     uint64_t left=length;
-    if (length==SB_END || (length==SB_WIDE &&
-        (!take(tree,&left,8) || left<=SB_MAX || left>SB_TREE_MAX))) return nil;
+    bool exec=length==SB_EXEC;
+    if (length==SB_END ||
+        (length==SB_WIDE && (!take(tree,&left,8) || left<=SB_MAX || left>SB_TREE_MAX)) ||
+        (exec && (!take(tree,&left,8) || left>SB_TREE_MAX))) return nil;
     char name[256];
     unsigned i=0;
     for (;;) {
@@ -63,7 +65,7 @@ static NSString *unpackNode(SnowTree *tree,NSString *parent,uint32_t length,unsi
         return nil;
     }
     if (left>tree->remaining) return nil;
-    int fd=open(file,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600);
+    int fd=open(file,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,exec ? 0700 : 0600);
     if (fd<0) return nil;
     while (left) {
         if (!tree->buffered) {

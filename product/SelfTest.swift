@@ -124,6 +124,10 @@ func productSelfTest() throws {
     try check(freshSnow.id != template.id && freshSnow.processors == template.processors && freshSnow.panel == template.panel &&
               freshSnow.network == SnowNetwork.off.rawValue && freshSnow.disk == nil && freshSnow.keepChanges == nil && freshSnow.installer == nil && freshSnow.bootFiles == SnowSetup.noFolder.path,
               "A new Snow Leopard machine inherits hardware settings without another machine’s media")
+    try check(NativeSnow.speedEnvironment(100)["PT_CPU_SPEED"] == nil && NativeSnow.speedEnvironment(100)["PT_CPU_STEPS"]?.isEmpty == false &&
+              NativeSnow.speedEnvironment(45)["PT_CPU_SPEED"] == "45" && NativeSnow.speedEnvironment(45, check: true).isEmpty &&
+              NativeSnow.windowCommands.contains("cpu-speed"),
+              "Snow Leopard CPU speed passes PT_CPU_SPEED and PT_CPU_STEPS and accepts live speed commands")
     #endif
     var second = SnowMachine()
     second.name = "Second"
