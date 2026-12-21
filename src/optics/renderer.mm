@@ -666,6 +666,7 @@ PtR2Limits pt_r2_default_limits(id<MTLDevice> device) {
 struct R2Slice {
     R2Lease *__strong lease;
     size_t offset;
+    const void *data;
 };
 @interface PtR2Texture () {
   @public
@@ -788,6 +789,7 @@ struct R2Slice {
     BOOL _cacheBindings, _bindingsValid;
     BOOL _completionPrefix;
     PtR2Program *_boundProgram;
+    const void *_boundVC, *_boundFC; // immutable upload bytes held by _leases until the encoder ends
     id<MTLDepthStencilState> _boundDepth;
     id<MTLTexture> _boundTexture[16];
     id<MTLSamplerState> _boundSampler[16];
@@ -830,7 +832,8 @@ struct R2Slice {
     uint64_t _passBreak[12];
     BOOL _passReasons;
     R2Lease *_upload;
-    size_t _uploadUsed;
+    size_t _uploadUsed, _uploadCapacity;
+    uint8_t *_uploadBase; // valid while _upload holds this shared buffer
     uint64_t _bufferAllocations, _snapshotBytes;
     os_log_t _log;
     dispatch_queue_t _ownerQueue;
@@ -1010,6 +1013,7 @@ struct R2Slice {
     _boundVisibility = -1; /* a new encoder starts with visibility results disabled */
     _bindingsValid = NO;
     _boundProgram = nil;
+    _boundVC = _boundFC = nullptr;
     _boundDepth = nil;
     for (unsigned j = 0; j < 16; j++) {
         _boundTexture[j] = nil;
@@ -1064,7 +1068,7 @@ struct R2Slice {
 }
 - (R2Slice)upload:(const void *)data bytes:(size_t)n error:(NSError **)error {
     size_t aligned = (_uploadUsed + 255) & ~size_t(255);
-    if (!_upload || aligned > _upload->buffer.length || n > _upload->buffer.length - aligned) {
+    if (!_upload || aligned > _uploadCapacity || n > _uploadCapacity - aligned) {
         size_t standard = (size_t)std::min(_limits.batchBytes, UINT64_C(1) << 20), capacity = std::max(n, standard);
         id<MTLBuffer> reuse = nil;
         if (capacity == standard) {
@@ -1084,13 +1088,15 @@ struct R2Slice {
         aligned = 0;
         if (!_upload)
             return {};
+        _uploadBase = (uint8_t *)_upload->buffer.contents;
+        _uploadCapacity = _upload->buffer.length;
         _upload->recycle = capacity == standard;
         [_leases addObject:_upload];
     }
-    memcpy((uint8_t *)_upload->buffer.contents + aligned, data, n);
+    const void *copy = memcpy(_uploadBase + aligned, data, n);
     _uploadUsed = aligned + n;
     _snapshotBytes += n;
-    return {_upload, aligned};
+    return {_upload, aligned, copy};
 }
 /* What preparePVS refuses (nil: accepted). */
 static NSString *routeError(id<MTLDevice> device, const PtR2ShaderIR *pvs, const PtR2ShaderInterface *vi,
@@ -2795,9 +2801,20 @@ void store_start(id<MTLDevice> device, bool warm, void (^remember)(NSString *, i
     R2Slice vb = [self upload:v bytes:(size_t)count * p->route.stride error:error], ib = [self upload:index
                                                                                                 bytes:n * 4
                                                                                                 error:error];
-    R2Slice vconstants = [self upload:vc ?: zero bytes:p->vertexConstantBytes error:error],
-            fconstants = [self upload:fc ?: zero bytes:p->fragmentConstantBytes error:error];
-    if (!vb.lease || !ib.lease || !vconstants.lease || !fconstants.lease)
+    // Same encoder and program imply identical lengths. Compare contents, never guest addresses.
+    bool same = _cacheBindings && _bindingsValid && _activeTarget == t && _boundProgram == p;
+    // Test the last live register first. A hit still requires a byte-exact match.
+    auto changed = [&](const void *old, const float *src, uint32_t size) {
+        auto a = static_cast<const uint8_t *>(old);
+        auto b = reinterpret_cast<const uint8_t *>(src ?: zero);
+        // constantBytes returns at least one float4.
+        return !same || memcmp(a + size - 16, b + size - 16, 16) || (size > 16 && memcmp(a, b, size - 16));
+    };
+    bool setV = changed(_boundVC, vc, p->vertexConstantBytes);
+    bool setF = changed(_boundFC, fc, p->fragmentConstantBytes);
+    R2Slice vconstants = setV ? [self upload:vc ?: zero bytes:p->vertexConstantBytes error:error] : R2Slice{};
+    R2Slice fconstants = setF ? [self upload:fc ?: zero bytes:p->fragmentConstantBytes error:error] : R2Slice{};
+    if (!vb.lease || !ib.lease || (setV && !vconstants.lease) || (setF && !fconstants.lease))
         return NO;
     if (![self renderTarget:t clearMask:0 color:MTLClearColorMake(0, 0, 0, 0) depth:1 stencil:0 error:error])
         return NO;
@@ -2854,12 +2871,18 @@ void store_start(id<MTLDevice> device, bool warm, void (^remember)(NSString *, i
         memcpy(_boundBlendColor, r.blendColor, sizeof _boundBlendColor);
     }
     [_encoder setVertexBuffer:vb.lease->buffer offset:vb.offset atIndex:0];
-    [_encoder setVertexBuffer:vconstants.lease->buffer offset:vconstants.offset atIndex:1];
+    if (setV) {
+        [_encoder setVertexBuffer:vconstants.lease->buffer offset:vconstants.offset atIndex:1];
+        _boundVC = vconstants.data;
+    }
     if (fresh || memcmp(_boundEpilogue, r.vertexEpilogue, sizeof _boundEpilogue)) {
         [_encoder setVertexBytes:r.vertexEpilogue length:sizeof r.vertexEpilogue atIndex:2];
         memcpy(_boundEpilogue, r.vertexEpilogue, sizeof _boundEpilogue);
     }
-    [_encoder setFragmentBuffer:fconstants.lease->buffer offset:fconstants.offset atIndex:0];
+    if (setF) {
+        [_encoder setFragmentBuffer:fconstants.lease->buffer offset:fconstants.offset atIndex:0];
+        _boundFC = fconstants.data;
+    }
     struct {
         uint32_t enabled, compare;
         float reference;
