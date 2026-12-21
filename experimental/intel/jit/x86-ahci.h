@@ -25,12 +25,17 @@ typedef struct {
 // An attached disk is read-only with volatile changes unless a separate
 // persistent overlay is opened before the first command.
 bool snow_save_changes(SnowAHCI *,const char *);
+#include "snow-efi-layout.h"
+void snow_efi_restore(SnowAHCI *, void *);
+bool snow_efi_capture(SnowAHCI *, const void *);
 // Only the platform owner may start or reap a write. The worker never
 // accesses guest memory. Keep clock storage alive through detach.
 bool snow_async_enable(SnowAHCI *,X86SMP *);
 void snow_ahci_poll(SnowAHCI *, bool wait);
 bool snow_attach(SnowAHCI *, const char *);
 bool snow_root_guid(SnowAHCI *, uint8_t guid[16]);
+uint64_t snow_disk_size(SnowAHCI *);
+bool snow_disk_read(SnowAHCI *, uint64_t offset, void *buf, size_t n);
 bool snow_detach(SnowAHCI *);
 // A temporary session's changes across a guest restart. Export writes them to
 // a new unlinked file and returns its descriptor, or -1. Import reads such a
@@ -38,3 +43,6 @@ bool snow_detach(SnowAHCI *);
 // closes it. Sessions with saved changes need neither.
 int snow_changes_export(SnowAHCI *);
 bool snow_changes_import(SnowAHCI *,int fd);
+// Suspend to RAM: the controller returns as after a controller reset.
+// Returns false if a pending disk write failed during the drain.
+bool snow_ahci_power_loss(SnowAHCI *);

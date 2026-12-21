@@ -12,7 +12,7 @@ func productSelfTest() throws {
     let intelDisk = root.appendingPathComponent("Snow Leopard.qcow2")
     try fm.createDirectory(at: root, withIntermediateDirectories: false)
     defer { try? fm.removeItem(at: root) }
-    var qcow = Data(repeating: 0, count: 104)
+    var qcow = Data(repeating: 0, count: 5 << 16)  // larger than an unallocated disk
     qcow.replaceSubrange(0..<8, with: [81, 70, 73, 251, 0, 0, 0, 3])
     try qcow.write(to: intelDisk)
     try SnowMedia.validateDisk(intelDisk)
@@ -22,16 +22,69 @@ func productSelfTest() throws {
     var largeScreen = panelScreen
     largeScreen.visibleH = 1200
     try check(NativeSnow.panel(for: largeScreen, choice: "auto") == "1920x1080", "Fit 1080p on large displays")
-    try check(NativeSnow.panel(for: panelScreen, choice: "auto") == "1600x900", "Allow for title bar")
+    try check(NativeSnow.panel(for: panelScreen, choice: "auto") == "1680x1050", "Allow for title bar")
     try check(NativeSnow.panel(for: panelScreen, choice: "1920x1080") == "1920x1080", "Explicit panel")
-    try check(NativeSnow.panel(for: panelScreen, choice: "bad") == "1600x900", "Invalid panel falls back")
+    try check(NativeSnow.panel(for: panelScreen, choice: "bad") == "1680x1050", "Invalid panel falls back")
     try check(NativeSnow.processors(choice: 0) == 1 && NativeSnow.processors(choice: 7) == 1, "One processor by default")
     try check(NativeSnow.audioEnvironment(enabled: true, check: false) == ["PT_XNU_ADAPT_AUDIO": "1"] &&
               NativeSnow.audioEnvironment(enabled: false, check: false).isEmpty &&
               NativeSnow.audioEnvironment(enabled: true, check: true).isEmpty, "Adaptive audio opt-in")
     try check(NativeSnow.activeProcessors(2, network: .nat) == 2 && NativeSnow.activeProcessors(2, network: .isolated) == 2 &&
               NativeSnow.activeProcessors(0, network: .nat) == 1, "Ethernet keeps the chosen processors")
+    try check(NativeSnow.stopMessage(68, crashed: false).contains("Eject it in Finder"), "Explain how to release an attached installer")
     try check(NativeSnow.processorEnvironment(1).isEmpty, "One processor needs no settings")
+    try check(NativeSnow.memory(choice: 0) == 1 && NativeSnow.memory(choice: 3) == 1 && NativeSnow.memory(choice: 4) == 4
+              && NativeSnow.memoryEnvironment(1).isEmpty && NativeSnow.memoryEnvironment(2) == ["PT_XNU_RAM": "2"]
+              && NativeSnow.memoryEnvironment(4) == ["PT_XNU_RAM": "4"] && NativeSnow.specs(for: 1, memory: 4).contains("· 4 GB ·"),
+              "1 GB by default; 2 and 4 GB reach the machine")
+    // A blank disk for a new installation, started from an installer image without separate boot files.
+    do {
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.appendingPathComponent("ptolemy-blank-\(UUID().uuidString)")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: folder) }
+        let blank = folder.appendingPathComponent("New.qcow2"), image = folder.appendingPathComponent("Install.dmg")
+        try NativeSnow.createDisk(at: blank, gigabytes: 40)
+        let bytes = try Data(contentsOf: blank)
+        func be(_ at: Int, _ n: Int) -> UInt64 { bytes[at..<at + n].reduce(0) { $0 << 8 | UInt64($1) } }
+        try check(bytes.count == 4 << 16 && be(0, 4) == 0x514649fb && be(4, 4) == 3 && be(20, 4) == 16 && be(24, 8) == 40 << 30
+                  && be(36, 4) == 80 && be(40, 8) == 3 << 16 && be(48, 8) == 1 << 16 && be(100, 4) == 104
+                  && be(1 << 16, 8) == 2 << 16 && be(2 << 16, 8) == 0x0001000100010001, "Blank 40 GB QCOW2 disk")
+        try NativeSnow.validate(blank)
+        try check(NativeSnow.isBlank(blank) && (try? NativeSnow.createDisk(at: blank, gigabytes: 40)) == nil
+                  && (try? NativeSnow.createDisk(at: folder.appendingPathComponent("Odd.qcow2"), gigabytes: 3)) == nil
+                  && (try? NativeSnow.createDisk(at: folder.appendingPathComponent("New.img"), gigabytes: 40)) == nil,
+                  "A new disk never replaces a file and has a listed size")
+        try Data("image".utf8).write(to: image)
+        let key = folder.appendingPathComponent("key")
+        try Data(String(repeating: "k", count: 64).utf8).write(to: key)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: key.path)
+        if Bundle.main.url(forAuxiliaryExecutable: "ptolemy-snow") != nil {
+            let child = try NativeSnow.process(disk: blank, folder: SnowSetup.noFolder, key: key, save: true, installer: image)
+            try check(child.arguments == ["--disk", blank.path] && child.environment?["PT_SNOW_INSTALLER"] == image.path
+                      && child.environment?["PT_XNU_OVERLAY"] == NativeSnow.overlay(blank).path, "Installing starts from the image and keeps changes")
+            try check((try? NativeSnow.process(disk: blank, folder: SnowSetup.noFolder, key: key, save: false, installer: image)) == nil,
+                      "No installation into a temporary session")
+            // Cross the actual AppKit argument parser. The blank disk has
+            // no boot system, so it must reach the disk probe and return 69.
+            let probe = try NativeSnow.process(disk: blank, folder: SnowSetup.noFolder, key: key, check: true, save: false)
+            probe.standardOutput = FileHandle.nullDevice
+            probe.standardError = FileHandle.nullDevice
+            try probe.run()
+            probe.waitUntilExit()
+            try check(probe.terminationReason == .exit && probe.terminationStatus == 69,
+                      "The bundled viewer must accept a disk without separate boot files")
+        }
+        try Data(count: 2 << 20).write(to: NativeSnow.overlay(blank))
+        try check(!NativeSnow.isBlank(blank), "A disk with saved changes is no longer blank")
+        try reject { try NativeSnow.validateTemporarySession(blank) }
+        if Bundle.main.url(forAuxiliaryExecutable: "ptolemy-snow") != nil {
+            try reject { _ = try NativeSnow.process(disk: blank, folder: SnowSetup.noFolder, key: key, save: false) }
+            let saved = try NativeSnow.process(disk: blank, folder: SnowSetup.noFolder, key: key, save: true)
+            try check(saved.environment?["PT_XNU_OVERLAY"] == NativeSnow.overlay(blank).path,
+                      "An installation in saved changes must start with its overlay")
+        }
+    }
     try check(NativeSnow.processorEnvironment(NativeSnow.processors(choice: 2))
                   == ["PT_XNU_SMP": "2", "PT_XNU_SMP_HVF": "1"], "Two processors use the hypervisor path")
     #endif
@@ -49,11 +102,74 @@ func productSelfTest() throws {
     let localKey = root.appendingPathComponent("test-only")
     try Data(repeating: 65, count: 64).write(to: localKey)
     try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: localKey.path)
+    // The Snow Leopard machine list: old single-machine settings become the
+    // first machine, and selecting a machine is a round trip through them.
+    let suite = "org.ptolemy.selftest." + UUID().uuidString
+    guard let scratch = UserDefaults(suiteName: suite) else { throw InstallError("No scratch defaults") }
+    defer { scratch.removePersistentDomain(forName: suite) }
+    scratch.set(intelDisk, forKey: NativeSnow.diskKey)
+    scratch.set(2, forKey: "NativeSnowProcessors")
+    scratch.set("1600x900", forKey: "NativeSnowPanel")
+    scratch.set(SnowNetwork.nat.rawValue, forKey: SnowNetwork.preferenceKey)
+    var machines = SnowLibrary.load(from: scratch)
+    try check(machines.count == 1 && machines[0].disk == intelDisk.path && machines[0].processors == 2 && machines[0].panel == "1600x900"
+              && machines[0].network == "nat" && machines[0].keepChanges == nil && machines[0].sharing
+              && machines[0].name == "Snow Leopard" && SnowLibrary.active(machines, in: scratch) == 0, "Earlier Snow Leopard settings become a machine")
+    #if SNOW_PRIMARY
+    var template = machines[0]
+    template.bootFiles = "/previous/system"
+    template.installer = "/previous/installer.dmg"
+    template.keepChanges = true
+    let fresh = template.newMachine(for: intelDisk)
+    try check(fresh.id != template.id && fresh.processors == template.processors && fresh.panel == template.panel &&
+              fresh.network == SnowNetwork.off.rawValue && fresh.disk == nil && fresh.keepChanges == nil && fresh.installer == nil && fresh.bootFiles == SnowSetup.noFolder.path,
+              "A new Snow Leopard machine inherits hardware settings without another machine’s media")
+    #endif
+    var second = SnowMachine()
+    second.name = "Second"
+    second.keepChanges = true
+    second.sharing = false
+    second.memory = 4
+    second.videoMemory = 256
+    second.renderScale = "2"
+    try check(NativeSnow.scale(nil) == "1" && NativeSnow.scale("3") == "1" &&
+              NativeSnow.scale("1.5") == "1.5", "Snow Leopard defaults to native 3D resolution")
+    second.web = SnowWeb.gateway.rawValue
+    try check(NativeSnow.vram(96) == 64 && NativeSnow.vram(128) == 128 &&
+              SnowWeb.modern.environment(.nat)["PT_ANTIKYTHERA"] == "1" &&
+              SnowWeb.gateway.environment(.nat)["PT_ANTIKYTHERA"] == "0" &&
+              SnowWeb.direct.environment(.nat)["PT_WEB"] == "0" &&
+              SnowWeb.modern.environment(.isolated)["PT_WEB"] == "0", "Graphics memory and web routing")
+    machines.append(second)
+    SnowLibrary.save(machines, to: scratch)
+    SnowLibrary.activate(second, in: scratch)
+    try check(SnowLibrary.load(from: scratch) == machines && SnowLibrary.active(machines, in: scratch) == 1
+              && scratch.url(forKey: NativeSnow.diskKey) == nil && scratch.bool(forKey: NativeSnow.saveKey)
+              && scratch.integer(forKey: "NativeSnowProcessors") == 1 && scratch.object(forKey: NativeSnow.sharingKey) as? Bool == false
+              && scratch.integer(forKey: NativeSnow.memoryKey) == 4 && scratch.string(forKey: NativeSnow.scaleKey) == "2",
+              "Selecting a machine applies its settings")
+    var echo = SnowMachine()
+    SnowLibrary.capture(&echo, from: scratch)
+    echo.id = second.id
+    echo.name = second.name
+    try check(echo == second, "A machine's settings survive the round trip")
+    SnowLibrary.activate(machines[0], in: scratch)
+    try check(scratch.url(forKey: NativeSnow.diskKey) == intelDisk && scratch.object(forKey: NativeSnow.saveKey) == nil, "Switching back")
+    try check(SnowLibrary.copyName("A") { ["A Copy", "A Copy 2"].contains($0) } == "A Copy 3", "Copy names")
+    try Data("saved".utf8).write(to: NativeSnow.overlay(intelDisk))
+    let snowTwin = try SnowLibrary.duplicate(machines[0], among: machines)
+    try check(snowTwin.id != machines[0].id && snowTwin.name == "Snow Leopard Copy" && snowTwin.disk != machines[0].disk
+              && (try Data(contentsOf: snowTwin.diskURL!)) == (try Data(contentsOf: intelDisk))
+              && (try Data(contentsOf: NativeSnow.overlay(snowTwin.diskURL!))) == Data("saved".utf8), "Duplicate copies the disk and its saved changes")
+    try check((try? SnowLibrary.duplicate(second, among: machines)) == nil, "A machine without a disk cannot be duplicated")
+    try fm.removeItem(at: NativeSnow.overlay(intelDisk))
+    try fm.removeItem(at: snowTwin.diskURL!)
+    try fm.removeItem(at: NativeSnow.overlay(snowTwin.diskURL!))
     var sessions = Set<String>()
     let viewer = Process()
     viewer.environment = [:]
     try check(NativeSnow.canSend("mute", to: viewer) && !NativeSnow.canSend("files", to: viewer) &&
-              NativeSnow.canSend("pause", to: viewer) && !NativeSnow.canSend("shutdown", to: viewer) && !NativeSnow.canSend("export", to: viewer) &&
+              NativeSnow.canSend("pause", to: viewer) && NativeSnow.canSend("shutdown", to: viewer) && NativeSnow.canSend("forcequit", to: viewer) && !NativeSnow.canSend("tools", to: viewer) && !NativeSnow.canSend("export", to: viewer) &&
               NativeSnow.canSend("reset", to: viewer) && NativeSnow.canSend("insert", to: viewer) && NativeSnow.canSend("eject-cd", to: viewer), "Snow Leopard viewer commands")
     viewer.environment = ["PT_SNOW_TOOLS": "fixture"]
     try check(NativeSnow.canSend("files", to: viewer) && NativeSnow.canSend("shutdown", to: viewer) && NativeSnow.canSend("export", to: viewer), "File transfer and guest shutdown require tools")
@@ -63,10 +179,15 @@ func productSelfTest() throws {
             let child = try NativeSnow.process(disk: intelDisk, folder: media, key: localKey, save: false,
                                                network: mode, processorOverride: count)
             try check(child.environment?["PT_SNOW_NET"] == (mode == .off ? nil : mode.rawValue), "Ethernet mode")
+            try check(child.environment?["PT_XNU_VRAM"] == String(NativeSnow.videoMemory)
+                      && child.environment?["OPTICS_INTERNAL"] == NativeSnow.renderScale
+                      && NativeSnow.canSend("quit-shutdown", to: child)
+                      && SnowWeb.saved(in: .standard).environment(mode).allSatisfy { child.environment?[$0.key] == $0.value },
+                      "VRAM, web mode and graceful quit on the running viewer")
             let session = child.environment?["PT_SNOW_WINDOW_ID"] ?? ""
             try check(UUID(uuidString: session) != nil && sessions.insert(session).inserted,
                       "Interactive window commands must target a unique session")
-            let dual = count == 2 && mode == .off
+            let dual = count == 2
             try check(child.environment?["PT_XNU_SMP"] == (dual ? "2" : nil)
                       && child.environment?["PT_XNU_SMP_HVF"] == (dual ? "1" : nil), "CPU choice with Ethernet")
             try check(NativeSnow.offerSingleCPU(child, code: 4, crashed: false) == dual

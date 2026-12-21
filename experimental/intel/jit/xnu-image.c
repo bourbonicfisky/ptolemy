@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "xnu-image.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 unsigned xnu_smp_ncpus = 1;
@@ -30,7 +31,7 @@ static void put32(uint8_t *p, uint32_t v)
 // Minimal ACPI 2.0 table set inside the reserved firmware region.
 // The larger platform adds a PCI root and clock to the kernel-only configuration.
 enum { RSDP = 0xe0000, RSDT = 0xe0100, XSDT = 0xe0200, MADT = 0xe0300,
-       FADT = 0xe0400, FACS = 0xe0500, DSDT = 0xe0600, HPET = 0xe0800 };
+       FADT = 0xe0400, FACS = 0xe0500, DSDT = 0xe0600, HPET = 0xe0900 };
 
 static void checksum(uint8_t *p, unsigned size, unsigned at)
 {
@@ -123,18 +124,27 @@ static void acpi(uint8_t *ram, bool desktop)
     table(p, "FACP", 244, 3);
     memcpy(ram+FACS, "FACS", 4);
     put32(ram+FACS+4, 64);
-    // Scope (\_PR) { Processor (CPU0, 0, 0, 0) {} [Processor (CPU1, 1, 0, 0) {}] }
-    uint8_t pr_aml[64];
+    _Static_assert(FACS == X86_FACS, "the CPU lets the OS write the FACS at this address");
+    // One scope per processor keeps both AML package lengths single-byte.
+    // Name (_CST, Package () { 1, Package () { Register (FFixedHW,0,0,0),
+    // 1, 1, 0 } }). Only C1 (HLT) is implemented. No MWAIT or C2/C3 ports.
+    static const uint8_t cst[] = {
+        0x08,'_','C','S','T',0x12,30,2,1,0x12,26,4,
+        0x11,20,0x0a,17,0x82,12,0,0x7f,0,0,0,0,0,0,0,0,0,0,0,0x79,0,
+        1,1,0
+    };
+    _Static_assert(sizeof cst == 36, "check _CST AML package lengths");
+    uint8_t pr_aml[(20 + sizeof cst) * X86_MAX_VCPUS];
     unsigned pr_len = 0;
-    pr_aml[pr_len++] = 0x10;
-    pr_aml[pr_len++] = (uint8_t)(6 + 13 * ncpu); // PkgLength (<= 63 for ncpu <= 4)
-    memcpy(pr_aml + pr_len, "\\_PR_", 5); pr_len += 5;
     for (unsigned c = 0; c < ncpu; c++) {
-        const uint8_t proc[13] = {
-            0x5b, 0x83, 11, 'C', 'P', 'U', (uint8_t)('0' + c), (uint8_t)c, 0, 0, 0, 0, 0
+        const uint8_t proc[] = {
+            0x10, 19 + sizeof cst, '\\','_','P','R','_',
+            0x5b, 0x83, 11 + sizeof cst, 'C', 'P', 'U', (uint8_t)('0' + c), (uint8_t)c, 0, 0, 0, 0, 0
         };
         memcpy(pr_aml + pr_len, proc, sizeof proc);
         pr_len += sizeof proc;
+        memcpy(pr_aml + pr_len, cst, sizeof cst);
+        pr_len += sizeof cst;
     }
     const uint8_t hpet_aml[] = {
         // Scope (_SB) { Device (HPET) { _HID = PNP0103, _CRS = ... } }
@@ -148,7 +158,7 @@ static void acpi(uint8_t *ram, bool desktop)
     memcpy(ram+DSDT+36, pr_aml, pr_len);
     memcpy(ram+DSDT+36+pr_len, hpet_aml, sizeof(hpet_aml));
     // Scope (_SB) { Device (PCI0) { _HID = PNP0A03, bus 0,
-    // IO 1000..ffff, memory 40000000..febfffff, display at 02.0, SATA at 05.0,
+    // IO 1000..ffff, PCI memory through febfffff, SATA at 05.0,
     // _PRT maps USB on slot 4 to GSI 18 and SATA on slot 5 to GSI 19. } }
     static const uint8_t pci[] = {
 #ifdef PT_XNU_OPTICS
@@ -164,8 +174,15 @@ static void acpi(uint8_t *ram, bool desktop)
         0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x01,0x00,0x88,0x0d,0x00,
         0x01,0x0c,0x03,0x00,0x00,0x00,0x10,0xff,0xff,0x00,0x00,0x00,
         0xf0,0x87,0x17,0x00,0x00,0x0c,0x01,0x00,0x00,0x00,0x00,0x00,
-        0x00,0x00,0x40,0xff,0xff,0xbf,0xfe,0x00,0x00,0x00,0x00,0x00,
-        0x00,0xc0,0xbe,0x79,0x00,0x08,0x5f,0x50,0x52,0x54,0x12,
+#ifdef PT_XNU_PRIMARY
+        // The Radeon lives in the PCI window. Do not advertise the RAM
+        // between 1 and 2 GiB as available for PCI BAR assignments.
+        0x00,0x00,0x80,0xff,0xff,0xbf,0xfe,0x00,0x00,0x00,0x00,0x00,0x00,0xc0,0x7e,
+#else
+        // The diagnostic firmware display at 02.0 has a BAR at 1 GiB.
+        0x00,0x00,0x40,0xff,0xff,0xbf,0xfe,0x00,0x00,0x00,0x00,0x00,0x00,0xc0,0xbe,
+#endif
+        0x79,0x00,0x08,0x5f,0x50,0x52,0x54,0x12,
 #ifdef PT_XNU_OPTICS
         0x26,0x03,0x12,0x0b,0x04,0x0c,0xff,0xff,0x03,0x00,0x00,0x00,0x0a,0x11,
 #else
@@ -184,8 +201,12 @@ static void acpi(uint8_t *ram, bool desktop)
 #endif
     };
     // Name (_S5, Package () { 5, 5, 0, 0 }). PM1a sleep type 5 powers off.
+    // Name (_S3, Package () { 1, 1, 0, 0 }). Sleep type 1 is suspend to RAM:
+    // XNU sleeps on Energy Saver's timer whether or not the state exists,
+    // and stores its waking vector only when it does.
     static const uint8_t poweroff[] = {
-        0x08,'_','S','5','_',0x12,8,4,0x0a,5,0x0a,5,0,0
+        0x08,'_','S','5','_',0x12,8,4,0x0a,5,0x0a,5,0,0,
+        0x08,'_','S','3','_',0x12,8,4,0x0a,1,0x0a,1,0,0
     };
     // RTC0 supplies the calendar service required by IOKitInitializeTime.
     static const uint8_t rtc[] = {
@@ -194,6 +215,8 @@ static void acpi(uint8_t *ram, bool desktop)
         0x08,'_','C','R','S',0x11,16,0x0a,13,
         0x47,1,0x70,0,0x70,0,1,4, 0x22,0,1, 0x79,0
     };
+    _Static_assert(36 + sizeof pr_aml + sizeof hpet_aml + sizeof pci + sizeof rtc +
+                   sizeof poweroff <= HPET-DSDT, "DSDT overlaps HPET");
     if (desktop) {
         memcpy(ram+DSDT+36+aml_len, pci, sizeof(pci));
         memcpy(ram+DSDT+36+aml_len+sizeof(pci), rtc, sizeof(rtc));
@@ -210,7 +233,7 @@ bool xnu_attach_smc(X86Memory *mem, X86System *cpu, X86SMC *smc)
         0x08,'_','C','R','S',0x11,16,0x0a,13,
         0x47,1,0,3,0,3,1,32, 0x22,0x40,0, 0x79,0
     };
-    if (!mem || !mem->ram || mem->size!=XNU_DESKTOP_RAM || !cpu || cpu->smc ||
+    if (!mem || !mem->ram || mem->size<XNU_DESKTOP_RAM || !cpu || cpu->smc ||
         !smc || !smc->local) return false;
     uint8_t *p=mem->ram+DSDT;
     uint32_t length=u32(p+4);
@@ -263,6 +286,70 @@ static uint8_t *node(uint8_t *p, const char *name, unsigned extra, unsigned chil
     return property(p + 8, "name", name, strlen(name) + 1);
 }
 
+const char *xnu_root_match;
+
+#ifdef PT_SNOW_EFI
+#include "snow-efi-layout.h"
+#include "snow-efi.inc"
+_Static_assert(X86_EFI_BASE==XNU_BASE && sizeof efi_code<=4096 && sizeof efi_code>0,
+               "EFI runtime layout");
+_Static_assert(offset_efi_reset<sizeof efi_code && offset_efi_unsupported<sizeof efi_code &&
+               offset_efi_get<sizeof efi_code && offset_efi_next<sizeof efi_code &&
+               offset_efi_set<sizeof efi_code, "EFI service entry outside text");
+
+// EFI 1.10. XNU checks both header CRCs with the checksum field zeroed.
+static void efi_header(uint8_t *p, const char *signature, unsigned length)
+{
+    memcpy(p,signature,8);
+    put32(p+8,0x1000a);
+    put32(p+12,length);
+    uint32_t crc=UINT32_MAX;
+    for (unsigned i=0; i<length; i++) {
+        crc ^= p[i];
+        for (unsigned j=0; j<8; j++) crc=(crc>>1)^((crc&1)?0xedb88320:0);
+    }
+    put32(p+16,~crc);
+}
+
+static void put64(uint8_t *p, uint64_t v) { memcpy(p,&v,8); }
+
+static void efi_runtime(uint8_t *ram, uint8_t *args, uint8_t *map)
+{
+    // Split the reserved range between boot_args and 1 MiB. XNU maps
+    // runtime data RW and code RX through separate EFI descriptors.
+    put32(map+104,(X86_EFI_DATA-XNU_ARGS)>>12);
+    for (unsigned i=0;i<2;i++) {
+        uint8_t *e=map+120+40*i;
+        unsigned addr=i ? X86_EFI_CODE : X86_EFI_DATA;
+        put32(e,i ? 5 : 6);
+        put32(e+8,addr);
+        put64(e+16,XNU_BASE+addr);
+        put32(e+24,i ? 1 : (X86_EFI_CODE-X86_EFI_DATA)>>12);
+        put64(e+32,UINT64_C(0x8000000000000008));
+    }
+    put32(map+200,8);
+    put32(map+208,X86_EFI_END);
+    put32(map+224,(0x100000-X86_EFI_END)>>12);
+    put32(args+0x43c,X86_EFI_DATA>>12);
+    put32(args+0x440,(X86_EFI_END-X86_EFI_DATA)>>12);
+    put32(args+0x444,X86_EFI_DATA);
+    args[0x448]=64;
+    put64(args+0x458,(XNU_BASE+X86_EFI_DATA)>>12);
+
+    uint8_t *st=ram+X86_EFI_DATA,*rt=st+128;
+    put64(st+88,XNU_BASE+X86_EFI_DATA+128);
+    efi_header(st,"IBI SYST",120);
+    memcpy(ram+X86_EFI_CODE,efi_code,sizeof efi_code);
+    const unsigned entries[11]={
+        offset_efi_unsupported,offset_efi_unsupported,offset_efi_unsupported,
+        offset_efi_unsupported,offset_efi_unsupported,offset_efi_unsupported,
+        offset_efi_get,offset_efi_next,offset_efi_set,offset_efi_unsupported,offset_efi_reset
+    };
+    for (unsigned i=0;i<11;i++) put64(rt+24+i*8,XNU_BASE+X86_EFI_CODE+entries[i]);
+    efi_header(rt,"RUNTSERV",112);
+}
+#endif
+
 static void boot_tables(uint8_t *ram, uint8_t *args, uint32_t archive, uint32_t length, size_t ram_size, const uint8_t *root_guid)
 {
     enum { MAP = XNU_ARGS + 4096, TREE = MAP + 4096 };
@@ -279,8 +366,9 @@ static void boot_tables(uint8_t *ram, uint8_t *args, uint32_t archive, uint32_t 
     put32(map + 104, (0x100000 - XNU_ARGS) >> 12);
     put32(map + 120, 7);
     put32(map + 128, 0x100000);
-    bool display = ram_size == XNU_DESKTOP_RAM;
+    bool display = ram_size >= XNU_DESKTOP_RAM;
     put32(map + 144, ((display ? X86_VIDEO_BASE : ram_size) >> 12) - 256);
+    unsigned entries = 4;
     if (display) {
         // EFI memory-mapped IO. The guest page allocator must never reclaim scanout.
         put32(map + 160, 11);
@@ -292,6 +380,20 @@ static void boot_tables(uint8_t *ram, uint8_t *args, uint32_t archive, uint32_t 
         put32(map + 168, screen);
         put32(map + 184, X86_VIDEO_SIZE >> 12);
         put32(map + 192, 1);
+        entries = 5;
+        // More than 1 GiB: conventional memory continues after the display
+        // copy up to the device window, and again from 4 GiB.
+        uint64_t low = ram_size < X86_DEVICE_BASE ? ram_size : X86_DEVICE_BASE;
+        uint64_t more[2][2] = { { XNU_DESKTOP_RAM, low }, { X86_DEVICE_END, ram_size } };
+        for (unsigned i = 0; i < 2; i++) {
+            if (more[i][1] <= more[i][0]) continue;
+            uint8_t *e = map + 40 * entries++;
+            put32(e, 7);
+            put32(e + 8, (uint32_t)more[i][0]);
+            put32(e + 12, (uint32_t)(more[i][0] >> 32));
+            put32(e + 24, (uint32_t)((more[i][1] - more[i][0]) >> 12));
+            put32(e + 32, 8);
+        }
         put32(args + 0x414, screen);
         put32(args + 0x418, 0); // Verbose text console until a graphics driver takes over.
         put32(args + 0x41c, XNU_FB_WIDTH*4);
@@ -300,16 +402,30 @@ static void boot_tables(uint8_t *ram, uint8_t *args, uint32_t archive, uint32_t 
         put32(args + 0x428, 32);
     }
     put32(map + 152, 8);
+    bool runtime=false;
+#ifdef PT_SNOW_EFI
+    // The installed system's GPT partition UUID is stable across restarts
+    // and CPU/display changes. Keep legacy boots on the original path.
+    runtime=display && root_guid;
+    if (runtime) {
+        memmove(map+240,map+120,(entries-3)*40);
+        memset(map+120,0,120);
+        entries+=3;
+        efi_runtime(ram,args,map);
+    }
+#endif
     put32(args + 0x404, MAP);
-    put32(args + 0x408, display ? 200 : 160);
+    put32(args + 0x408, 40 * entries);
     put32(args + 0x40c, 40);
     put32(args + 0x410, 1);
     uint8_t *tree = ram + TREE;
-    uint8_t *p = node(tree, "ACPI", 2, 2);
+    uint8_t *p = node(tree, "ACPI", 2, runtime ? 2 : 3);
     p = property(p, "model", "MacPro3,1", sizeof("MacPro3,1"));
     p = property(p, "compatible", "MacPro3,1\0ACPI", sizeof("MacPro3,1\0ACPI"));
-    p = node(p, "chosen", root_guid ? 2 : 1, 1);
-    if (root_guid) {
+    p = node(p, "chosen", root_guid || xnu_root_match ? 2 : 1, 1);
+    if (xnu_root_match) {
+        p=property(p,"root-matching",xnu_root_match,strlen(xnu_root_match)+1);
+    } else if (root_guid) {
         // A second AHCI port can win or lose the enumeration race. XNU
         // accepts an IOMedia match dictionary from the EFI chosen node.
         char uuid[37],matching[224];
@@ -340,14 +456,21 @@ static void boot_tables(uint8_t *ram, uint8_t *args, uint32_t archive, uint32_t 
     p = node(p, "efi", 1, 2);
 #endif
     p = property(p, "firmware-abi", "EFI64", sizeof("EFI64"));
-    p = node(p, "platform", 1, 0);
+    p = node(p, "platform", runtime ? 2 : 1, 0);
+    if (runtime) p = property(p,"system-id",root_guid,16);
     uint64_t fsb = 100000000;
     p = property(p, "FSBFrequency", &fsb, sizeof(fsb));
     p = node(p, "configuration-table", 0, 1);
     p = node(p, "8868E871-E4F1-11D3-BC22-0080C73C8881", 1, 0);
     uint64_t rsdp = RSDP;
     p = property(p, "table", &rsdp, sizeof(rsdp));
-    acpi(ram, ram_size == XNU_DESKTOP_RAM);
+    // AppleEFINVRAM must create /options itself to register and publish
+    // the hardware UUID. With no runtime, create it here for IODTNVRAM.
+    // Both stores last one session. The Installer ends by naming the new
+    // system as the startup disk here and reports "Install Failed" when it
+    // cannot, although every file is in place.
+    if (!runtime) p = node(p, "options", 0, 0);
+    acpi(ram, ram_size >= XNU_DESKTOP_RAM);
     put32(args + 0x42c, TREE);
     put32(args + 0x430, p - tree);
 }
@@ -384,11 +507,18 @@ static bool select_slice(const uint8_t **data, size_t *bytes)
     return true;
 }
 
+void xnu_clear_ram(X86Memory *mem)
+{
+    memset(mem->ram,0,mem->size<X86_DEVICE_BASE ? mem->size : X86_DEVICE_BASE);
+    if (mem->size>X86_DEVICE_END)
+        memset(mem->ram+X86_DEVICE_END,0,mem->size-X86_DEVICE_END);
+}
+
 bool xnu_load_root(const uint8_t *image, size_t length, const uint8_t *drivers,
               size_t driver_bytes, X86Memory *mem, X86System *cpu,
               XnuSymbol *symbols, const uint8_t *root_guid)
 {
-    if (!image || !mem || !mem->ram || (mem->size != XNU_RAM && mem->size != XNU_DESKTOP_RAM) || !cpu || length < 8)
+    if (!image || !mem || !mem->ram || (mem->size != XNU_RAM && !xnu_ram_valid(mem->size)) || !cpu || length < 8)
         return false;
     if (!select_slice(&image, &length)) return false;
     if (length < 32 || u32(image) != 0xfeedfacf || u32(image + 4) != CPU_X64 ||
@@ -464,23 +594,33 @@ bool xnu_load_root(const uint8_t *image, size_t length, const uint8_t *drivers,
         }
     }
 
-    memset(mem->ram, 0, mem->size);
+    xnu_clear_ram(mem);
     for (unsigned i = 0; i < count; i++)
         memcpy(mem->ram + segments[i].address, image + segments[i].offset, segments[i].bytes);
     uint8_t *args = mem->ram + XNU_ARGS;
     // Minimal v1 boot_args for a kernel-only handoff.
     put32(args, 0x00010006);
-    const char *options = mem->size == XNU_DESKTOP_RAM ? "-v rd=disk0s2" : "-v";
+    const char *options = mem->size >= XNU_DESKTOP_RAM ? "-v rd=disk0s2" : "-v";
 #if defined(PT_NATIVE_PROBE) || defined(PT_SNOW_BRIDGE)
     // Legacy fallback when there is no usable GPT partition identifier.
     if (xnu_probe_media) options="-v rd=disk1s2";
 #endif
-    if (root_guid) options="-v";
+    if (root_guid || xnu_root_match) options="-v";
+#ifdef PT_SNOW_BRIDGE
+    // Retail desktop boots use XNU's graphics console. Leave the root
+    // device argument intact when there is no GPT UUID to select it.
+    const char *verbose=getenv("PT_XNU_VERBOSE");
+    bool graphical=mem->size>=XNU_DESKTOP_RAM && verbose && !strcmp(verbose,"0");
+    if (graphical) options+=options[2]==' ' ? 3 : 2;
+#endif
     memcpy(args + 4, options, strlen(options)+1);
     put32(args + 0x434, low);
     put32(args + 0x438, high - low);
     if (driver_bytes) memcpy(mem->ram + archive, drivers, driver_bytes);
     boot_tables(mem->ram, args, archive, driver_bytes, mem->size, root_guid);
+#ifdef PT_SNOW_BRIDGE
+    if (graphical) put32(args+0x418,1);
+#endif
     mem->cr3 = 0;
     *cpu = (X86System){ .frame = { .rip = entry, .gpr = {XNU_ARGS}, .rflags = 2 },
                         .cr0 = 0x11, .mxcsr = 0x1f80, .dfr = UINT32_MAX, .svr = 0xff };

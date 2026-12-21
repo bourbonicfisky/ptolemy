@@ -230,7 +230,7 @@ static OpticsStateResult r500_filter(const OpticsR300State *s, unsigned first, u
 
 /* Lower straight-line single-target MAD with a zero addend and an
  * optional 2D LD or projected lookup to the shared shader decoder. */
-static OpticsStateResult r500_program(const OpticsR300State *s, OpticsR300Program *out) {
+static OpticsStateResult r500_known(const OpticsR300State *s, OpticsR300Program *out) {
     uint32_t addr = s->reg[0x4630 / 4];
     unsigned first = addr & 65535, end = addr >> 16;
     if (end >= 512 || first > end || s->reg[0x4638 / 4])
@@ -353,6 +353,28 @@ static OpticsStateResult r500_program(const OpticsR300State *s, OpticsR300Progra
     w[7 + 3 * n] = ri;
     w[7 + 4 * n] = ai;
     out->count = 8 + 4 * n;
+    return OPTICS_STATE_OK;
+}
+/* The program in the registers. The shapes r500_known recognizes keep their lowering to R300 banks; every other
+ * straight-line program goes to the decoder as it is (PT_R2_R500_US and its instructions), which accepts what it
+ * can express and refuses the rest: flow control, predication, several targets, depth output. The X1000 driver
+ * compiles ARB fragment programs, GLSL and Core Image's kernels to such programs; before, a draw with one that
+ * was not a known shape was refused (the graphics suite, guest-gfx.m: 14 of its 44 tests). */
+static OpticsStateResult r500_program(const OpticsR300State *s, OpticsR300Program *out) {
+    OpticsStateResult result = r500_known(s, out);
+    if (result != OPTICS_STATE_UNSUPPORTED)
+        return result;
+    uint32_t addr = s->reg[0x4630 / 4];
+    unsigned first = addr & 65535, end = addr >> 16;
+    if (end >= 512 || first > end || end - first >= 64 || s->reg[0x4638 / 4])
+        return result;
+    for (unsigned i = first; i <= end; i++)
+        if (s->written[i] != 6)
+            return OPTICS_STATE_UNKNOWN;
+    memset(out, 0, sizeof *out);
+    out->words[0] = PT_R2_R500_US;
+    out->count = 3 + 6 * (end - first + 1);
+    memcpy(out->words + 3, s->code + first, (out->count - 3) * sizeof(uint32_t));
     return OPTICS_STATE_OK;
 }
 /* Applies a type-3 3D packet to the R300 state: register writes, vertex and index buffers, draws and the state

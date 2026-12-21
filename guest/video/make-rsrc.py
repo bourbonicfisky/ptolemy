@@ -13,7 +13,9 @@ ENTRY = 'PtVideoDispatch'
 FLAGS = 0x90000420  # Apple's H.264 decompressor's 0x10000420 (thread-safe among them) + cmpWantsRegisterMessage
 VERSION = 0x00010001
 REGISTER = 0x08 | 0x01  # componentHasMultiplePlatforms, componentDoAutoVersion
-POWERPC_NATIVE_ENTRY = 5
+NATIVE_ENTRY = 5
+if '--i386' in sys.argv:
+    NATIVE_ENTRY = 6  # platformIA32NativeEntryPoint
 
 
 def code(text):
@@ -33,7 +35,7 @@ def thing():
         struct.pack('>Ih', 0, 0),  # no icon
         struct.pack('>IIh', VERSION, REGISTER, 0),
         struct.pack('>I', 1),
-        struct.pack('>I4shh', FLAGS, code('dlle'), 256, POWERPC_NATIVE_ENTRY)])
+        struct.pack('>I4shh', FLAGS, code('dlle'), 256, NATIVE_ENTRY)])
 
 
 RESOURCES = [
@@ -101,7 +103,7 @@ def main():
         kind, sub, maker = struct.unpack('>4s4s4s', t[:12])
         assert (kind, sub, maker) == (code('imdc'), code('avc1'), code('Ptol'))
         flags, entry, number, platform = struct.unpack('>I4shh', t[-12:])
-        assert flags >> 31 and entry == code('dlle') and number == 256 and platform == 5
+        assert flags >> 31 and entry == code('dlle') and number == 256 and platform == NATIVE_ENTRY
         sys.stdout.write('make-rsrc: %d bytes, %d resources, entry %s\n' % (len(blob), len(back), ENTRY))
 
 

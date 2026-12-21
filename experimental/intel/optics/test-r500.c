@@ -5,6 +5,19 @@
 #include <stdio.h>
 #include <string.h>
 
+/* A fragment program no draw may use: refused where the registers are read, or handed on as it is and refused by
+ * the decoder. */
+static int us_refused(const OpticsR300State *s, OpticsR300Program *p) {
+    OpticsStateResult state = optics_r300_program(s, PT_R2_SHADER_US, p);
+    if (state != OPTICS_STATE_OK)
+        return state == OPTICS_STATE_UNSUPPORTED;
+    static PtR2ShaderIR ir;
+    PtR2ShaderError error;
+    return p->words[0] == PT_R2_R500_US &&
+           pt_r2_shader_decode(PT_R2_SHADER_US, PT_R2_SHADER_FP32_SEPARATE, p->words, p->count, 0, &ir, &error) ==
+               PT_R2_SHADER_UNSUPPORTED;
+}
+
 static bool sample(void *seen, unsigned unit, unsigned op, const float uv[4], float rgba[4]) {
     assert(!unit && op == 1 && uv[0] == 0.25f && uv[1] == 0.75f);
     *(int *)seen += 1;
@@ -86,7 +99,7 @@ static void projected_mask(OpticsR300State *s) {
     assert(optics_r500_write(s, 0x4250, 0) == OPTICS_STATE_OK);
     for (unsigned i = 0; i < 6; ++i)
         assert(optics_r500_write(s, 0x4254, i ? code[i] : 0x3807) == OPTICS_STATE_OK);
-    assert(optics_r300_program(s, PT_R2_SHADER_US, &p) == OPTICS_STATE_UNSUPPORTED);
+    assert(us_refused(s, &p));
     /* Finder alpha-only lookup, with literal zero RGB. */
     const uint32_t alpha[] = {0x4007, 0x6400000, 0xe4000400, 0, 0, 0,
                               0x78105, 0x10040100, 0x10040000, 0xdb0490, 0xc0c000, 0x20490000};
@@ -103,6 +116,82 @@ static void projected_mask(OpticsR300State *s) {
     assert(pt_r2_shader_run(&ir, &iface, &io, alpha_sample, &seen, &error) == PT_R2_SHADER_OK);
     assert(seen == 1 && io.output[0][0] == 0 && io.output[0][1] == 0 &&
            io.output[0][2] == 0 && io.output[0][3] == .75f);
+}
+
+/* System Preferences uses a projected rectangle mask in two forms.
+ * T1 supplies the coordinates. The alpha destination aliases either
+ * the coordinates or the incoming colour, whose RGB must survive. */
+static void quartz_glyphs(OpticsR300State *s) {
+    for (unsigned dst = 0; dst <= 1; ++dst) {
+        const uint32_t code[] = {
+            0x4007, 0xec00000, 0xe400e401 | dst << 16, 0, 0, 0,
+            0x1f8105, 0x10040000, dst ? 0x10000001 : 0x10040000,
+            0x6d8220, dst ? 0x60d000 : 0xc0c000, 0x20490000
+        };
+        optics_r300_state_reset(s);
+        assert(optics_r500_write(s, 0x4630, 0x10000) == OPTICS_STATE_OK);
+        assert(optics_r500_write(s, 0x4250, 0) == OPTICS_STATE_OK);
+        for (unsigned i = 0; i < 12; ++i)
+            assert(optics_r500_write(s, 0x4254, code[i]) == OPTICS_STATE_OK);
+        OpticsR300Program p;
+        assert(optics_r300_program(s, PT_R2_SHADER_US, &p) == OPTICS_STATE_OK);
+        PtR2ShaderIR ir;
+        PtR2ShaderError error;
+        assert(pt_r2_shader_decode(PT_R2_SHADER_US, PT_R2_SHADER_FP32_SEPARATE,
+                                   p.words, p.count, 0, &ir, &error) == PT_R2_SHADER_OK);
+        PtR2ShaderInterface iface = {PT_R2_SHADER_ABI, 2, 4, 32, 1, {0}};
+        PtR2ShaderIO io = {.input = {{.25f, .5f, .75f, .5f}, {128, 192, 0, 2}},
+                           .constant = {[31] = {1.f / 256, 1.f / 128, 1, 1}}};
+        int seen = 0;
+        assert(pt_r2_shader_run(&ir, &iface, &io, mask_sample, &seen, &error) == PT_R2_SHADER_OK);
+        assert(seen == 1 && io.output[0][0] == .0625f && io.output[0][1] == .125f &&
+               io.output[0][2] == .1875f && io.output[0][3] == (dst ? .125f : .25f));
+    }
+    puts("PASS projected Quartz glyph coverage, both alpha destinations");
+}
+
+static bool window_sample(void *seen, unsigned unit, unsigned op, const float uv[4], float rgba[4]) {
+    assert(!unit && op == 3 && uv[0] == .5f && uv[1] == 1.5f && uv[2] == 128 && uv[3] == 2);
+    ++*(int *)seen;
+    rgba[0] = .25f;
+    rgba[1] = .5f;
+    rgba[2] = .75f;
+    rgba[3] = .125f;
+    return true;
+}
+
+/* WindowServer on 10.6.8 samples a rectangle with XYXW. The opaque
+ * program supplies literal one for alpha, the other uses sampled W. */
+static void quartz_windows(OpticsR300State *s) {
+    for (unsigned opaque = 0; opaque < 2; ++opaque) {
+        const uint32_t code[] = {
+            opaque ? 0x3807 : 0x7807, 0x0ec00000, 0xe400c400, 0, 0, 0,
+            0x78105, 0x10040000, opaque ? 0x10040100 : 0x10040000,
+            0xdb0220, opaque ? 0xc18000 : 0xc0c000, 0x20490000
+        };
+        optics_r300_state_reset(s);
+        assert(optics_r500_write(s, 0x4630, 0x10000) == OPTICS_STATE_OK);
+        assert(optics_r500_write(s, 0x4250, 0) == OPTICS_STATE_OK);
+        for (unsigned i = 0; i < 12; ++i)
+            assert(optics_r500_write(s, 0x4254, code[i]) == OPTICS_STATE_OK);
+        OpticsR300Program p;
+        assert(optics_r300_program(s, PT_R2_SHADER_US, &p) == OPTICS_STATE_OK);
+        PtR2ShaderIR ir;
+        PtR2ShaderError error;
+        assert(pt_r2_shader_decode(PT_R2_SHADER_US, PT_R2_SHADER_FP32_SEPARATE,
+                                   p.words, p.count, 0, &ir, &error) == PT_R2_SHADER_OK);
+        PtR2ShaderInterface iface = {PT_R2_SHADER_ABI, 1, 4, 32, 1, {0}};
+        PtR2ShaderIO io = {.input = {{128, 192, 17, 2}},
+                           .constant = {[31] = {1.f / 256, 1.f / 128, 1, 1}}};
+        int seen = 0;
+        assert(pt_r2_shader_run(&ir, &iface, &io, window_sample, &seen, &error) == PT_R2_SHADER_OK);
+        assert(seen == 1 && io.output[0][0] == .25f && io.output[0][1] == .5f &&
+               io.output[0][2] == .75f && io.output[0][3] == (opaque ? 1.f : .125f));
+        char msl[65536];
+        size_t needed;
+        assert(pt_r2_shader_msl_body(&ir, &iface, msl, sizeof msl, &needed, &error) == PT_R2_SHADER_OK);
+    }
+    puts("PASS 10.6.8 Quartz projected windows, opaque and translucent");
 }
 
 static bool filter_sample(void *seen, unsigned unit, unsigned op, const float uv[4], float rgba[4]) {
@@ -180,7 +269,7 @@ static void filter(OpticsR300State *s) {
     assert(optics_r300_program(s, PT_R2_SHADER_US, &p) == OPTICS_STATE_UNKNOWN);
     for (unsigned j = 1; j < 6; ++j)
         assert(optics_r500_write(s, 0x4254, code[8][j]) == OPTICS_STATE_OK);
-    assert(optics_r300_program(s, PT_R2_SHADER_US, &p) == OPTICS_STATE_UNSUPPORTED);
+    assert(us_refused(s, &p));
 }
 
 static void high_pvs(OpticsR300State *s) {
@@ -325,6 +414,19 @@ static bool five_samples(void *state, unsigned unit, unsigned op, const float uv
     return true;
 }
 
+/* Snow Leopard menu gradient, with quad derivatives in the RGB lanes. */
+static const uint32_t menu_gradient[] = {
+    0x00000800, 0x10040001, 0x10040100, 0x00840420, 0x00810000, 0x20490021,
+    0x00005800, 0x10000801, 0x10040100, 0x019b0420, 0x00101013, 0x2049002b,
+    0x00005800, 0x10040001, 0x10040001, 0x019b0420, 0x0084c02b, 0x2049001c,
+    0x00005800, 0x10000402, 0x10000801, 0x00db3420, 0x006ac010, 0x31421010,
+    0x00001800, 0x10040001, 0x10040100, 0x00802420, 0x00810000, 0x20490015,
+    0x00004000, 0x10040001, 0x10040100, 0x00920490, 0x00200023, 0x20490000,
+    0x00006000, 0x10040100, 0x10000402, 0x00b60300, 0x0080c01a, 0x20301010,
+    0x00104000, 0x10040001, 0x10040001, 0x00920490, 0x00608010, 0x20490000,
+    0x00078105, 0x10040000, 0x10000001, 0x006d8220, 0x0060d000, 0x20490000
+};
+
 /* First strict refusal after the retail Finder login. */
 static const uint32_t derivatives[] = {
     0x00007807, 0x06400000, 0xe4010401, 0x00000000, 0x00000000, 0x00000000,
@@ -374,7 +476,8 @@ static void multi(OpticsR300State *s, const uint32_t *code, unsigned n) {
         int seen = 0;
         assert(pt_r2_shader_run(&ir, &iface, &io, sample, &seen, &error) == PT_R2_SHADER_OK);
         assert(seen == 1 && io.output[0][0] == .75f && io.output[0][1] == .75f);
-    } else if (code == derivatives) {
+    } else if (code == derivatives || code == menu_gradient) {
+        assert(pt_r2_shader_needs_quad(&ir));
         assert(strstr(msl, "dfdx(") && strstr(msl, "dfdy("));
         PtR2ShaderIO io = {0};
         int seen = 0;
@@ -382,6 +485,7 @@ static void multi(OpticsR300State *s, const uint32_t *code, unsigned n) {
         assert(!seen);
         assert(pt_r2_shader_msl(&ir, &iface, msl, sizeof msl, &needed, &error) == PT_R2_SHADER_UNSUPPORTED);
         assert(!needed && !msl[0]);
+        if (code == menu_gradient) return;
         unsigned na = ((p.words[2] >> 6) & 63) + 1;
         unsigned nt = ((p.words[2] >> 18) & 31) + 1;
         for (unsigned i = 0; i < na; i++)
@@ -415,7 +519,11 @@ static void multi(OpticsR300State *s, const uint32_t *code, unsigned n) {
     assert(optics_r500_write(s, 0x4250, 0) == OPTICS_STATE_OK);
     for (unsigned i = 0; i < 6; ++i)
         assert(optics_r500_write(s, 0x4254, i == 2 ? code[i] | 15 : code[i]) == OPTICS_STATE_OK);
-    assert(optics_r300_program(s, PT_R2_SHADER_US, &p) == OPTICS_STATE_UNSUPPORTED);
+    /* A coordinate register the bank translation has no room for: the program goes on as it is. */
+    assert(optics_r300_program(s, PT_R2_SHADER_US, &p) == OPTICS_STATE_OK && p.words[0] == PT_R2_R500_US);
+    PtR2ShaderStatus as_is = pt_r2_shader_decode(PT_R2_SHADER_US, PT_R2_SHADER_FP32_SEPARATE, p.words, p.count, 0,
+                                                 &ir, &error);
+    assert(as_is == PT_R2_SHADER_OK || as_is == PT_R2_SHADER_UNSUPPORTED);
 }
 
 /* First rejected fragment program from the strict79trace desktop. */
@@ -668,14 +776,15 @@ static void routed_reads(OpticsR300State *s) {
             assert(io.output[0][k] == expected);
     }
     memcpy(p.words + 18, code + 15, 3 * sizeof *code);
-    /* A cube read needs the pending Z. Reserved output scaling and a
-     * projected read without W must also fail. */
+    /* A cube read needs the pending Z, and reserved output scaling must fail. A projected read whose
+     * coordinate is not the register as it is (here Q = X) gets it put together in T31 first. */
     for (unsigned i = 0; i < 3; ++i) {
         unsigned at = (unsigned[]){11, 18, 5}[i];
         uint32_t saved = p.words[at];
         p.words[at] = (uint32_t[]){0xe4022400, 0x1cdb0220, 0x74000401}[i];
-        assert(pt_r2_shader_decode(PT_R2_SHADER_US, PT_R2_SHADER_FP32_SEPARATE,
-                                   p.words, p.count, 0, &ir, &error) == PT_R2_SHADER_UNSUPPORTED);
+        PtR2ShaderStatus status = pt_r2_shader_decode(PT_R2_SHADER_US, PT_R2_SHADER_FP32_SEPARATE,
+                                                      p.words, p.count, 0, &ir, &error);
+        assert(status == (i == 2 ? PT_R2_SHADER_OK : PT_R2_SHADER_UNSUPPORTED));
         p.words[at] = saved;
     }
     uint64_t gen = optics_r300_generation(s, PT_R2_SHADER_US);
@@ -760,7 +869,7 @@ int main(int argc, char **argv) {
     for (unsigned i = 6; i < 12; ++i)
         assert(optics_r500_write(s, 0x4254, code[i] ^ (i == 11)) == OPTICS_STATE_OK);
     assert(gen != optics_r300_generation(s, PT_R2_SHADER_US));
-    assert(optics_r300_program(s, PT_R2_SHADER_US, &p) == OPTICS_STATE_UNSUPPORTED);
+    assert(us_refused(s, &p));
     optics_r300_state_reset(s);
     assert(!optics_r500_constant(s, 1023));
     assert(optics_r500_write(s, 0x4250, 512) == OPTICS_STATE_RANGE);
@@ -768,6 +877,8 @@ int main(int argc, char **argv) {
     assert(optics_r300_program(s, PT_R2_SHADER_US, &p) == OPTICS_STATE_UNKNOWN);
     single_mad(s);
     projected_mask(s);
+    quartz_glyphs(s);
+    quartz_windows(s);
     filter(s);
     high_pvs(s);
     multi(s, lut, 15);
@@ -783,6 +894,7 @@ int main(int argc, char **argv) {
     routed_reads(s);
     desktop_program(s, argc == 2 ? argv[1] : NULL);
     multi(s, derivatives, 11);
+    multi(s, menu_gradient, 9);
     multi(s, xy_dot, 4);
     optics_r300_state_destroy(s);
     puts("PASS: RV530 vector ports, bounds, reset, texture coordinates, RGBA and MSL generation");

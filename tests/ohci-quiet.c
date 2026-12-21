@@ -48,7 +48,49 @@ static void periodic_iso_enable(void) {
     assert(pt_ohci_read(&o, 0x0c) & 16);
     memset(ram, 0, sizeof ram);
 }
+/* A short bulk IN halts an unrounded multi-TD read. DI=7 on this TD
+ * relies on the last TD for notification, but it cannot run while halted. */
+static unsigned address(void *ctx) {
+    (void)ctx;
+    return 6;
+}
+static int short_packet(void *ctx, unsigned ep, unsigned pid, uint8_t *b, unsigned n, uint16_t frame) {
+    (void)ctx;
+    (void)frame;
+    assert(ep == 2 && pid == PT_USB_IN && n == 64);
+    memset(b, 0x42, 26);
+    return 26;
+}
+static void bulk_completion(void) {
+    for (unsigned rounded = 0; rounded <= 1; rounded++) {
+        PtOhci o;
+        int line = 0;
+        memset(ram, 0, sizeof ram);
+        pt_ohci_init(&o, (PtRam){ram, sizeof ram, NULL}, NULL, NULL, NULL, level, &line);
+        PtUsbDevice dev = {NULL, NULL, address, short_packet};
+        pt_ohci_plug(&o, 3, &dev);
+        pt_ohci_write(&o, 0x60, 2);
+        pt_ohci_write(&o, 0x18, 0x1000);
+        pt_ohci_write(&o, 0x10, 0x80000002);
+        pt_ohci_write(&o, 0x28, 0x2000);
+        pt_ohci_write(&o, 4, 0xa0);
+        td(0x2000, (64u << 16) | (2 << 7) | 6, 0x2140, 0x2100, 0);
+        td(0x2100, 0xf0000000 | (7 << 21) | (2 << 19) | (rounded << 18), 0x4000, 0x2120, 0x5fff);
+        td(0x2120, 0xf0000000 | (1 << 21) | (2 << 19) | (1 << 18), 0x6000, 0x2140, 0x603f);
+        pt_ohci_frame(&o);
+        assert(ram[0x4000] == 0x42);
+        assert((pt_read_le(ram + 0x2100, 4) >> 28) == (rounded ? 0 : 9));
+        assert((pt_read_le(ram + 0x2008, 4) & 1) == !rounded);
+        if (rounded) {
+            assert(!line); /* DI=7 succeeded, so the next TD retains its one-frame delay. */
+            pt_ohci_frame(&o);
+        }
+        assert(line && pt_read_le(ram + 0x1084, 4) == (rounded ? 0x2120 : 0x2100));
+    }
+    memset(ram, 0, sizeof ram);
+}
 int main(void) {
+    bulk_completion();
     periodic_iso_enable();
     PtHid h[3];
     for (unsigned i = 0; i < 3; i++)

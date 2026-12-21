@@ -279,7 +279,26 @@ static void fuzz(uint16_t closed) {
     pthread_mutex_destroy(&z->lock);
     free(z);
 }
+/* A full ring used to leak its last byte as a separate segment on the
+ * first window advance. Refilling must combine it with the next MSS. */
+static void bulk_window(void) {
+    PtUserNet *h = calloc(1, sizeof *h);
+    assert(h && !pthread_mutex_init(&h->lock, NULL));
+    Tcp *c = h->tcp;
+    *c = (Tcp){.state = 3, .mss = 1460, .wnd = 65535, .top = RING, .nxt = 65535, .una = 1460};
+    push(h, c, 1);
+    assert(!h->rw);
+    c->top += 1460;
+    push(h, c, 2);
+    assert(h->rw == 1 && c->nxt == 65535 + 1460 && h->rx[0].n == 54 + 1460);
+    c->una = c->nxt;
+    push(h, c, 3);
+    assert(h->rw == 2 && h->rx[1].n == 55);
+    pthread_mutex_destroy(&h->lock);
+    free(h);
+}
 int main(void) {
+    bulk_window();
     signal(SIGPIPE, SIG_IGN);
     int small = 4096;
     struct sockaddr_in sa = {.sin_family = AF_INET, .sin_addr = {htonl(0x7f000001)}};

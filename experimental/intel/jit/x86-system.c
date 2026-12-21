@@ -680,10 +680,45 @@ static X86Step data(Decode *d, uint64_t va, unsigned bytes, uint64_t *value, boo
             }
         }
 #endif
+#ifdef PT_XNU_PRIMARY
+        if (m.status==X86_FALLBACK && video && video->video && (va&4095)>4096-bytes) {
+            // An access across two pages of video memory, a byte at a time:
+            // waking from sleep, the X1000 driver copies its saved memory
+            // back from an odd address.
+            uint64_t whole=store ? *value : 0;
+            unsigned k=0;
+            for (;k<bytes;k++) {
+                X86Walk w=x86_video_walk(mem,va+k,kind,user_mode(d->cpu));
+                if (w.status!=X86_MAPPED) break;
+                uint64_t byte=(whole>>(8*k))&255;
+                if (d->cpu->smp) os_unfair_lock_lock(&d->cpu->smp->platform_lock);
+                bool ok=video->video(video,w.physical,&byte,1,store);
+                if (d->cpu->smp) os_unfair_lock_unlock(&d->cpu->smp->platform_lock);
+                if (!ok) break;
+                if (!store) whole|=(byte&255)<<(8*k);
+            }
+            // Nothing is undone on a failure part way: both pages belong to
+            // one device mapping, so the first byte decides.
+            if (k==bytes) {
+                if (!store) *value=whole;
+                return OK;
+            }
+        }
+#endif
         if (!user_mode(d->cpu) && m.status == X86_FALLBACK && !store && (va & 4095) <= 4096 - bytes) {
             X86Walk w = x86_firmware_read(mem, va);
             if (w.status == X86_MAPPED) {
                 memcpy(value, mem->ram + w.physical, bytes);
+                return OK;
+            }
+        }
+        if (!user_mode(d->cpu) && m.status == X86_FALLBACK && store && (va & 4095) <= 4096 - bytes) {
+            // XNU stores its waking vector in the FACS through the uncached
+            // mapping it reads ACPI tables with. Without this the store
+            // never completes and the sleeping system stays there.
+            X86Walk w = x86_firmware_write(mem, va);
+            if (w.status == X86_MAPPED && w.physical >= X86_FACS && w.physical + bytes <= X86_FACS + 64) {
+                memcpy(mem->ram + w.physical, value, bytes);
                 return OK;
             }
         }
@@ -920,7 +955,16 @@ static X86Step kernel_stack(Decode *d, uint64_t *sp)
     return OK;
 }
 
-// Boot supports present, flat, ring-zero GDT segments only.
+// Descriptor fetches are implicit supervisor reads, even for a user MOV.
+// Its explicit memory operand still goes through data() at the caller's CPL.
+static X86Step segment_descriptor(Decode *d, uint64_t va, uint64_t *desc)
+{
+    X86System *s=d->cpu;
+    if (!user_mode(s)) return data(d,va,8,desc,false);
+    if (!x86_peek(d->mem,va,desc,8,false)) STOP;
+    return OK;
+}
+
 static X86Step segment(Decode *d, unsigned which, uint16_t selector)
 {
     X86System *s = d->cpu;
@@ -930,24 +974,35 @@ static X86Step segment(Decode *d, unsigned which, uint16_t selector)
         if (which == 5) s->gs_base = 0;
         return OK;
     }
-    if ((selector & 3)==3 && which!=1 && which!=2) {
+    if (!selector && which == 2 && s->code64 && !(s->segment[1] & 3)) {
+        // A null SS is legal in 64-bit kernel code. XNU saves one before
+        // sleep when the interrupted context had it, and restores it.
+        s->segment[2] = 0;
+        s->shadow = true;
+        return OK;
+    }
+    // Snow Leopard's 32-bit context restore reloads SS, DS, ES, FS and GS.
+    // Never fall through to the ring-zero segment path from user code.
+    if (user_mode(s) && (which==1 || (selector&3)!=3)) STOP;
+    if ((selector & 3)==3 && which!=1 && (which!=2 || user_mode(s))) {
         uint64_t table = s->gdt;
         unsigned limit = s->gdt_limit;
         if (selector&4) {
             if (!s->ldt || (s->ldt&7) || s->ldt+15>s->gdt_limit) STOP;
             uint64_t lo,hi;
-            TRY(data(d,s->gdt+s->ldt,8,&lo,false));
-            TRY(data(d,s->gdt+s->ldt+8,8,&hi,false));
+            TRY(segment_descriptor(d,s->gdt+s->ldt,&lo));
+            TRY(segment_descriptor(d,s->gdt+s->ldt+8,&hi));
             if (((lo>>40)&0x9f)!=0x82 || hi>>32) STOP;
             table=(hi<<32)|((lo>>32)&0xff000000)|((lo>>16)&0xffffff);
             limit=lo&65535;
         }
         unsigned offset=selector&~7u;
         if (offset+7>limit) STOP;
-        TRY(data(d,table+offset,8,&desc,false));
+        TRY(segment_descriptor(d,table+offset,&desc));
         if (((desc>>40)&0xfe)!=0xf2) STOP;
         uint64_t base=((desc>>32)&0xff000000)|((desc>>16)&0xffffff);
         if (which!=5 && base) STOP;
+        if (which==2) s->shadow=true;
         if (which==5) s->gs_base=base;
         s->segment[which]=selector;
         return OK;
@@ -983,11 +1038,23 @@ static X86Step segment(Decode *d, unsigned which, uint16_t selector)
 
 // Guest ticks the single-CPU deterministic clock jumped over while idle.
 uint64_t x86_idle_skipped_ticks;
+unsigned x86_sleep_requests;
+static bool x86_sleep_woke;
 
-static X86Step idle(Decode *d, bool break_masked)
+static X86Step idle(Decode *d, bool break_masked, bool mwait)
 {
     X86System *s = d->cpu;
-    if (!(s->frame.rflags & 512) && !break_masked) STOP;
+    if (!(s->frame.rflags & 512) && !break_masked) {
+        // HLT with interrupts off on the second processor: XNU parks it
+        // this way before sleep. Only INIT and SIPI bring it back, and its
+        // owner looks for those each time this returns.
+        if (!s->smp || !s->apic_id) STOP;
+        x86_smp_wait(s->smp, s->apic_id, 0, false);
+        s->ticks = x86_smp_now_ticks(s->smp);
+        ++s->idle_waits;
+        d->pc = s->frame.rip; // stay on the HLT
+        return OK;
+    }
     if (s->smp) {
         uint64_t wake = 0;
         if (!(s->lvt[0] & 65536) && ((s->lvt[0] >> 4) & 15) > ((s->tpr >> 4) & 15))
@@ -1009,7 +1076,22 @@ static X86Step idle(Decode *d, bool break_masked)
         uint64_t when = next_hpet(s, &timer);
         if (when && (!wake || when < wake)) wake = when;
         if (wake <= s->ticks) STOP;
+        enum { HOLD_NS = 50000, HOLD_TICKS = 2 * HOLD_NS };
+        if (s->idle_hold && wake - 1 - s->ticks > HOLD_TICKS && s->idle_hold(s->idle_hold_ctx)) {
+            // The guest wakes without an interrupt, finds nothing to do
+            // and idles again: its idle loop allows for that.
+            struct timespec nap = { 0, HOLD_NS };
+            nanosleep(&nap, NULL);
+            s->ticks += HOLD_TICKS;
+            ++s->idle_waits;
+            return OK;
+        }
         // Delivery still observes IF, routing and TPR.
+        // The desktop runner paces idle steps against the host. Return
+        // regularly to poll USB even if the next LAPIC timer is far away.
+        // MWAIT permits a spurious return. HLT must wait for an interrupt.
+        if (mwait && s->idle_quantum && wake-s->ticks>s->idle_quantum)
+            wake=s->ticks+s->idle_quantum;
         x86_idle_skipped_ticks += wake - 1 - s->ticks;
         s->ticks = wake - 1;
     }
@@ -1141,13 +1223,13 @@ static X86Step monitor_wait(Decode *d, unsigned m)
         if (s->smp) {
             X86SMPVCPU *v = &s->smp->vcpu[s->apic_id];
             if (!__atomic_load_n(&v->monitor_armed, __ATOMIC_ACQUIRE)) return OK;
-            X86Step r = idle(d, g[CX] & 1);
+            X86Step r = idle(d, g[CX] & 1, true);
             __atomic_store_n(&v->monitor_armed, 0u, __ATOMIC_RELEASE);
             return r;
         }
         if (!s->monitor_armed) return OK;
         s->monitor_armed = false;
-        return idle(d, g[CX] & 1);
+        return idle(d, g[CX] & 1, true);
     }
     STOP;
 }
@@ -1183,6 +1265,12 @@ bool x86_block_far_return(X86System *s, X86Memory *mem)
     return true;
 }
 
+static X86Step vector_memory(Decode *d, uint64_t va, void *bytes, unsigned n, bool store);
+static X86Step table_store(Decode *d, uint64_t va, uint8_t bytes[10])
+{
+    return vector_memory(d, va, bytes, 10, true);
+}
+
 static X86Step control(Decode *d, unsigned op)
 {
     X86System *s = d->cpu;
@@ -1191,9 +1279,13 @@ static X86Step control(Decode *d, unsigned op)
     TRY(fetch(d, 1, &m));
     unsigned field = (m >> 3) & 7, r = (m & 7) + ((d->rex & 1) << 3);
     if (op == 0) {
-        if (!s->code64 || (field != 2 && field != 3)) STOP;
+        if (!s->code64 || field > 3) STOP;
         Operand o;
         TRY(modrm(d, m, &o));
+        if (field < 2) { // SLDT, STR: XNU saves them before it sleeps
+            v = field ? s->tr : s->ldt;
+            return access_op(d, o, o.memory ? 2 : 8, &v, true);
+        }
         TRY(access_op(d, o, 2, &v, false));
         return load_selector(d,field,v);
     }
@@ -1209,6 +1301,12 @@ static X86Step control(Decode *d, unsigned op)
         TRY(modrm(d, m, &o));
         if (!o.memory) STOP;
         if (field == 7) { s->tlb_flushes++; return OK; } // INVLPG: flush DBT TLBs on next slice
+        if (field < 2 && s->code64) { // SGDT, SIDT
+            uint8_t bytes[10];
+            memcpy(bytes, field ? &s->idt_limit : &s->gdt_limit, 2);
+            memcpy(bytes+2, field ? &s->idt : &s->gdt, 8);
+            return table_store(d, address(d, o), bytes);
+        }
         if (field != 2 && field != 3) STOP;
         uint64_t a = address(d, o);
         return load_table(d,field,a);
@@ -1217,7 +1315,10 @@ static X86Step control(Decode *d, unsigned op)
     uint64_t *reg;
     switch (field) {
     case 0: reg = &s->cr0; break;
-    case 2: if (op != 0x20) STOP; reg = &s->cr2; break;
+    case 2: // written when XNU restores its state after sleep
+        if (op != 0x20) { s->cr2 = narrow(d, g[r]); return OK; }
+        reg = &s->cr2;
+        break;
     case 3: reg = &d->mem->cr3; break;
     case 4: reg = &s->cr4; break;
     default: STOP;
@@ -1662,6 +1763,389 @@ static X86Step vector_round(Decode *d, unsigned op)
     return OK;
 }
 
+typedef union {
+    uint8_t b[16]; int8_t sb[16]; uint16_t w[8]; int16_t sw[8];
+    uint32_t d[4]; int32_t sd[4]; uint64_t q[2]; int64_t sq[2];
+    float f[4]; double pd[2];
+} Lanes;
+
+static int16_t saturate16(int32_t v) { return v>32767 ? 32767 : v<-32768 ? -32768 : (int16_t)v; }
+
+// SSSE3 and SSE4.1 on XMM registers (66 prefix): the 0F 38 opcodes, and
+// with `wide` the 0F 3A opcodes, which carry an immediate. CPUID offers
+// both sets, and code generators that ask, like the one inside Apple's
+// software OpenGL renderer, then use all of them.
+static X86Step vector_sse4(Decode *d, bool wide, unsigned op)
+{
+    X86System *s=d->cpu;
+    if (!(s->cr4&512) || (s->cr0&4)) STOP;
+    if (s->cr0&8) return lazy_fpu(d);
+    uint64_t m,imm=0;
+    TRY(fetch(d,1,&m));
+    Operand rm;
+    TRY(modrm(d,m,&rm));
+    if (wide) TRY(fetch(d,1,&imm));
+    unsigned reg=((m>>3)&7)|((d->rex&4)<<1);
+    uint64_t va=rm.memory ? address(d,rm)+(d->gs ? s->gs_base : 0) : 0;
+    bool rexw=(d->rex&8)!=0;
+    Lanes a,b,r;
+    memcpy(&a,s->xmm[reg],16);
+
+    if (wide && op>=0x14 && op<=0x17) {
+        // PEXTRB, PEXTRW, PEXTRD/Q, EXTRACTPS: from the register field out.
+        uint64_t value;
+        unsigned bytes;
+        switch (op) {
+        case 0x14: value=a.b[imm&15]; bytes=1; break;
+        case 0x15: value=a.w[imm&7]; bytes=2; break;
+        case 0x16: if (rexw) { value=a.q[imm&1]; bytes=8; break; } // fall through
+        default: value=a.d[imm&3]; bytes=4; break;
+        }
+        if (op==0x17 && rexw) bytes=4;
+        if (rm.memory) return vector_memory(d,va,&value,bytes,true);
+        s->frame.gpr[rm.reg]=value; // zero-extended
+        return OK;
+    }
+    if (wide && (op==0x20 || op==0x22)) {
+        // PINSRB, PINSRD/Q: from a general register or memory.
+        unsigned bytes=op==0x20 ? 1 : rexw ? 8 : 4;
+        uint64_t value=0;
+        if (rm.memory) TRY(vector_memory(d,va,&value,bytes,false));
+        else value=s->frame.gpr[rm.reg];
+        if (op==0x20) a.b[imm&15]=(uint8_t)value;
+        else if (rexw) a.q[imm&1]=value;
+        else a.d[imm&3]=(uint32_t)value;
+        memcpy(s->xmm[reg],&a,16);
+        return OK;
+    }
+    if (wide && op==0x21) { // INSERTPS
+        uint32_t value;
+        if (rm.memory) TRY(vector_memory(d,va,&value,4,false));
+        else memcpy(&value,s->xmm[rm.reg]+4*((imm>>6)&3),4);
+        a.d[(imm>>4)&3]=value;
+        for (unsigned i=0;i<4;i++) if (imm&(1u<<i)) a.d[i]=0;
+        memcpy(s->xmm[reg],&a,16);
+        return OK;
+    }
+    if (!wide && ((op>=0x20 && op<=0x25) || (op>=0x30 && op<=0x35))) {
+        // PMOVSX and PMOVZX read only as much as they widen.
+        static const uint8_t from[]={1,1,1,2,2,4}, to[]={2,4,8,4,8,8};
+        unsigned narrow=from[op&7], wider=to[op&7], count=16/wider;
+        uint8_t in[8]={0};
+        if (rm.memory) TRY(vector_memory(d,va,in,count*narrow,false));
+        else memcpy(in,s->xmm[rm.reg],8);
+        memset(&r,0,16);
+        for (unsigned i=0;i<count;i++) {
+            uint64_t value=0;
+            memcpy(&value,in+i*narrow,narrow);
+            if (op<0x30 && (value>>(8*narrow-1))) value|=~UINT64_C(0)<<(8*narrow-1);
+            memcpy(r.b+i*wider,&value,wider);
+        }
+        memcpy(s->xmm[reg],&r,16);
+        return OK;
+    }
+    if (!wide && op==0x2a) { // MOVNTDQA
+        if (!rm.memory || (va&15)) STOP;
+        TRY(vector_memory(d,va,&r,16,false));
+        memcpy(s->xmm[reg],&r,16);
+        return OK;
+    }
+    if (rm.memory) {
+        if (va&15) STOP;
+        TRY(vector_memory(d,va,&b,16,false));
+    } else memcpy(&b,s->xmm[rm.reg],16);
+    r=a;
+    if (wide) {
+        switch (op) {
+        case 0x0c: for (int i=0;i<4;i++) if (imm&(1u<<i)) r.d[i]=b.d[i]; break;      // BLENDPS
+        case 0x0d: for (int i=0;i<2;i++) if (imm&(1u<<i)) r.q[i]=b.q[i]; break;      // BLENDPD
+        case 0x0e: for (int i=0;i<8;i++) if (imm&(1u<<i)) r.w[i]=b.w[i]; break;      // PBLENDW
+        case 0x40: { // DPPS
+            float sum=0;
+            for (int i=0;i<4;i++) if (imm&(16u<<i)) sum+=a.f[i]*b.f[i];
+            for (int i=0;i<4;i++) r.f[i]=(imm&(1u<<i)) ? sum : 0;
+            break;
+        }
+        case 0x41: { // DPPD
+            double sum=0;
+            for (int i=0;i<2;i++) if (imm&(16u<<i)) sum+=a.pd[i]*b.pd[i];
+            for (int i=0;i<2;i++) r.pd[i]=(imm&(1u<<i)) ? sum : 0;
+            break;
+        }
+        case 0x42: { // MPSADBW
+            unsigned from=(imm&4) ? 4 : 0, block=4*(imm&3);
+            for (int i=0;i<8;i++) {
+                unsigned sum=0;
+                for (int k=0;k<4;k++) {
+                    int difference=a.b[from+i+k]-b.b[block+k];
+                    sum+=(unsigned)(difference<0 ? -difference : difference);
+                }
+                r.w[i]=(uint16_t)sum;
+            }
+            break;
+        }
+        default: STOP;
+        }
+        memcpy(s->xmm[reg],&r,16);
+        return OK;
+    }
+    Lanes mask;
+    memcpy(&mask,s->xmm[0],16);
+    switch (op) {
+    case 0x00: for (int i=0;i<16;i++) r.b[i]=(b.b[i]&0x80) ? 0 : a.b[b.b[i]&15]; break;                  // PSHUFB
+    case 0x01: for (int i=0;i<4;i++) { r.w[i]=(uint16_t)(a.w[2*i]+a.w[2*i+1]); r.w[4+i]=(uint16_t)(b.w[2*i]+b.w[2*i+1]); } break;
+    case 0x02: for (int i=0;i<2;i++) { r.d[i]=a.d[2*i]+a.d[2*i+1]; r.d[2+i]=b.d[2*i]+b.d[2*i+1]; } break;
+    case 0x03: for (int i=0;i<4;i++) { r.sw[i]=saturate16(a.sw[2*i]+a.sw[2*i+1]); r.sw[4+i]=saturate16(b.sw[2*i]+b.sw[2*i+1]); } break;
+    case 0x04: for (int i=0;i<8;i++) r.sw[i]=saturate16(a.b[2*i]*b.sb[2*i]+a.b[2*i+1]*b.sb[2*i+1]); break; // PMADDUBSW
+    case 0x05: for (int i=0;i<4;i++) { r.w[i]=(uint16_t)(a.w[2*i]-a.w[2*i+1]); r.w[4+i]=(uint16_t)(b.w[2*i]-b.w[2*i+1]); } break;
+    case 0x06: for (int i=0;i<2;i++) { r.d[i]=a.d[2*i]-a.d[2*i+1]; r.d[2+i]=b.d[2*i]-b.d[2*i+1]; } break;
+    case 0x07: for (int i=0;i<4;i++) { r.sw[i]=saturate16(a.sw[2*i]-a.sw[2*i+1]); r.sw[4+i]=saturate16(b.sw[2*i]-b.sw[2*i+1]); } break;
+    case 0x08: for (int i=0;i<16;i++) r.b[i]=b.sb[i]<0 ? (uint8_t)-a.b[i] : b.sb[i] ? a.b[i] : 0; break;   // PSIGN
+    case 0x09: for (int i=0;i<8;i++) r.w[i]=b.sw[i]<0 ? (uint16_t)-a.w[i] : b.sw[i] ? a.w[i] : 0; break;
+    case 0x0a: for (int i=0;i<4;i++) r.d[i]=b.sd[i]<0 ? 0u-a.d[i] : b.sd[i] ? a.d[i] : 0; break;
+    case 0x0b: for (int i=0;i<8;i++) r.w[i]=(uint16_t)((((a.sw[i]*b.sw[i])>>14)+1)>>1); break;             // PMULHRSW
+    case 0x10: for (int i=0;i<16;i++) if (mask.b[i]&0x80) r.b[i]=b.b[i]; break;                            // PBLENDVB
+    case 0x14: for (int i=0;i<4;i++) if (mask.d[i]>>31) r.d[i]=b.d[i]; break;                              // BLENDVPS
+    case 0x15: for (int i=0;i<2;i++) if (mask.q[i]>>63) r.q[i]=b.q[i]; break;                              // BLENDVPD
+    case 0x17: { // PTEST
+        bool zero=!((a.q[0]&b.q[0])|(a.q[1]&b.q[1])), carry=!((~a.q[0]&b.q[0])|(~a.q[1]&b.q[1]));
+        s->frame.rflags=(s->frame.rflags&~UINT64_C(0x8d5))|(zero ? 0x40 : 0)|(carry ? 1 : 0);
+        return OK;
+    }
+    case 0x1c: for (int i=0;i<16;i++) r.b[i]=b.sb[i]<0 ? (uint8_t)-b.b[i] : b.b[i]; break;                 // PABS
+    case 0x1d: for (int i=0;i<8;i++) r.w[i]=b.sw[i]<0 ? (uint16_t)-b.w[i] : b.w[i]; break;
+    case 0x1e: for (int i=0;i<4;i++) r.d[i]=b.sd[i]<0 ? 0u-b.d[i] : b.d[i]; break;
+    case 0x28: for (int i=0;i<2;i++) r.sq[i]=(int64_t)a.sd[2*i]*b.sd[2*i]; break;                          // PMULDQ
+    case 0x29: for (int i=0;i<2;i++) r.q[i]=a.q[i]==b.q[i] ? ~UINT64_C(0) : 0; break;                      // PCMPEQQ
+    case 0x2b: // PACKUSDW
+        for (int i=0;i<4;i++) {
+            r.w[i]=a.sd[i]<0 ? 0 : a.sd[i]>65535 ? 65535 : (uint16_t)a.sd[i];
+            r.w[4+i]=b.sd[i]<0 ? 0 : b.sd[i]>65535 ? 65535 : (uint16_t)b.sd[i];
+        }
+        break;
+    case 0x38: for (int i=0;i<16;i++) r.sb[i]=a.sb[i]<b.sb[i] ? a.sb[i] : b.sb[i]; break;                  // PMINSB
+    case 0x39: for (int i=0;i<4;i++) r.sd[i]=a.sd[i]<b.sd[i] ? a.sd[i] : b.sd[i]; break;
+    case 0x3a: for (int i=0;i<8;i++) r.w[i]=a.w[i]<b.w[i] ? a.w[i] : b.w[i]; break;
+    case 0x3b: for (int i=0;i<4;i++) r.d[i]=a.d[i]<b.d[i] ? a.d[i] : b.d[i]; break;
+    case 0x3c: for (int i=0;i<16;i++) r.sb[i]=a.sb[i]>b.sb[i] ? a.sb[i] : b.sb[i]; break;                  // PMAXSB
+    case 0x3d: for (int i=0;i<4;i++) r.sd[i]=a.sd[i]>b.sd[i] ? a.sd[i] : b.sd[i]; break;
+    case 0x3e: for (int i=0;i<8;i++) r.w[i]=a.w[i]>b.w[i] ? a.w[i] : b.w[i]; break;
+    case 0x3f: for (int i=0;i<4;i++) r.d[i]=a.d[i]>b.d[i] ? a.d[i] : b.d[i]; break;
+    case 0x40: for (int i=0;i<4;i++) r.d[i]=a.d[i]*b.d[i]; break;                                          // PMULLD
+    case 0x41: { // PHMINPOSUW
+        unsigned least=0;
+        for (unsigned i=1;i<8;i++) if (b.w[i]<b.w[least]) least=i;
+        memset(&r,0,16);
+        r.w[0]=b.w[least];
+        r.w[1]=(uint16_t)least;
+        break;
+    }
+    default: STOP;
+    }
+    memcpy(s->xmm[reg],&r,16);
+    return OK;
+}
+
+static bool mmx_opcode(unsigned op)
+{
+    return (op>=0x160 && op<=0x16b) || (op>=0x16e && op<=0x177) || op==0x17e || op==0x17f ||
+           op==0x1c4 || op==0x1c5 || (op>=0x1d1 && op<=0x1d5) || (op>=0x1d7 && op<=0x1e5) ||
+           (op>=0x1e7 && op<=0x1ef) || (op>=0x1f1 && op<=0x1fe) ||
+           op==0x12a || op==0x12c || op==0x12d;
+}
+
+static uint64_t mmx_shift(unsigned op, uint64_t value, uint64_t count)
+{
+    Lanes v={.q={value,0}};
+    unsigned kind=op&3, right=(op&0xf0)==0xd0, arithmetic=(op&0xf0)==0xe0; // 1 words, 2 doublewords, 3 quadword
+    unsigned bits=kind==1 ? 16 : kind==2 ? 32 : 64;
+    if (arithmetic) {
+        if (count>=bits) count=bits-1;
+        if (kind==1) for (int i=0;i<4;i++) v.sw[i]=(int16_t)(v.sw[i]>>count);
+        else for (int i=0;i<2;i++) v.sd[i]>>=count;
+        return v.q[0];
+    }
+    if (count>=bits) return 0;
+    if (kind==1) for (int i=0;i<4;i++) v.w[i]=(uint16_t)(right ? v.w[i]>>count : v.w[i]<<count);
+    else if (kind==2) for (int i=0;i<2;i++) v.d[i]=right ? v.d[i]>>count : v.d[i]<<count;
+    else v.q[0]=right ? v.q[0]>>count : v.q[0]<<count;
+    return v.q[0];
+}
+
+// MMX, and the SSE instructions that work on MMX registers: opcodes of the
+// 0F map without a prefix. The registers are the low 64 bits of the x87
+// registers by number; using one marks the whole x87 stack in use and
+// resets its top, and EMMS empties it.
+static X86Step mmx_op(Decode *d, unsigned op)
+{
+    X86System *s=d->cpu;
+    if (s->cr0&4) STOP;
+    if (s->cr0&8) return lazy_fpu(d);
+    x86_x87_sync(s);
+    if (op==0x177) { // EMMS
+        s->ftw=0;
+        return OK;
+    }
+    uint64_t m,imm=0;
+    TRY(fetch(d,1,&m));
+    Operand rm;
+    TRY(modrm(d,m,&rm));
+    if ((op>=0x170 && op<=0x173) || op==0x1c4 || op==0x1c5) TRY(fetch(d,1,&imm));
+    unsigned reg=(m>>3)&7, other=rm.reg&7; // no REX extension for MMX registers
+    uint64_t va=rm.memory ? address(d,rm)+(d->gs ? s->gs_base : 0) : 0;
+    bool rexw=(d->rex&8)!=0;
+    Lanes a={.q={0,0}},b={.q={0,0}},r;
+    bool write=true; // to the register field
+    if (op==0x12c || op==0x12d) {
+        // CVTTPS2PI, CVTPS2PI: from XMM or memory to MMX.
+        if (rm.memory) TRY(vector_memory(d,va,&b,8,false));
+        else memcpy(&b,s->xmm[rm.reg],8);
+        r.q[1]=0;
+        for (int i=0;i<2;i++) {
+            double value=op==0x12c ? trunc(b.f[i]) : sse_round(b.f[i],s->mxcsr>>13);
+            r.sd[i]=value>=-0x1p31 && value<0x1p31 ? (int32_t)value : INT32_MIN;
+        }
+    } else {
+        if (op>=0x171 && op<=0x173) {
+            // Shifts by an immediate work on the r/m register.
+            if (rm.memory) STOP;
+            unsigned kind=(m>>3)&7;
+            if (kind!=2 && kind!=4 && kind!=6) STOP;
+            if (kind==4 && op==0x173) STOP;
+            memcpy(&a,s->st[other],8);
+            a.q[0]=mmx_shift((kind==2 ? 0xd0 : kind==4 ? 0xe0 : 0xf0)|(op&3),a.q[0],imm);
+            memcpy(s->st[other],&a,8);
+            memset(s->st[other]+8,0xff,2);
+            s->ftw=0xff;
+            s->fsw&=~0x3800;
+            return OK;
+        }
+        memcpy(&a,s->st[reg],8);
+        if (op==0x16e || op==0x1c4) {
+            // From a general register or memory.
+            unsigned bytes=op==0x1c4 ? 2 : rexw ? 8 : 4;
+            if (rm.memory) TRY(vector_memory(d,va,&b,bytes,false));
+            else b.q[0]=s->frame.gpr[rm.reg];
+        } else if (op==0x12a) {
+            if (rm.memory) TRY(vector_memory(d,va,&b,8,false));
+            else memcpy(&b,s->st[other],8);
+        } else if (op==0x17e || op==0x17f || op==0x1e7 || op==0x1c5 || op==0x1d7) {
+            // Stores and moves to general registers: nothing to read.
+        } else if (rm.memory) TRY(vector_memory(d,va,&b,8,false));
+        else memcpy(&b,s->st[other],8);
+        r=a;
+        switch (op) {
+        case 0x12a: { // CVTPI2PS: into the low half of an XMM register
+            unsigned x=reg|((d->rex&4)<<1);
+            float f[2]={(float)sse_integer(b.sd[0],true,&s->mxcsr),(float)sse_integer(b.sd[1],true,&s->mxcsr)};
+            if (!rm.memory) { s->ftw=0xff; s->fsw&=~0x3800; }
+            memcpy(s->xmm[x],f,8);
+            return OK;
+        }
+        case 0x160: for (int i=0;i<4;i++) { r.b[2*i]=a.b[i]; r.b[2*i+1]=b.b[i]; } break;
+        case 0x161: for (int i=0;i<2;i++) { r.w[2*i]=a.w[i]; r.w[2*i+1]=b.w[i]; } break;
+        case 0x162: r.d[0]=a.d[0]; r.d[1]=b.d[0]; break;
+        case 0x163: for (int i=0;i<4;i++) {
+                r.sb[i]=a.sw[i]>127 ? 127 : a.sw[i]<-128 ? -128 : (int8_t)a.sw[i];
+                r.sb[4+i]=b.sw[i]>127 ? 127 : b.sw[i]<-128 ? -128 : (int8_t)b.sw[i];
+            } break;
+        case 0x164: for (int i=0;i<8;i++) r.b[i]=a.sb[i]>b.sb[i] ? 0xff : 0; break;
+        case 0x165: for (int i=0;i<4;i++) r.w[i]=a.sw[i]>b.sw[i] ? 0xffff : 0; break;
+        case 0x166: for (int i=0;i<2;i++) r.d[i]=a.sd[i]>b.sd[i] ? 0xffffffff : 0; break;
+        case 0x167: for (int i=0;i<4;i++) {
+                r.b[i]=a.sw[i]>255 ? 255 : a.sw[i]<0 ? 0 : (uint8_t)a.sw[i];
+                r.b[4+i]=b.sw[i]>255 ? 255 : b.sw[i]<0 ? 0 : (uint8_t)b.sw[i];
+            } break;
+        case 0x168: for (int i=0;i<4;i++) { r.b[2*i]=a.b[4+i]; r.b[2*i+1]=b.b[4+i]; } break;
+        case 0x169: for (int i=0;i<2;i++) { r.w[2*i]=a.w[2+i]; r.w[2*i+1]=b.w[2+i]; } break;
+        case 0x16a: r.d[0]=a.d[1]; r.d[1]=b.d[1]; break;
+        case 0x16b: for (int i=0;i<2;i++) { r.sw[i]=saturate16(a.sd[i]); r.sw[2+i]=saturate16(b.sd[i]); } break;
+        case 0x16e: r.q[0]=rexw ? b.q[0] : b.d[0]; break;
+        case 0x16f: r.q[0]=b.q[0]; break;
+        case 0x170: for (int i=0;i<4;i++) r.w[i]=b.w[(imm>>(2*i))&3]; break; // PSHUFW
+        case 0x174: for (int i=0;i<8;i++) r.b[i]=a.b[i]==b.b[i] ? 0xff : 0; break;
+        case 0x175: for (int i=0;i<4;i++) r.w[i]=a.w[i]==b.w[i] ? 0xffff : 0; break;
+        case 0x176: for (int i=0;i<2;i++) r.d[i]=a.d[i]==b.d[i] ? 0xffffffff : 0; break;
+        case 0x17e: { // MOVD/MOVQ to a general register or memory
+            uint64_t value=rexw ? a.q[0] : a.d[0];
+            if (rm.memory) TRY(vector_memory(d,va,&value,rexw ? 8 : 4,true));
+            else s->frame.gpr[rm.reg]=value;
+            write=false;
+            break;
+        }
+        case 0x17f: case 0x1e7: // MOVQ, MOVNTQ store
+            if (rm.memory) TRY(vector_memory(d,va,&a,8,true));
+            else if (op==0x1e7) STOP;
+            else { memcpy(s->st[other],&a,8); memset(s->st[other]+8,0xff,2); }
+            write=false;
+            break;
+        case 0x1c4: r.w[imm&3]=b.w[0]; break; // PINSRW
+        case 0x1c5: // PEXTRW from the r/m register to the general register in reg
+            if (rm.memory) STOP;
+            memcpy(&b,s->st[other],8);
+            s->frame.gpr[reg|((d->rex&4)<<1)]=b.w[imm&3];
+            write=false;
+            break;
+        case 0x1d1: case 0x1d2: case 0x1d3: case 0x1e1: case 0x1e2: case 0x1f1: case 0x1f2: case 0x1f3:
+            r.q[0]=mmx_shift(op,a.q[0],b.q[0]); break;
+        case 0x1d4: r.q[0]=a.q[0]+b.q[0]; break;
+        case 0x1d5: for (int i=0;i<4;i++) r.w[i]=(uint16_t)(a.sw[i]*b.sw[i]); break;
+        case 0x1d7: { // PMOVMSKB
+            if (rm.memory) STOP;
+            memcpy(&b,s->st[other],8);
+            unsigned bits=0;
+            for (int i=0;i<8;i++) bits|=(unsigned)(b.b[i]>>7)<<i;
+            s->frame.gpr[reg|((d->rex&4)<<1)]=bits;
+            write=false;
+            break;
+        }
+        case 0x1d8: for (int i=0;i<8;i++) r.b[i]=a.b[i]>b.b[i] ? (uint8_t)(a.b[i]-b.b[i]) : 0; break;
+        case 0x1d9: for (int i=0;i<4;i++) r.w[i]=a.w[i]>b.w[i] ? (uint16_t)(a.w[i]-b.w[i]) : 0; break;
+        case 0x1da: for (int i=0;i<8;i++) r.b[i]=a.b[i]<b.b[i] ? a.b[i] : b.b[i]; break;
+        case 0x1db: r.q[0]=a.q[0]&b.q[0]; break;
+        case 0x1dc: for (int i=0;i<8;i++) r.b[i]=a.b[i]+b.b[i]>255 ? 255 : (uint8_t)(a.b[i]+b.b[i]); break;
+        case 0x1dd: for (int i=0;i<4;i++) r.w[i]=a.w[i]+b.w[i]>65535 ? 65535 : (uint16_t)(a.w[i]+b.w[i]); break;
+        case 0x1de: for (int i=0;i<8;i++) r.b[i]=a.b[i]>b.b[i] ? a.b[i] : b.b[i]; break;
+        case 0x1df: r.q[0]=~a.q[0]&b.q[0]; break;
+        case 0x1e0: for (int i=0;i<8;i++) r.b[i]=(uint8_t)((a.b[i]+b.b[i]+1)>>1); break;
+        case 0x1e3: for (int i=0;i<4;i++) r.w[i]=(uint16_t)((a.w[i]+b.w[i]+1)>>1); break;
+        case 0x1e4: for (int i=0;i<4;i++) r.w[i]=(uint16_t)(((uint32_t)a.w[i]*b.w[i])>>16); break;
+        case 0x1e5: for (int i=0;i<4;i++) r.w[i]=(uint16_t)((a.sw[i]*b.sw[i])>>16); break;
+        case 0x1e8: for (int i=0;i<8;i++) { int v=a.sb[i]-b.sb[i]; r.sb[i]=v>127 ? 127 : v<-128 ? -128 : (int8_t)v; } break;
+        case 0x1e9: for (int i=0;i<4;i++) r.sw[i]=saturate16(a.sw[i]-b.sw[i]); break;
+        case 0x1ea: for (int i=0;i<4;i++) r.sw[i]=a.sw[i]<b.sw[i] ? a.sw[i] : b.sw[i]; break;
+        case 0x1eb: r.q[0]=a.q[0]|b.q[0]; break;
+        case 0x1ec: for (int i=0;i<8;i++) { int v=a.sb[i]+b.sb[i]; r.sb[i]=v>127 ? 127 : v<-128 ? -128 : (int8_t)v; } break;
+        case 0x1ed: for (int i=0;i<4;i++) r.sw[i]=saturate16(a.sw[i]+b.sw[i]); break;
+        case 0x1ee: for (int i=0;i<4;i++) r.sw[i]=a.sw[i]>b.sw[i] ? a.sw[i] : b.sw[i]; break;
+        case 0x1ef: r.q[0]=a.q[0]^b.q[0]; break;
+        case 0x1f4: r.q[0]=(uint64_t)a.d[0]*b.d[0]; break;
+        case 0x1f5: for (int i=0;i<2;i++) r.sd[i]=a.sw[2*i]*b.sw[2*i]+a.sw[2*i+1]*b.sw[2*i+1]; break;
+        case 0x1f6: { // PSADBW
+            unsigned sum=0;
+            for (int i=0;i<8;i++) sum+=(unsigned)(a.b[i]>b.b[i] ? a.b[i]-b.b[i] : b.b[i]-a.b[i]);
+            r.q[0]=sum;
+            break;
+        }
+        case 0x1f8: for (int i=0;i<8;i++) r.b[i]=(uint8_t)(a.b[i]-b.b[i]); break;
+        case 0x1f9: for (int i=0;i<4;i++) r.w[i]=(uint16_t)(a.w[i]-b.w[i]); break;
+        case 0x1fa: for (int i=0;i<2;i++) r.d[i]=a.d[i]-b.d[i]; break;
+        case 0x1fb: r.q[0]=a.q[0]-b.q[0]; break;
+        case 0x1fc: for (int i=0;i<8;i++) r.b[i]=(uint8_t)(a.b[i]+b.b[i]); break;
+        case 0x1fd: for (int i=0;i<4;i++) r.w[i]=(uint16_t)(a.w[i]+b.w[i]); break;
+        case 0x1fe: for (int i=0;i<2;i++) r.d[i]=a.d[i]+b.d[i]; break;
+        default: STOP; // MASKMOVQ and the rest
+        }
+    }
+    if (write) {
+        memcpy(s->st[reg],&r,8);
+        memset(s->st[reg]+8,0xff,2);
+    }
+    s->ftw=0xff;
+    s->fsw&=~0x3800;
+    return OK;
+}
+
 static X86Step vector_fp(Decode *d,unsigned op,bool small,bool repeat,bool f2,
                          Operand rm,unsigned reg,uint64_t va,unsigned shuffle)
 {
@@ -2091,6 +2575,13 @@ static X86Step vector_op(Decode *d, unsigned op, bool small, bool repeat, bool f
             memcpy(&a,dst+i,2); memcpy(&b,src+i,2);
             a=op==0x1e3 ? (a+b+1)/2 : op==0x1d9 ? (a>b ? a-b : 0) : (a+b>65535 ? 65535 : a+b);
             memcpy(dst+i,&a,2);
+        }
+        break;
+    case 0x1f6: // PSADBW: two sums of eight absolute differences
+        for (int half=0;half<16;half+=8) {
+            uint64_t sum=0;
+            for (int i=0;i<8;i++) sum+=(uint64_t)(dst[half+i]>src[half+i] ? dst[half+i]-src[half+i] : src[half+i]-dst[half+i]);
+            memcpy(dst+half,&sum,8);
         }
         break;
     case 0x1f5: {
@@ -2678,8 +3169,9 @@ static X86Step x87_special(Decode *d,unsigned m,Operand rm,bool small,uint64_t v
         s->fsw = (s->fsw & ~0x3800) | (top<<11);
         return OK;
     }
-    if (m==0xf8 && !(s->cr0 & 12)) {
-        // FPREM. A partial reduction leaves C2 set until the quotient fits.
+    if ((m==0xf8 || m==0xf5) && !(s->cr0 & 12)) {
+        // FPREM, and FPREM1, which rounds the quotient to nearest (even).
+        // A partial reduction leaves C2 set until the quotient fits.
         unsigned top = (s->fsw>>11)&7, divisor = (top+1)&7;
         if (!(s->ftw & (1u<<top)) || !(s->ftw & (1u<<divisor))) STOP;
         uint8_t *x = s->st[top], *y = s->st[divisor];
@@ -2687,14 +3179,57 @@ static X86Step x87_special(Decode *d,unsigned m,Operand rm,bool small,uint64_t v
         memcpy(&a,x,8); memcpy(&b,y,8);
         memcpy(&ex,x+8,2); memcpy(&ey,y+8,2);
         int diff = (ex & 32767) - (ey & 32767);
+        bool x_inf=(ex&32767)==32767 && a==UINT64_C(1)<<63, y_inf=(ey&32767)==32767 && b==UINT64_C(1)<<63;
+        bool x_finite=(ex&32767)!=32767 && (!a || a>>63), y_zero=!(ey&32767) && !b;
+        if ((y_zero && (x_finite || x_inf)) || (x_inf && (y_inf || b>>63))) {
+            // A zero divisor or an infinite dividend is an invalid
+            // operation: with the exception masked the result is the
+            // default NaN. Photo Booth takes fmod(0,0) when it opens.
+            if (!(s->fcw&1)) STOP;
+            static const uint8_t indefinite[10]={0,0,0,0,0,0,0,0xc0,0xff,0xff};
+            memcpy(x,indefinite,10);
+            s->fsw=(s->fsw&~0x4700)|1;
+            if (s->fast_x87) s->st_fp64_mask&=(uint8_t)~(1u<<top);
+            return OK;
+        }
+        if (y_inf && x_finite) { // the dividend is its own remainder
+            s->fsw &= ~0x4700;
+            return OK;
+        }
         if (!(b>>63) || (ey&32767)==32767 || (ex&32767)==32767) STOP;
         s->fsw &= ~0x4700;
-        if (!a || diff<0) return OK;
+        bool nearest = m==0xf5;
+        if (!a || diff < (nearest ? -1 : 0)) return OK;
+        if (diff<0) {
+            // Between half the divisor and the divisor: the nearest
+            // multiple is the divisor itself, and the remainder changes sign.
+            if (a<=b) return OK; // at most half; a tie keeps the even quotient 0
+            __uint128_t r = ((__uint128_t)b<<1) - a;
+            // a > b and both have bit 63 set, so 0 < r < 2^64.
+            uint64_t rem = (uint64_t)r;
+            int exp = ex&32767;
+            unsigned n = (unsigned)__builtin_clzll(rem);
+            rem <<= n;
+            exp -= (int)n;
+            if (exp<=0) STOP;
+            s->fsw |= 0x200; // quotient 1
+            ex = (uint16_t)(((ex^32768)&32768) | exp);
+            memcpy(x,&rem,8); memcpy(x+8,&ex,2);
+            return OK;
+        }
         unsigned shift = diff<64 ? diff : 32;
         __uint128_t value = (__uint128_t)a<<shift;
         uint64_t rem = value%b, q = value/b;
+        bool flip = false;
         if (diff>=64) s->fsw |= 0x400;
-        else s->fsw |= ((q&4)<<6) | ((q&2)<<13) | ((q&1)<<9);
+        else {
+            if (nearest && (rem > b-rem || (rem == b-rem && (q&1)))) {
+                rem = b-rem;
+                q++;
+                flip = true;
+            }
+            s->fsw |= ((q&4)<<6) | ((q&2)<<13) | ((q&1)<<9);
+        }
         int exp = 0;
         if (rem) {
             unsigned n = __builtin_clzll(rem);
@@ -2702,7 +3237,7 @@ static X86Step x87_special(Decode *d,unsigned m,Operand rm,bool small,uint64_t v
             exp = (ex&32767)-shift-n;
             if (exp<=0) STOP;
         }
-        ex = (ex&32768) | exp;
+        ex = (((flip && rem) ? ex^32768 : ex)&32768) | exp;
         memcpy(x,&rem,8); memcpy(x+8,&ex,2);
         return OK;
     }
@@ -2982,7 +3517,7 @@ bool x86_block_x87(X86System *s,X86Memory *mem,uint64_t va,unsigned encoding, X8
                     (op==0xde && m==0xd9) || (op==0xd9 && (m==0xe4 || m==0xe5));
         bool is_fild=(op==0xdf && mem_op && (!field || field==5));
         bool is_fiarith=((op==0xda || op==0xde) && mem_op && (field==0 || field==1 || field>=4));
-        bool is_trans=(op==0xd9 && !mem_op && (m==0xf0 || m==0xf1 || m==0xf3 || m==0xf8 || m==0xf9 || m==0xfa || m>=0xfc));
+        bool is_trans=(op==0xd9 && !mem_op && (m==0xf0 || m==0xf1 || m==0xf3 || m==0xf5 || m==0xf8 || m==0xf9 || m==0xfa || m>=0xfc));
         if (is_cmp) {
             s->st_fp64_mask=saved_mask & s->ftw;
         } else if (is_fild || is_fiarith || is_trans) {
@@ -3088,7 +3623,7 @@ static X86Step fx_memory(Decode *d, uint64_t va, unsigned field)
 // reference CPU. Never perform speculative device reads during a retry.
 bool x86_block_segment(X86System *s, X86Memory *mem, uint64_t source, unsigned which, bool memory)
 {
-    if (user_mode(s) || which==1 || which>5) return false;
+    if (which==1 || which>5) return false;
     Decode d={.mem=mem,.cpu=s,.scalar=true};
     if (memory && data(&d,source,2,&source,false).status) return false;
     return !segment(&d,which,(uint16_t)source).status;
@@ -3120,16 +3655,72 @@ bool x86_block_fx(X86System *s, X86Memory *mem, uint64_t va, unsigned field, X86
 #ifdef PT_SNOW_BRIDGE
 #include "snow-bridge.h"
 #endif
-void x86_block_cpuid(X86System *s)
+#ifdef PT_SNOW_BRIDGE
+typedef struct { X86System *cpu; X86Memory *mem; } SBMemory;
+static bool sharing_move(void *opaque,uint64_t va,uint8_t *data,unsigned n,bool output)
+{
+    SBMemory *m=opaque;
+    if (!va || va>=(1ull<<47) || n>(1ull<<47)-va) return false;
+    uint64_t pages[SB_CHUNK/4096+1];
+    unsigned count=0;
+    for (unsigned i=0;i<n;) {
+        unsigned len=4096-((va+i)&4095);
+        if (len>n-i) len=n-i;
+        X86Walk w=x86_walk(m->mem,va+i,output ? X86_WRITE : X86_READ,true);
+        if (w.status!=X86_MAPPED || !x86_dma_range(m->mem->size,w.physical,len)) return false;
+        pages[count++]=w.physical;
+        i+=len;
+    }
+    for (unsigned j=0;j<count;j++) {
+        unsigned len=4096-(pages[j]&4095);
+        if (len>n) len=n;
+        uint8_t *ptr=m->mem->ram+pages[j];
+        if (output) {
+            memcpy(ptr,data,len);
+            snoop(m->cpu,pages[j],len);
+        } else memcpy(data,ptr,len);
+        n-=len;
+        data+=len;
+    }
+    return !n;
+}
+#endif
+#ifdef PT_SNOW_VIDEO
+#include "snow-video.h"
+#endif
+void x86_block_cpuid(X86System *s,X86Memory *mem)
 {
     uint64_t *g=s->frame.gpr;
+#ifdef PT_SNOW_VIDEO
+    if ((uint32_t)g[AX]==SNOW_VIDEO_LEAF && user_mode(s)) {
+        uint32_t r[3]={0};
+        g[AX]=snow_video_call(s,mem,g[CX],g[DX],r);
+        g[BX]=r[0]; g[CX]=r[1]; g[DX]=r[2];
+        return;
+    }
+#else
+    (void)mem;
+#endif
 #ifdef PT_NATIVE_PROBE
     if (s->bus && user_mode(s) && g[AX]==0x50544750 && g[CX]>=1 && g[CX]<=8)
         s->bus->gpu_stage |= 1u << g[CX];
+    if (s->bus && user_mode(s) && (uint32_t)g[AX]==0x50544751) {
+        uint32_t index=(uint32_t)g[CX], word=(uint32_t)g[DX];
+        if (index<64) s->bus->gfx[index]=(word&0x7fffffff)|0x80000000;
+        else if (index==0xffff) s->bus->gfx_summary=(word&0xffffff)|0x80000000;
+        else if ((index&0xffc0e000)==0x40000000 && s->bus->gfx_pictures)
+            s->bus->gfx_pictures[(index>>16&63)*8192+(index&0x1fff)]=word;
+    }
 #endif
 #ifdef PT_SNOW_BRIDGE
-    if ((uint32_t)g[AX]-SB_MAGIC<=SB_FAIL && user_mode(s)) {
-        SBRegs r=sb_call((SBRegs){g[AX],g[BX],g[CX],g[DX]});
+    if ((uint32_t)g[AX]-SB_MAGIC<=SB_BULK_WRITE && user_mode(s)) {
+        SBRegs in={g[AX],g[BX],g[CX],g[DX]};
+#ifdef PT_NATIVE_PROBE
+        if (in.a==SB_MAGIC+SB_CAPS && in.b)
+            printf("Guest display mode %ux%u usable=%u\n",in.b,in.c,in.d);
+#endif
+        SBMemory context={s,mem};
+        SBRegs r=in.a>=SB_MAGIC+SB_BULK_READ ? sb_bulk(in,sharing_move,&context) : sb_call(in);
         g[AX]=r.a; g[BX]=r.b; g[CX]=r.c; g[DX]=r.d;
         return;
     }
@@ -3165,14 +3756,25 @@ static X86Step port_transfer(Decode *d,uint64_t a,unsigned bytes,bool out)
                                 bytes, &b, out)) bad = true;
         } else if (!out) b = width_mask(bytes);
     } else if (a == 0x400 && bytes == 2) {
-        // No external wake sources, so PM1 status is always clear.
-        b = 0;
+        // No external wake sources. WAK_STS (bit 15) is set by a sleep
+        // request the machine stayed awake through: XNU waits for it after
+        // SLP_EN, and clears it by writing it back.
+        if (out) { if (b & 0x8000) x86_sleep_woke = false; }
+        else b = x86_sleep_woke ? 0x8000 : 0;
     } else if (a == 0x402 && bytes == 2) {
         if (out) *pm_enable = b;
         else b = *pm_enable;
     } else if (a == 0x404 && bytes == 2) {
-        if (out && (b & 0x2000) && (b & 0x1c00)!=0x1400) bad = true; // Only S5 is advertised.
-        else if (out) {
+        if (out && (b & 0x2000) && (b & 0x1c00)!=0x1400) {
+            // Only S5 is advertised, and XNU still sleeps when Energy
+            // Saver's timer runs out, as a new installation's does after ten
+            // idle minutes. Its ACPI driver then waits for the power to go.
+            // The machine's owner resumes the CPU the way firmware does
+            // after suspend to RAM, at once: see xnu_resume.
+            x86_sleep_requests++;
+            x86_sleep_woke = true;
+            s->sleep_request = true;
+        } else if (out) {
             *pm_control = b;
             s->pm_control = b;
             if (p && (b & 0x3c00)==0x3400)
@@ -3271,8 +3873,30 @@ static X86Step execute(Decode *d)
             TRY(fetch(d,1,&m));
             if (!small || lock || repeat || f2) STOP;
             if (m>=8 && m<=11) return vector_round(d,m);
-            if (m!=0x0f) STOP;
+            if (m!=0x0f) return vector_sse4(d,true,(unsigned)m);
             return vector_op(d,0x13a,small,repeat,f2);
+        }
+        if ((op == 0x1f0 && f2 && !small && !repeat) || (op == 0x1c3 && !small && !repeat && !f2)) {
+            // LDDQU: an unaligned load. MOVNTI: a store from a general register.
+            if (lock || !(s->cr4 & 512) || (s->cr0 & 4)) STOP;
+            if (op == 0x1f0 && (s->cr0 & 8)) return lazy_fpu(d);
+            TRY(fetch(d,1,&m));
+            Operand o;
+            TRY(modrm(d,m,&o));
+            if (!o.memory) STOP;
+            uint64_t va=address(d,o)+(d->gs ? s->gs_base : 0);
+            unsigned r=((m>>3)&7)|((d->rex&4)<<1);
+            if (op == 0x1f0) return vector_memory(d,va,s->xmm[r],16,false);
+            return vector_memory(d,va,&s->frame.gpr[r],d->rex&8 ? 8 : 4,true);
+        }
+        if (!small && !repeat && !f2 && mmx_opcode(op)) {
+            if (lock) STOP;
+            return mmx_op(d,op);
+        }
+        if (op == 0x138) {
+            TRY(fetch(d,1,&m));
+            if (!small || lock || repeat || f2) STOP; // no MMX forms
+            return vector_sse4(d,false,(unsigned)m);
         }
         switch (op) {
         case 0x12e: case 0x12f:
@@ -3288,6 +3912,7 @@ static X86Step execute(Decode *d)
         case 0x1e8: case 0x1e9: case 0x1ec: case 0x1ed:
         case 0x1da: case 0x1de: case 0x1e0: case 0x1d8: case 0x1dc:
         case 0x1d9: case 0x1dd: case 0x1e3:
+        case 0x1f6:
         case 0x1f5: case 0x1f4: case 0x1f3: case 0x1d3: case 0x1e7: case 0x12b: case 0x1e6: case 0x154: case 0x155: case 0x156: case 0x157:
         case 0x1c6: case 0x170: case 0x16e: case 0x17e: case 0x171: case 0x172: case 0x173: case 0x1d6:
         case 0x110: case 0x111: case 0x128: case 0x129: case 0x16f: case 0x17f:
@@ -3322,7 +3947,7 @@ static X86Step execute(Decode *d)
             return vector_memory(d,address(d,o)+(d->gs?s->gs_base:0),bytes,s->code64 ? 10 : 6,true);
         }
         if ((op >= 0xe4 && op <= 0xe7) || (op >= 0xec && op <= 0xef) ||
-            op == 0xf4 || op == 0xfa || op == 0xfb || op == 0x8e ||
+            op == 0xf4 || op == 0xfa || op == 0xfb ||
             op == 0xcb || op == 0xcf || op == 0x100 || op == 0x101 ||
             op == 0x106 || op == 0x107 || op == 0x109 || op == 0x120 ||
             op == 0x122 || op == 0x130 || op == 0x132) STOP;
@@ -3428,7 +4053,7 @@ static X86Step execute(Decode *d)
         return OK;
     }
     case 0x1a2:
-        x86_block_cpuid(s);
+        x86_block_cpuid(s,d->mem);
         return OK;
     case 0x100: case 0x101: case 0x120: case 0x122: case 0x130: case 0x132:
         if ((!s->real_mode && small) || d->gs) STOP;
@@ -3481,7 +4106,7 @@ static X86Step execute(Decode *d)
         if (op < 0xe8) TRY(fetch(d, 1, &a));
         return port_transfer(d,a,bytes,out);
     }
-    case 0xf4: return idle(d, false);
+    case 0xf4: return idle(d, false, false);
     case 0xfb:
         if (!(*flags & 512)) s->shadow = true;
         *flags |= 512;
@@ -3976,18 +4601,27 @@ static X86Step execute(Decode *d)
         if (field == 6) return push(d, a);
         return branch(d, a, field == 2);
     case 0x1a4: case 0x1a5: case 0x1ac: case 0x1ad: {
-        if (size < 4) STOP;
         b = g[CX];
         if (!(op & 1)) TRY(fetch(d, 1, &b));
-        b &= size * 8 - 1;
+        b &= size == 8 ? 63 : 31;
         TRY(access_op(d, rm, size, &a, false));
         if (!b) return OK;
-        unsigned rest = size*8-b;
+        unsigned rest = (size*8-b) & (size == 8 ? 63 : 31);
         uint64_t src = g[reg.reg] & width_mask(size);
-        uint64_t value = (op&8 ? (a >> b) | (src << rest) : (a << b) | (src >> rest)) & width_mask(size);
+        uint64_t value, carry_bits = a;
+        if (size == 2) {
+            // Word shifts also use five count bits. Continue rotating the
+            // pair for architecturally undefined counts above 16.
+            uint32_t pair = (uint32_t)(a | (src << 16));
+            unsigned r = op & 8 ? b : 32-b;
+            value = (uint16_t)((pair >> r) | (pair << (32-r)));
+            carry_bits = pair;
+        } else {
+            value = (op&8 ? (a >> b) | (src << rest) : (a << b) | (src >> rest)) & width_mask(size);
+        }
         TRY(access_op(d, rm, size, &value, true));
         *flags = arithmetic_flags(*flags, value, 0, value, size, false) |
-                 ((a >> (op&8 ? b-1 : rest)) & CF) | ((a ^ value) >> (size * 8 - 1) ? OF : 0);
+                 ((carry_bits >> (op&8 ? b-1 : rest)) & CF) | ((a ^ value) >> (size * 8 - 1) ? OF : 0);
         return OK;
     }
     case 0xd0: case 0xd2: case 0xd3: case 0xc0: case 0xc1: case 0xd1: {

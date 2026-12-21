@@ -364,7 +364,11 @@ static int nd_ohci_td(PtOhci *o, uint8_t *ed, unsigned *budget) {
     pt_write_le(td + 4, 4, cbp);
     flags = (flags & ~(3u << 24)) | ((2u | toggle) << 24);
     if (retire) {
-        unsigned delay = flags >> 21 & 7;
+        /* An error halts the endpoint. Its final TD can no longer signal
+         * completion for earlier TDs with DI=7. Flush the done queue at
+         * frame end so the driver can clear the halt (e.g. a short read
+         * on AppleUSBEthernet's multi-TD receive buffer). */
+        unsigned delay = code ? 0 : (flags >> 21 & 7);
         if (delay < o->done_delay)
             o->done_delay = delay;
         pt_write_le(td, 4, (flags & 0x0fffffffu) | (uint32_t)code << 28);

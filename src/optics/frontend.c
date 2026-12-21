@@ -855,6 +855,25 @@ static void writeback(PtRadeon *d, uint32_t gpu, uint32_t value) {
 int optics_frontend_gpu_read(PtRadeon *d, uint64_t gpu, void *buf, size_t n) {
     return gpu_copy(d, gpu, buf, n, 0);
 }
+/* Compare in place. Resolve every page afresh: the guest may replace a
+ * mapping or change one byte between draws without notifying the card.
+ * VRAM, mixed or unmapped ranges require the regular synchronized read. */
+int optics_frontend_ram_matches(PtRadeon *d, uint64_t gpu, const uint8_t *bytes, size_t n) {
+    if (!bytes || !n || n > UINT64_MAX - gpu)
+        return 0;
+    while (n) {
+        Span s;
+        if (!translate(d, gpu, 0, &s) || !s.ram || !s.n)
+            return 0;
+        size_t k = s.n < n ? s.n : n;
+        if (memcmp(s.p, bytes, k))
+            return 0;
+        gpu += k;
+        bytes += k;
+        n -= k;
+    }
+    return 1;
+}
 /* Writes GPU memory; nothing is written unless every page of it is mapped. 0: not written. */
 int optics_frontend_gpu_write(PtRadeon *d, uint64_t gpu, const void *buf, size_t n) {
     return gpu_copy(d, gpu, (void *)buf, n, 1);

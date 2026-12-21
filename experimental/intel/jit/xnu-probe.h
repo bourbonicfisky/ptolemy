@@ -6,6 +6,8 @@
 #endif
 
 static bool xnu_check_audio;
+static bool xnu_check_gfx;
+#include "../gfx-tests.h"
 #ifdef PT_SNOW_NET
 static bool check_network;
 #endif
@@ -14,11 +16,28 @@ static bool check_sharing;
 static const char sample[]="Ptolemy — café\n第二行\n";
 static const char tree[]="\xff\xff\xff\xff" "Ptolemy test\0" "\003\0\0\0" "child.bin\0a\0b" "\xfe\xff\xff\xff";
 static const char drop[]="Snow sharing test.bin\0\001\0\377";
-static int sharing_tick(void)
+static int sharing_tick(SnowBoard *board,uint8_t *frame)
 {
     static int phase;
     void *bytes; unsigned size;
     int status=sb_finish(&bytes,&size);
+    if (phase>=11) {
+        static unsigned attempts;
+        if (status<0) { puts("FAIL desktop mode change"); return 2; }
+        if (status>0) { ++phase; attempts=0; }
+        if (phase==11 || phase==13) return 0;
+        if (++attempts>200) { puts("FAIL desktop scanout dimensions"); return 2; }
+        SnowGPU *gpu=&board->gpu;
+        if (!snow_scan(gpu,frame)) return 0;
+        if (attempts==1) printf("Actual scanout %ux%u\n",gpu->scan_width,gpu->scan_height);
+        if (gpu->scan_width!=(phase==12 ? 1280u : XNU_FB_WIDTH) ||
+            gpu->scan_height!=(phase==12 ? 720u : XNU_FB_HEIGHT)) return 0;
+        printf("PASS desktop scanout %ux%u\n",gpu->scan_width,gpu->scan_height);
+        if (phase==14) return 1;
+        phase=13;
+        uint32_t mode=(XNU_FB_WIDTH<<16)|XNU_FB_HEIGHT;
+        return sb_begin(SB_DISPLAY,&mode,4) ? 0 : 2;
+    }
     if (status<0 && phase==3) {
         puts("PASS duplicate refused");
         ++phase;
@@ -45,8 +64,13 @@ static int sharing_tick(void)
         free(bytes);
         if (!ok) return 2;
         puts("PASS guest folder export ZIP with child.bin");
-        if (!getenv("PT_XNU_CHECK_LARGE_DROP")) return 1;
-        const uint32_t length=40u<<20;
+        if (!getenv("PT_XNU_CHECK_LARGE_DROP")) {
+            if (!getenv("PT_XNU_CHECK_DISPLAY")) return 1;
+            phase=11;
+            uint32_t mode=1280u<<16|720;
+            return sb_begin(SB_DISPLAY,&mode,4) ? 0 : 2;
+        }
+        const uint32_t length=(320u<<20)+17;
         const char name[]="Ptolemy large drop.bin";
         const unsigned total=4+sizeof name+length;
         uint8_t *packet=malloc(total);
@@ -61,7 +85,19 @@ static int sharing_tick(void)
     }
     if (status<0) { printf("FAIL sharing stage %d\n",phase); return 2; }
     if (!status) return 0;
-    if (++phase==9) { puts("PASS 40 MiB guest Desktop file created"); return 1; }
+    if (++phase==9) {
+        puts("PASS 320 MiB guest Desktop file created");
+        const char path[]="~/Desktop/Ptolemy large drop.bin";
+        return sb_begin(SB_EXPORT,path,sizeof path-1) ? 0 : 2;
+    }
+    if (phase==10) {
+        bool ok=size==(320u<<20)+18 && !*(uint8_t *)bytes;
+        for (unsigned i=1;ok && i<size;i++)
+            ok=((uint8_t *)bytes)[i]==(uint8_t)(i+3+sizeof "Ptolemy large drop.bin");
+        free(bytes);
+        if (ok) puts("PASS 320 MiB binary round trip including short final chunk");
+        return ok ? 1 : 2;
+    }
     if (phase==1) {
         puts(sb_status()==2 ? "PASS guest idle sleep assertion" : "Guest idle sleep assertion unavailable");
         return sb_begin(SB_GET,NULL,0) ? 0 : 2;
@@ -88,9 +124,8 @@ static int sharing_tick(void)
 // Drive only the emulated keyboard. Finder Go > Utilities, select Terminal,
 // then launch the disposable guest probe. Space actions by guest time.
 // Probe waits and timeouts follow the guest clock (2 GHz units). Keystroke
-// spacing must match what the guest observes, and both the one-CPU clock
-// and the SMP clock skip idle time. PT_XNU_PROBE_HOST_CLOCK=1 paces on the
-// host clock instead, which is only meaningful with PT_XNU_SMP_WARP=0.
+// spacing must match what the guest observes, even under load or with
+// diagnostic idle jumps enabled. PT_XNU_PROBE_HOST_CLOCK=1 uses host time.
 static uint64_t probe_clock(uint64_t guest_ticks)
 {
     static int host=-1;
@@ -335,6 +370,57 @@ static int probe_tick(Probe *p,SnowBoard *b,uint64_t guest_ticks,uint8_t *frame,
         seen=0;
     }
 #endif
+    if (xnu_check_gfx) {
+        // The guest runs guest-gfx.m; each result arrives as numbers and
+        // is named here, in the order the suite lists them.
+        static const char *const names[GFX_COUNT]={
+#define X(id,name,tolerance,outliers) name,
+            GFX_TESTS(X)
+#undef X
+        };
+        static const char *const words[]={"FAIL","PASS","SKIP","FAIL"};
+        static unsigned told;
+        X86Bus *bus=&b->sata.bus;
+        while (told<GFX_COUNT && (bus->gfx[told]&0x80000000)) {
+            uint32_t word=bus->gfx[told];
+            printf("%s gfx %s",words[word&3],names[told]);
+            if (word&0x7fffff00) printf(" (worst difference %u, %u pixels out)",word>>8&255,word>>16&0x7fff);
+            putchar('\n');
+            told++;
+        }
+        // PT_XNU_GFX_PICTURES=<directory>: keep both pictures of every
+        // failed comparison, the one under test on the left.
+        const char *keep=getenv("PT_XNU_GFX_PICTURES");
+        if (keep && !bus->gfx_pictures) bus->gfx_pictures=calloc(64*8192,4);
+        if (bus->gfx_summary&0x80000000) {
+            for (unsigned test=0;keep && bus->gfx_pictures && test<GFX_COUNT;test++) {
+                if ((bus->gfx[test]&3)!=GFX_FAIL || !(bus->gfx[test]&0x7fffff00)) continue;
+                char path[1024];
+                snprintf(path,sizeof path,"%s/%02u.ppm",keep,test);
+                FILE *f=fopen(path,"wb");
+                if (!f) continue;
+                fprintf(f,"P6\n%u %u\n255\n",2*GFX_SIDE+4,(unsigned)GFX_SIDE);
+                for (unsigned y=GFX_SIDE;y--;) for (unsigned x=0;x<2*GFX_SIDE+4;x++) {
+                    unsigned which=x>=GFX_SIDE+4, column=which ? x-GFX_SIDE-4 : x;
+                    uint32_t pixel=column<GFX_SIDE ? bus->gfx_pictures[test*8192+which*4096+y*GFX_SIDE+column] : 0x808080;
+                    fputc(pixel&255,f); fputc(pixel>>8&255,f); fputc(pixel>>16&255,f);
+                }
+                fclose(f);
+                // And as they arrived, with alpha: RGBA, bottom row first.
+                snprintf(path,sizeof path,"%s/%02u.rgba",keep,test);
+                if ((f=fopen(path,"wb"))) {
+                    fwrite(bus->gfx_pictures+test*8192,4,8192,f);
+                    fclose(f);
+                }
+            }
+            unsigned pass=bus->gfx_summary&255, fail=bus->gfx_summary>>8&255, skip=bus->gfx_summary>>16&255;
+            bool ok=!fail && told==GFX_COUNT && pass+skip==GFX_COUNT;
+            printf("%s Snow Leopard graphics suite: %u passed, %u failed, %u skipped of %u\n",
+                   ok ? "PASS" : "FAIL",pass,fail,skip,(unsigned)GFX_COUNT);
+            return ok ? 1 : 2;
+        }
+        seen=0;
+    }
     if (xnu_check_audio) {
         if (seen&128) { puts("FAIL guest afplay"); return 2; }
         if ((seen&2) && !p->stage) {
@@ -367,16 +453,16 @@ static int probe_tick(Probe *p,SnowBoard *b,uint64_t guest_ticks,uint8_t *frame,
 #ifdef PT_SNOW_BRIDGE
     if (check_sharing) {
         sequence="U..terminalO......open /volumes/pttools/start@command\n";
-        if (p->shutdown && p->submitted) {
+        if ((p->shutdown || p->restart) && p->submitted) {
             void *reply; unsigned length;
             int status=sb_finish(&reply,&length);
             if (status<0) return 2;
-            if (status>0) puts("Guest accepted shutdown request");
+            if (status>0) puts(p->restart ? "Guest accepted restart request" : "Guest accepted shutdown request");
             return 0; // Only an ACPI S5 exit passes this test.
         }
-        int done=sharing_tick();
-        if (done==1 && p->shutdown) {
-            p->submitted=sb_begin(SB_SHUTDOWN,NULL,0);
+        int done=sharing_tick(b,frame);
+        if (done==1 && (p->shutdown || p->restart)) {
+            p->submitted=sb_begin(p->restart ? SB_RESTART : SB_SHUTDOWN,NULL,0);
             return p->submitted ? 0 : 2;
         }
         if (done) return done;

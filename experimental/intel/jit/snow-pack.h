@@ -6,28 +6,43 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <sys/mman.h>
+#include <stdio.h>
+
+// Snapshot selections in a private, unlinked file. Keep a bounded buffer
+// while packing, then lend a read-only mapping to the bulk bridge.
+typedef struct { int fd; uint64_t length,limit; uint8_t buffer[SB_CHUNK]; } SnowPack;
+static BOOL packWrite(SnowPack *out,const void *src,size_t n)
+{
+    if (n>out->limit-out->length) return NO;
+    while (n) {
+        ssize_t part=write(out->fd,src,n);
+        if (part<0 && errno==EINTR) continue;
+        if (part<=0) return NO;
+        src=(const uint8_t *)src+part;
+        out->length+=part;
+        n-=part;
+    }
+    return YES;
+}
 
 // Emit leaf names and nesting markers only. Resolve descendants relative to
 // the already-open directory, never traversing a symlink in the dropped tree.
-static BOOL packHeader(NSMutableData *out,NSString *leaf,uint32_t size)
+static BOOL packHeader(SnowPack *out,NSString *leaf,uint64_t size)
 {
     NSData *name=[leaf dataUsingEncoding:NSUTF8StringEncoding];
     if (!name.length || name.length>255 || [leaf hasPrefix:@"."] ||
-        [leaf containsString:@":"] || [leaf containsString:@"/"] ||
-        out.length+name.length+5>SB_MAX) return NO;
-    [out appendBytes:&size length:4];
-    [out appendData:name];
-    [out appendBytes:"" length:1];
-    return YES;
+        [leaf containsString:@":"] || [leaf containsString:@"/"]) return NO;
+    uint32_t tag=size==UINT64_MAX ? SB_DIR : size>SB_MAX ? SB_WIDE : (uint32_t)size;
+    return packWrite(out,&tag,4) && (tag!=SB_WIDE || packWrite(out,&size,8)) &&
+           packWrite(out,name.bytes,name.length) && packWrite(out,"",1);
 }
-static BOOL packEnd(NSMutableData *out)
+static BOOL packEnd(SnowPack *out)
 {
     uint32_t end=SB_END;
-    if (out.length+4>SB_MAX) return NO;
-    [out appendBytes:&end length:4];
-    return YES;
+    return packWrite(out,&end,4);
 }
-static BOOL packNode(NSMutableData *out,int parent,const char *path,NSString *leaf,
+static BOOL packNode(SnowPack *out,int parent,const char *path,NSString *leaf,
                      unsigned depth,unsigned *count)
 {
     if (depth>SB_DEPTH || ++*count>SB_ITEMS || !path || !leaf) return NO;
@@ -38,19 +53,19 @@ static BOOL packNode(NSMutableData *out,int parent,const char *path,NSString *le
     if (fd<0) return NO;
     BOOL ok=NO;
     if (fstat(fd,&st)==0) {
-        if (S_ISREG(st.st_mode) && st.st_size>=0 && st.st_size<=SB_MAX &&
-            packHeader(out,leaf,(uint32_t)st.st_size) && out.length+st.st_size<=SB_MAX) {
-            NSUInteger pos=out.length;
-            [out increaseLengthBy:(NSUInteger)st.st_size];
-            while (pos<out.length) {
-                ssize_t n=read(fd,(uint8_t *)out.mutableBytes+pos,out.length-pos);
+        if (S_ISREG(st.st_mode) && st.st_size>=0 &&
+            packHeader(out,leaf,st.st_size) && (uint64_t)st.st_size<=out->limit-out->length) {
+            off_t left=st.st_size;
+            while (left) {
+                ssize_t n=read(fd,out->buffer,MIN(left,SB_CHUNK));
                 if (n<0 && errno==EINTR) continue;
-                if (n<=0) break;
-                pos+=(NSUInteger)n;
+                if (n<=0 || !packWrite(out,out->buffer,n)) break;
+                left-=n;
             }
-            ok=pos==out.length;
+            struct stat after;
+            ok=!left && !fstat(fd,&after) && after.st_size==st.st_size;
         } else if (S_ISDIR(st.st_mode) && ![leaf.pathExtension.lowercaseString isEqual:@"app"] &&
-                   packHeader(out,leaf,SB_DIR)) {
+                   packHeader(out,leaf,UINT64_MAX)) {
             DIR *dir=fdopendir(fd);
             if (dir) {
                 for (;;) {
@@ -69,20 +84,59 @@ static BOOL packNode(NSMutableData *out,int parent,const char *path,NSString *le
     close(fd);
     return ok;
 }
-static NSData *packDrop(NSArray<NSURL *> *urls)
+static BOOL packSelections(SnowPack *out,NSArray<NSURL *> *urls)
 {
-    if (!urls.count || urls.count>SB_ITEMS) return nil;
-    NSMutableData *out=[NSMutableData data];
+    if (!urls.count || urls.count>SB_ITEMS) return NO;
     unsigned count=0;
+    // Reserve every original leaf before numbering colliding selections.
+    // Snow Leopard normally uses a case-insensitive HFS+ Desktop.
+    NSMutableSet<NSString *> *reserved=[NSMutableSet set];
+    NSMutableDictionary<NSString *,NSNumber *> *nextNumber=[NSMutableDictionary dictionary];
     if (urls.count>1) {
+        for (NSURL *url in urls) {
+            NSString *leaf=url.lastPathComponent;
+            if (!url.isFileURL || !leaf.length || [leaf hasPrefix:@"."]) return NO;
+            [reserved addObject:leaf.lowercaseString.precomposedStringWithCanonicalMapping];
+        }
         count=1;
         NSString *name=[@"Ptolemy Drop " stringByAppendingString:[NSUUID.UUID.UUIDString substringToIndex:8]];
-        if (!packHeader(out,name,SB_DIR)) return nil;
+        if (!packHeader(out,name,UINT64_MAX)) return NO;
     }
     for (NSURL *url in urls) {
+        NSString *leaf=url.lastPathComponent;
+        if (urls.count>1) {
+            NSString *key=leaf.lowercaseString.precomposedStringWithCanonicalMapping;
+            unsigned next=nextNumber[key].unsignedIntValue;
+            if (next) {
+                NSString *stem=leaf.stringByDeletingPathExtension;
+                NSString *ext=leaf.pathExtension;
+                NSString *candidate;
+                do {
+                    leaf=[stem stringByAppendingFormat:@" %u",next++];
+                    if (ext.length) leaf=[leaf stringByAppendingPathExtension:ext];
+                    candidate=leaf.lowercaseString.precomposedStringWithCanonicalMapping;
+                } while ([reserved containsObject:candidate]);
+                [reserved addObject:candidate];
+            }
+            nextNumber[key]=@(next ? next : 2);
+        }
         if (!url.isFileURL || !packNode(out,AT_FDCWD,url.fileSystemRepresentation,
-                url.lastPathComponent,urls.count>1,&count)) return nil;
+                leaf,urls.count>1,&count)) return NO;
     }
-    if (urls.count>1 && !packEnd(out)) return nil;
-    return out;
+    if (urls.count>1 && !packEnd(out)) return NO;
+    return YES;
+}
+static NSData *packDrop(NSArray<NSURL *> *urls,uint64_t limit)
+{
+    FILE *file=tmpfile();
+    if (!file) return nil;
+    SnowPack out={.fd=fileno(file),.limit=MIN(limit,SB_TREE_MAX)};
+    void *bytes=MAP_FAILED;
+    if (fcntl(out.fd,F_SETFD,FD_CLOEXEC)==0 && packSelections(&out,urls))
+        bytes=mmap(NULL,out.length,PROT_READ,MAP_PRIVATE,out.fd,0);
+    fclose(file);
+    if (bytes==MAP_FAILED) return nil;
+    return [[NSData alloc] initWithBytesNoCopy:bytes length:out.length deallocator:^(void *p,NSUInteger n) {
+        munmap(p,n);
+    }];
 }

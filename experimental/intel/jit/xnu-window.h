@@ -9,11 +9,19 @@ void pt_xnu_pause(bool pause);
 // Hard reset: the session ends with status 78 and main restarts it.
 void pt_xnu_reset(void);
 void pt_xnu_input(PtHid *);
-// Disk images for the running machine, from any viewer thread: 0 or an
-// errno. Eject without force fails with EPERM while the guest has the
-// volume mounted. State is SNOW_MEDIA_EMPTY, _INSERTED or _CHANGING.
-int pt_xnu_media_insert(const char *path,bool optical);
+// Disk images for the running machine, from any viewer thread but the
+// main one: 0 or an errno. Insert takes any image, a .zip, or a whole
+// external disk (/dev/diskN) and may run hdiutil or ask for a password.
+// Eject without force fails with EPERM while the guest has the volume
+// mounted. State is SNOW_MEDIA_EMPTY, _INSERTED or _CHANGING.
+int pt_xnu_media_insert(const char *path);
 int pt_xnu_media_eject(bool force);
 int pt_xnu_media_state(void);
 // CPU thread, once per refresh: whether the guest's cursor is visible.
 void pt_xnu_cursor(bool shown);
+// Whether Finder, the Dock and the window server are running.
+bool pt_xnu_desktop(void);
+// Type the sharing tools installer into the guest, with Finder in front:
+// 0, EAGAIN before the desktop is up, or EBUSY while a script is running.
+int pt_xnu_install_tools(void);
+bool pt_xnu_typing(void);

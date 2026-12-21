@@ -5,6 +5,14 @@
 #include <stdio.h>
 #include <inttypes.h>
 #include <time.h>
+#include <stdlib.h>
+#include <string.h>
+
+unsigned pt_optics_vram_mb(void)
+{
+    const char *v=getenv("PT_XNU_VRAM");
+    return v && !strcmp(v,"256") ? 256 : v && !strcmp(v,"128") ? 128 : 64;
+}
 #include <unistd.h>
 
 int optics_draw_reference(void *, PtRadeon *, const OpticsDraw *, const char **);
@@ -36,7 +44,7 @@ static PtRadeon *optics_create(int metal, int async_cp, uint8_t *ram, size_t byt
                                void (*irq)(void *, int), void (*written)(void *, uint64_t, size_t))
 {
     PtRadeonConfig config = {
-        .pcie_page = page, .ram = {ram, bytes, NULL}, .width = PT_WIDTH, .height = PT_HEIGHT, .vram_mb = 64,
+        .pcie_page = page, .ram = {ram, bytes, NULL}, .width = PT_WIDTH, .height = PT_HEIGHT, .vram_mb = pt_optics_vram_mb(),
         .irq = irq, .irq_opaque = opaque, .ram_written = written, .map_opaque = opaque,
         .cp_thread = async_cp
     };

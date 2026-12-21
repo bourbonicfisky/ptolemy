@@ -5,6 +5,7 @@
 #include <stdio.h>
 enum { PT_WIDTH = 640, PT_HEIGHT = 480, PT_DMA_BYTES = 65536 };
 typedef struct PtRadeon PtRadeon;
+unsigned pt_optics_vram_mb(void);
 int pt_optics_has_metal(void);
 int pt_optics_drain(PtRadeon *);
 int pt_optics_drain_at(PtRadeon *, uint64_t);

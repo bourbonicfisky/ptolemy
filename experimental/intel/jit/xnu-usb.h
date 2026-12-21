@@ -16,6 +16,10 @@
 #ifdef PT_SNOW_MEDIA
 #include "snow-media.h"
 #endif
+#ifdef PT_SNOW_CAMERA
+#include "../../../include/camera_macos.h"
+enum { SNOW_CAMERA_PORT = 6 };
+#endif
 
 // The same controller, HID descriptors and host queues as the PowerPC board.
 // All transfers and interrupt assertions are owned by the CPU thread.
@@ -26,11 +30,16 @@ typedef struct {
     SnowGPU gpu;
 #endif
     PtOhci ohci;
+    PtRamHooks usb_hooks;
 #ifdef PT_SNOW_NET
     SnowNet net;
 #endif
 #ifdef PT_SNOW_MEDIA
     SnowMedia media;
+#endif
+#ifdef PT_SNOW_CAMERA
+    PtUsbUvc camera;
+    bool camera_on;
 #endif
 #ifdef PT_XNU_AUDIO
     SnowAudio audio;
@@ -104,6 +113,14 @@ static inline bool snow_video(X86Bus *bus,uint64_t pa,void *data,unsigned n,bool
 }
 #endif
 
+static inline int snow_usb_before(void *ctx, uint32_t at, size_t n, int write)
+{
+    SnowBoard *b=ctx;
+    if (!x86_dma_range(b->ohci.ram.size,at,n)) return EINVAL;
+    if (write && b->sata.ram_written) b->sata.ram_written(b->sata.ram_written_ctx,at,n);
+    return 0;
+}
+
 static inline void snow_usb_init(SnowBoard *b, X86Memory *mem)
 {
     b->downstream=b->sata.bus;
@@ -118,7 +135,10 @@ static inline void snow_usb_init(SnowBoard *b, X86Memory *mem)
     b->pci[4]=0xf8100000;
     b->pci[15]=0x112;
     for (unsigned i=0;i<3;i++) pt_hid_init(&b->hid[i],i);
-    PtRam ram={.bytes=mem->ram,.size=mem->size<X86_VIDEO_BASE ? mem->size : X86_VIDEO_BASE};
+    // OHCI addresses are 32-bit. RAM remapped above 4 GiB is unreachable.
+    b->usb_hooks=(PtRamHooks){snow_usb_before,b};
+    PtRam ram={.bytes=mem->ram,.size=mem->size<X86_DEVICE_BASE ? mem->size : X86_DEVICE_BASE,
+               .hooks=&b->usb_hooks};
     pt_ohci_init(&b->ohci,ram,b->hid,b->hid+1,b->hid+2,snow_usb_irq,b);
 #ifdef PT_XNU_AUDIO
     pt_pcm_init(&b->audio.pcm,2048);
@@ -127,6 +147,20 @@ static inline void snow_usb_init(SnowBoard *b, X86Memory *mem)
 #endif
 #ifdef PT_SNOW_MEDIA
     snow_media_init(&b->media,&b->ohci);
+#endif
+#ifdef PT_SNOW_CAMERA
+    // PT_CAMERA=1: the Mac's camera as a USB Video Class camera, the same
+    // device as on the PowerPC board (src/usb_uvc.c), on a port of its own.
+    // PT_CAMERA=2: the device's test pattern, with no host camera.
+    const char *camera=getenv("PT_CAMERA");
+    b->camera_on=camera && atoi(camera)>0;
+    if (b->camera_on) {
+        pt_usb_uvc_init(&b->camera);
+        if (atoi(camera)!=2) b->camera.source=pt_camera_macos_source();
+        pt_ohci_ports(&b->ohci,SNOW_CAMERA_PORT+1);
+        PtUsbDevice device=pt_usb_uvc_device(&b->camera);
+        pt_ohci_plug(&b->ohci,SNOW_CAMERA_PORT,&device);
+    }
 #endif
     b->ohci.bus_master=0;
     b->next_frame=2000000;
@@ -140,6 +174,7 @@ static inline bool snow_usb_tick(SnowBoard *b, uint64_t ticks)
         SnowGPU *g=&b->gpu;
         if (g->enabled && g->mask && (ticks/2)/16666667!=g->guest_ns/16666667) {
             g->blank=true;
+            g->blank_seen=false;
             snow_gpu_irq_sync(g);
         }
 #endif
@@ -160,6 +195,9 @@ static inline bool snow_usb_tick(SnowBoard *b, uint64_t ticks)
         b->next_frame+=2000000;
         pt_ohci_frame(&b->ohci);
         dma=true;
+#ifdef PT_SNOW_CAMERA
+        if (b->camera_on) pt_usb_uvc_tick(&b->camera);
+#endif
 #ifdef PT_XNU_AUDIO
         if (!b->audio.host && b->audio.alt) pt_pcm_drain(&b->audio.pcm);
 #endif
@@ -174,6 +212,13 @@ static inline void snow_usb_destroy(SnowBoard *b)
 #endif
 #ifdef PT_SNOW_MEDIA
     snow_media_destroy(&b->media);
+#endif
+#ifdef PT_SNOW_CAMERA
+    if (b->camera_on) {
+        printf("USB camera config=%u committed=%d frames=%llu\n",b->camera.configuration,b->camera.committed,
+               (unsigned long long)b->camera.frames);
+        pt_usb_uvc_close(&b->camera);
+    }
 #endif
 #ifdef PT_XNU_AUDIO
     SnowAudio *a=&b->audio;

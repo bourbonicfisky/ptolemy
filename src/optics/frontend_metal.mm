@@ -29,7 +29,7 @@ extern "C" {
 #include <algorithm>
 #include <time.h>
 #include <cstddef>
-#include <deque>
+#include <list>
 #include <set>
 #include <unordered_map>
 #include <vector>
@@ -233,11 +233,11 @@ static int depth_io() {
 }
 /* Decoded textures by exact source identity; dropped when anything writes their VRAM bytes (CPU, 2D, our write-back,
  * or a draw into an overlapping owned surface). GART-resident textures are kept by identity and content instead, since
- * guest RAM writes do not trap: every use reads and hashes their bytes, which costs far less than an upload (Halo made
+ * guest RAM writes do not trap: every hit compares their current bytes with a snapshot, which costs far less than an upload (Halo made
  * about 1700 GART uploads per second without this). */
 struct Cached {
     uint64_t start, end;
-    uint32_t key[10];
+    uint32_t key[8];
     PtR2Texture *texture;
     PtR2IoToken watch;
 }; /* watch: its source pages */
@@ -331,36 +331,22 @@ static std::vector<float> float_texels(const OpticsTexture *t, const uint8_t *p,
     return out;
 }
 struct TexKey {
-    uint32_t k[10];
+    uint32_t k[8];
     bool operator==(const TexKey &o) const {
         return !memcmp(k, o.k, sizeof k);
     }
-}; /* exact source identity; GART: and content hash */
+}; /* source identity and layout */
 struct TexHash {
     size_t operator()(const TexKey &t) const {
         return std::hash<std::string_view>{}({(const char *)t.k, sizeof t.k});
     }
 };
-static uint64_t content_hash(const uint8_t *p, size_t n) { /* four independent multiply-xor lanes over 8-byte words */
-    const uint64_t m = 0x9e3779b97f4a7c15ull;
-    uint64_t h[4] = {n, n ^ 1, n ^ 2, n ^ 3};
-    size_t i = 0;
-    for (; i + 32 <= n; i += 32)
-        for (int l = 0; l < 4; l++) {
-            uint64_t v;
-            memcpy(&v, p + i + 8 * l, 8);
-            h[l] = (h[l] ^ v) * m;
-            h[l] ^= h[l] >> 29;
-        }
-    for (; i < n; i++)
-        h[0] = (h[0] ^ p[i]) * m;
-    uint64_t r = 0;
-    for (int l = 0; l < 4; l++) {
-        r = (r ^ h[l]) * 0xff51afd7ed558ccdull;
-        r ^= r >> 33;
-    }
-    return r;
-}
+struct GartTexture {
+    PtR2Texture *texture;
+    std::vector<uint8_t> raw;
+    size_t charge;
+    std::list<TexKey>::iterator order;
+};
 const uint64_t GART_LIMIT = 128ull << 20;
 const size_t GART_ENTRIES = 2048;
 struct PendingClear {
@@ -434,8 +420,8 @@ struct Exec {
      * pending for the buffer's next draw and the access sees VRAM, as with the clear still in the card's ZMASK. */
     uint64_t clear_skips = 0;
     PtR2Texture *absent_texture = nil; /* 1 x 1 (0, 0, 0, 1) for disabled units (draw.h absent) */
-    std::unordered_map<TexKey, PtR2Texture *, TexHash> gart;
-    std::deque<std::pair<TexKey, size_t>> gart_order;
+    std::unordered_map<TexKey, GartTexture, TexHash> gart;
+    std::list<TexKey> gart_order;
     uint64_t gart_bytes = 0, stats_gart_hits = 0; /* GART textures, oldest first */
     std::unordered_map<ProgramKey, PtR2Program *, KeyHash, KeyEq> programs;
     ProgramKey last_key;
@@ -2350,7 +2336,7 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
                     NSLog(@"optics-frontend: large texture %#x %ux%u pitch %u fmt %#x -> target %#x (%ux%u) blend %08x",
                           t->offset, t->width, t->height, t->pitch, t->format, d->cb_offset, W, H, d->blend);
             }
-            uint32_t key[10] = {
+            uint32_t key[8] = {
                     (uint32_t)t->offset,
                     t->width,
                     t->height,
@@ -2370,6 +2356,16 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
                 auto hit = cache_index.find(tk);
                 if (hit != cache_index.end())
                     x = hit->second;
+            } else if (auto hit = gart.find(tk); hit != gart.end()) {
+                auto &old = hit->second;
+                if (old.raw.size() == n && optics_frontend_ram_matches(dev, t->offset, old.raw.data(), n)) {
+                    x = old.texture;
+                    stats_gart_hits++;
+                } else {
+                    gart_bytes -= old.charge;
+                    gart_order.erase(old.order);
+                    gart.erase(hit);
+                }
             }
             if (x)
                 stats_texture_hits++;
@@ -2381,19 +2377,11 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
                 busy = false;
                 if (!ok)
                     return fail(why, "texture outside GPU memory", nil);
-                if (!in_vram) { /* the same GART bytes as a kept upload: reuse it */
-                    uint64_t h = content_hash(texels.data(), n);
-                    tk.k[8] = (uint32_t)h;
-                    tk.k[9] = (uint32_t)(h >> 32);
-                    auto hit = gart.find(tk);
-                    if (hit != gart.end()) {
-                        x = hit->second;
-                        stats_texture_hits++;
-                        stats_gart_hits++;
-                        [textures addObject:x];
-                        continue;
-                    }
-                }
+                // Keep exactly the bytes that produced this upload, before
+                // byte swapping or pixel conversion, never a second guest read.
+                std::vector<uint8_t> raw;
+                if (!in_vram && n <= GART_LIMIT)
+                    raw = texels;
                 { /* development, OPTICS_TEXTURE_DUMP=DIR: mipmapped textures' VRAM bytes from TX_OFFSET, as stored (twice the size
                      * texture_levels gives, at least 64 KiB), each name once, at most 3000, to work out the driver's layout of mip levels */
                     static const char *dir = getenv("OPTICS_TEXTURE_DUMP"), *skip = getenv("OPTICS_TEXTURE_DUMP_SKIP");
@@ -2547,20 +2535,23 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
                         cache_lo = std::min(cache_lo, c.start);
                         cache_hi = std::max(cache_hi, c.end);
                     }
-                } else { /* budgeted by decoded RGBA8 size */
+                } else { /* budget includes both the decoded texture and original bytes */
                     size_t rgba = 0;
                     for (unsigned k = 0; k < lv.levels; k++)
                         rgba += (size_t)std::max(1u, t->width >> k) * std::max(1u, t->height >> k) * 4 *
                                 (t->cube ? 6 : std::max(1u, t->depth >> k)) * (t->floating ? 4 : 1);
-                    while (!gart_order.empty() &&
-                           (gart_order.size() >= GART_ENTRIES || gart_bytes + rgba > GART_LIMIT)) {
-                        gart.erase(gart_order.front().first);
-                        gart_bytes -= gart_order.front().second;
-                        gart_order.pop_front();
+                    size_t charge = rgba + raw.size();
+                    if (!raw.empty() && charge <= GART_LIMIT) {
+                        while (gart_order.size() >= GART_ENTRIES || gart_bytes + charge > GART_LIMIT) {
+                            auto oldest = gart.find(gart_order.front());
+                            gart_bytes -= oldest->second.charge;
+                            gart.erase(oldest);
+                            gart_order.pop_front();
+                        }
+                        auto order = gart_order.insert(gart_order.end(), tk);
+                        gart.emplace(tk, GartTexture{x, std::move(raw), charge, order});
+                        gart_bytes += charge;
                     }
-                    gart[tk] = x;
-                    gart_order.push_back({tk, rgba});
-                    gart_bytes += rgba;
                 }
             }
             [textures addObject:x];

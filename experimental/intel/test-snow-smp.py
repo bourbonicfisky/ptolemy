@@ -80,10 +80,12 @@ def main():
     parser.add_argument('--single', action='store_true', help='Run the standard one-CPU control')
     parser.add_argument('--cold-shaders', action='store_true', help='Force Metal shader cache misses on each boot')
     parser.add_argument('--isolated-first', action='store_true', help='Start the first pair with isolated Ethernet')
-    parser.add_argument('--no-warp', action='store_true', help='Disable SMP idle clock jumps')
+    clock = parser.add_mutually_exclusive_group()
+    clock.add_argument('--warp', action='store_true', help='Enable experimental SMP idle clock jumps')
+    clock.add_argument('--no-warp', action='store_true', help='Explicitly disable SMP idle jumps (the default)')
     parser.add_argument('--async-commit', action='store_true', help='Test asynchronous saved writes')
     args = parser.parse_args()
-    if args.single and (args.no_warp or args.async_commit):
+    if args.single and (args.no_warp or args.warp or args.async_commit):
         parser.error('Clock and asynchronous commit tests require the SMP platform')
     if args.pairs < 1 or not os.environ.get('PT_OSK_FILE'):
         parser.error('Set PT_OSK_FILE and request at least one pair')
@@ -96,7 +98,9 @@ def main():
         env['PT_XNU_ASYNC_COMMIT'] = '1'
     env.update(PT_XNU_PANEL='1920x1080', PT_SNOW_TOOLS=str(app / 'Resources/guest-share'))
     if not args.single:
-        env.update(PT_XNU_SMP='2', PT_XNU_SMP_HVF='1', PT_XNU_SMP_WARP='0' if args.no_warp else '1')
+        env.update(PT_XNU_SMP='2', PT_XNU_SMP_HVF='1')
+        if args.no_warp or args.warp:
+            env['PT_XNU_SMP_WARP'] = '1' if args.warp else '0'
     if not Path(env['PT_SNOW_TOOLS']).is_file():
         parser.error('The primary app with the bundled sharing helper is required')
     args.output.mkdir(mode=0o700)
@@ -128,11 +132,11 @@ def main():
                 row['async_commit'] = 'AHCI asynchronous saved writes enabled' in text
                 if row['async_commit'] != args.async_commit:
                     row['passed'] = False
-                if args.no_warp and row['timing'].get('warps') != 0:
+                if not args.single and not args.warp and row['timing'].get('warps') != 0:
                     row['passed'] = False
                 failed |= not row['passed']
                 line = json.dumps(dict(run=name, cpus=1 if args.single else 2,
-                                       warp_enabled=not (args.single or args.no_warp), **row))
+                                       warp_enabled=args.warp, **row))
                 print(line, flush=True)
                 with (args.output / 'results.jsonl').open('a') as summary:
                     print(line, file=summary)

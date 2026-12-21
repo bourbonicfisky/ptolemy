@@ -435,11 +435,45 @@ def kernel_gaps(log, symbols):
     writer.writerows(sorted(rows, key=lambda row: row[0], reverse=True))
 
 
+def hvf_budgets(log):
+    """Group the whole-session HVF dispatch counts by CPU, including empty calls."""
+    rows = {}
+    for line in log:
+        if not re.match(r"HVF cpu\d+ slice limit log2", line):
+            continue
+        match = re.fullmatch(r"HVF cpu(\d+) slice limit log2 \(calls/budget stops\):"
+                             r"((?: \d+:\d+/\d+)*); budget stops with nothing run=(\d+)", line.strip())
+        if not match:
+            raise SystemExit("Incomplete HVF slice histogram")
+        cpu, bins, empty = int(match[1]), match[2], int(match[3])
+        if cpu in rows:
+            raise SystemExit("Supply a single session per log")
+        counts = {}
+        for item in bins.split():
+            power, calls, stops = map(int, re.split("[:/]", item))
+            if power > 31 or power in counts or stops > calls:
+                raise SystemExit("Invalid HVF slice bin")
+            counts[power] = calls, stops
+        calls = sum(n for n, _ in counts.values())
+        stops = sum(n for _, n in counts.values())
+        if empty > stops:
+            raise SystemExit("Empty HVF calls exceed budget stops")
+        small = sum(n for power, (n, _) in counts.items() if power < 5)
+        rows[cpu] = (cpu, calls, small, stops, empty, round(100 * empty / calls, 4) if calls else 0)
+    if not rows:
+        raise SystemExit("Missing HVF slice histogram")
+    writer = csv.writer(sys.stdout)
+    writer.writerow(("cpu", "calls", "calls_under_32", "budget_stops", "empty_calls", "empty_pct"))
+    writer.writerows(rows[cpu] for cpu in sorted(rows))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=str)
     parser.add_argument("--mode", choices=MODES,
                         help="rank only the specified execution mode, across all guest processes")
+    parser.add_argument("--hvf-budgets", action="store_true",
+                        help="report whole-session hypervisor dispatch limits and empty calls per CPU")
     parser.add_argument("--frame-gaps", action="store_true",
                         help="export frame stalls and guest activity from PT_XNU_FRAME_PROFILE")
     parser.add_argument("--av-gaps", action="store_true",
@@ -468,7 +502,7 @@ def main():
     summary = args.summary or args.require_full
     reports = sum(bool(x) for x in (args.scene_pcs, args.scene_peers is not None, args.av_gaps,
                                      args.audio_window, args.halo_window, args.frame_gaps,
-                                     args.kernel_gaps, args.user_gaps))
+                                     args.kernel_gaps, args.user_gaps, args.hvf_budgets))
     if reports and (reports > 1 or summary or args.mode or args.retries or args.reject_decode):
         parser.error("each frame report requires a separate invocation")
     if summary and (args.mode or args.retries):
@@ -476,6 +510,8 @@ def main():
     if args.reject_decode and (summary or args.mode or args.retries):
         parser.error("--reject-decode requires the unfiltered opcode ranking")
     with open(args.log, encoding="utf-8", errors="replace") as log:
+        if args.hvf_budgets:
+            return hvf_budgets(log)
         if args.scene_pcs or args.scene_peers is not None:
             return scene_pcs(log, args.scene_peers)
         if args.av_gaps:

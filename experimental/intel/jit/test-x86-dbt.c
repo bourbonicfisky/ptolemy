@@ -89,6 +89,20 @@ static void compare(X86System s, unsigned count)
 #define RUN(cpu, n, ...) do { const uint8_t code_[]={__VA_ARGS__}; \
     install(code_,sizeof code_); compare(cpu,n); } while (0)
 
+static void high_register_runs(void)
+{
+    for (unsigned j=0;j<256;j++) {
+        X86System s=cpu();
+        // R11 is defined, then used as both base and index. R9 is
+        // copied out before the 32-bit XOR clears the high half of R11.
+        RUN(s,5, 0x4d,0x89,0xeb, 0x4f,0x8d,0x0c,0x5b, 0x4d,0x01,0xd9,
+                 0x4c,0x89,0xc8, 0x45,0x31,0xcb);
+        // Both inputs live on entry, followed by a spill before a store.
+        RUN(s,5, 0x4d,0x29,0xc1, 0x4d,0x01,0xc8, 0x49,0x0f,0xc9,
+                 0x4d,0x09,0xc1, 0x4c,0x89,0x0c,0x24);
+    }
+}
+
 static void arithmetic(void)
 {
     static const unsigned ops[]={0,1,4,5,6,7};
@@ -599,6 +613,8 @@ static void packed_conversions(void)
     for (unsigned j=0;j<256;j++) {
         s.frame.gpr[1]=j;
         s.frame.gpr[3]=0x6000;
+        RUN(s,1,0x66,0x0f,0xad,0x13);
+        RUN(s,1,0x66,0x0f,0xa5,0xd1);
         RUN(s,1,0x0f,0xad,0xd0);
         RUN(s,1,0x48,0x0f,0xa5,0xd0);
         RUN(s,1,0x0f,0xa5,0x13);
@@ -701,6 +717,23 @@ static void state_transitions(void)
     pages[7][4]=UINT64_C(0x00cff2000000ffff);
     pages[7][5]=UINT64_C(0x00cffa000000ffff);
     pages[7][6]=UINT64_C(0x00cff2123456ffff);
+    // 32-bit user context restore. The descriptor table is supervisor-only.
+    X86System u=s;
+    u.segment[1]=27;
+    u.code64=false;
+    u.frame.gpr[1]=0x6000;
+    pages[3][7]&=~4ull;
+    pages[6][5]=35;
+    RUN(u,1,0x8e,0x51,0x28);
+    assert(x86_dbt_run(jit,&mem,&u,1,watch)==1 && u.segment[2]==35 && u.shadow);
+    u.frame.rip=0x4000;
+    pages[6][5]=16;
+    X86System prior_user=u;
+    assert(!x86_block_segment(&u,&mem,0x6028,2,true) && !memcmp(&prior_user,&u,sizeof u));
+    assert(!x86_block_segment(&u,&mem,0,2,false));
+    assert(!x86_block_segment(&u,&mem,19,3,false));
+    assert(!x86_block_segment(&u,&mem,35,1,false));
+    pages[3][7]|=4;
     s.frame.gpr[3]=0x6000;
     pages[6][0]=51;
     RUN(s,1,0x8e,0x2b);
@@ -1250,6 +1283,94 @@ static void float_conversions(void)
     assert(!x86_dbt_run(jit,&mem,&s,1,watch) && !memcmp(&s,&before,sizeof s));
 }
 
+static void fp_branch_flags(void)
+{
+    setup();
+    // CMP and Jcc straddle an SSE instruction that can itself retry.
+    // Exercise both branch directions and signed/unsigned comparisons.
+    for (unsigned j=0;j<64;j++) {
+        X86System s=cpu();
+        s.mxcsr=0x1f80;
+        if (j&1) s.frame.gpr[1]=s.frame.gpr[0];
+        static const uint8_t branches[]={0x74,0x75,0x72,0x73,0x7c,0x7d,0x7e,0x7f};
+        uint8_t branch=branches[(j>>1)&7];
+        memcpy(s.xmm[0],(float[]){-1,0,2,-3},16);
+        memcpy(s.xmm[1],(float[]){2,1,0,4},16);
+        RUN(s,3,0x39,0xc8, 0xf3,0x0f,0x58,0xc1, branch,5);
+        RUN(s,4,0x39,0xc8, 0x0f,0x58,0xc1, 0x0f,0x28,0xc8, branch,5);
+        memcpy(s.xmm[0],(double[]){-1,2},16);
+        memcpy(s.xmm[1],(double[]){2,-3},16);
+        RUN(s,3,0x39,0xc8, 0xf2,0x0f,0x59,0xc1, branch,5);
+        RUN(s,3,0x39,0xc8, 0x66,0x0f,0x59,0xc1, branch,5);
+    }
+    // The comparison must survive even when arithmetic exits to the
+    // interpreter. Only the CMP should retire, including on a bad high lane.
+    X86System s=cpu();
+    s.mxcsr=0x1f80;
+    memset(s.xmm[0],0,16);
+    memset(s.xmm[1],0xff,16);
+    const uint8_t scalar[]={0x39,0xc8,0xf3,0x0f,0x58,0xc1,0x75,5};
+    install(scalar,sizeof scalar);
+    compare_budget(s,1,3);
+    for (unsigned wide=0;wide<2;wide++) {
+        unsigned width=wide ? 8 : 4;
+        const uint8_t ps[]={0x39,0xc8,0x0f,0x58,0xc1,0x75,5};
+        const uint8_t pd[]={0x39,0xc8,0x66,0x0f,0x58,0xc1,0x75,5};
+        install(wide ? pd : ps,wide ? sizeof pd : sizeof ps);
+        uint64_t inf=wide ? UINT64_C(0x7ff0000000000000) : 0x7f800000;
+        for (unsigned off=0;off<16;off+=width) {
+            memset(s.xmm[1],0,16);
+            memcpy(s.xmm[1]+off,&inf,width);
+            compare_budget(s,1,3);
+        }
+    }
+}
+
+static void packed_retries(void)
+{
+    setup();
+    for (unsigned wide=0;wide<2;wide++) {
+        unsigned width=wide ? 8 : 4;
+        uint64_t max=wide ? UINT64_C(0x7fefffffffffffff) : 0x7f7fffff;
+        uint64_t sign=UINT64_C(1)<<(8*width-1);
+        X86System s=cpu();
+        s.mxcsr=0x1f80;
+        for (unsigned j=0;j<16;j+=width) {
+            memcpy(s.xmm[15]+j,&max,width);
+            memcpy(s.xmm[9]+j,&max,width);
+        }
+        // Accept the largest finite exponents even when the result overflows.
+        if (wide) {
+            RUN(s,1,0x66,0x45,0x0f,0x59,0xff);
+            RUN(s,1,0x66,0x45,0x0f,0x5e,0xf9);
+        } else {
+            RUN(s,1,0x45,0x0f,0x59,0xff);
+            RUN(s,1,0x45,0x0f,0x5e,0xf9);
+        }
+        // One bad lane must leave all XMM registers and MXCSR intact.
+        // Check the interpreter result as well as the exact retry state.
+        uint64_t inf=max+1, nan=inf+1;
+        const struct { unsigned op; uint64_t dst,src; } bad[]={
+            {0x59,max,inf}, {0x59,sign|inf,max},
+            {0x59,max,nan}, {0x59,sign|nan,max},
+            {0x5e,max,inf}, {0x5e,nan,max}, {0x5e,0,sign}, {0x5e,sign,0}
+        };
+        for (unsigned off=0;off<16;off+=width) {
+            for (unsigned j=0;j<sizeof bad/sizeof *bad;j++) {
+                X86System t=s;
+                memcpy(t.xmm[15]+off,&bad[j].dst,width);
+                memcpy(t.xmm[9]+off,&bad[j].src,width);
+                const uint8_t code[]={0x66,0x45,0x0f,bad[j].op,0xf9};
+                unsigned skip=wide ? 0 : 1;
+                retry_one(t,code+skip,sizeof code-skip);
+                X86System before=t;
+                assert(!x86_dbt_run(jit,&mem,&t,1,watch));
+                assert(!memcmp(&t,&before,sizeof t));
+            }
+        }
+    }
+}
+
 static void packed_math(void)
 {
     setup();
@@ -1342,6 +1463,10 @@ static void address_widths(void)
         RUN(s,1,0x67,0x48,0x8d,0x04,sib);
         RUN(s,1,0x67,0x4b,0x8d,0x04,sib);
         RUN(s,1,0x67,0x4b,0x8d,0x44,sib,0xf0);
+        // Destination overlaps the index or base, including 32-bit wrap.
+        RUN(s,1,0x8d,0x4c,sib,0x20);
+        RUN(s,1,0x48,0x8d,0x9c,sib,0,0,0,0x80);
+        RUN(s,1,0x67,0x48,0x8d,0x4c,sib,0xf0);
     }
     s.code64=false;
     s.segment[1]=27;
@@ -1355,6 +1480,20 @@ static void narrow_and_flags(void)
 {
     setup();
     X86System s=cpu();
+    // Signed and unsigned overflow boundaries, including multiplication
+    // by -1 at the signed minimum. Preserve non-product flags from ADD.
+    const uint16_t factors[]={0,1,2,0x7f,0x80,0xff,0x7fff,0x8000,0xffff};
+    for (unsigned a=0;a<sizeof factors/sizeof *factors;a++) {
+        for (unsigned b=0;b<sizeof factors/sizeof *factors;b++) {
+            X86System p=s;
+            p.frame.gpr[0]=(p.frame.gpr[0]&~UINT64_C(0xffff))|factors[a];
+            p.frame.gpr[2]=(p.frame.gpr[2]&~UINT64_C(0xffff))|factors[b];
+            RUN(p,2,0x01,0xc9,0xf6,0xe2);
+            RUN(p,2,0x01,0xc9,0xf6,0xea);
+            RUN(p,2,0x01,0xc9,0x66,0xf7,0xe2);
+            RUN(p,2,0x01,0xc9,0x66,0xf7,0xea);
+        }
+    }
     s.frame.gpr[3]=0x6001;
     for (unsigned op=0;op<8;op++) {
         if (op==2 || op==3 || op==6) continue;
@@ -1646,6 +1785,65 @@ static void comparison_guards(void)
     }
 }
 
+static void scalar_chains(void)
+{
+    setup();
+    for (unsigned single=0;single<2;single++) {
+        unsigned p=single ? 0xf3 : 0xf2;
+        X86System s=cpu();
+        s.mxcsr=0x1f80;
+        for (unsigned j=0;j<16;j++) {
+            double d=(double)(j+1)/3;
+            float f=(float)d;
+            if (single) memcpy(s.xmm[j],&f,4);
+            else memcpy(s.xmm[j],&d,8);
+        }
+        // Read a previous temporary twice, overwrite an earlier destination,
+        // and consume a high XMM register. Upper lanes start with random bits.
+        RUN(s,5,p,0x0f,0x59,0xc1, p,0x0f,0x58,0xd0, p,0x0f,0x5c,0xc2,
+                p,0x0f,0x59,0xc0, p,0x45,0x0f,0x58,0xd1);
+        RUN(s,3,p,0x45,0x0f,0x59,0xd1, p,0x45,0x0f,0x5e,0xd2, p,0x41,0x0f,0x58,0xc2);
+        RUN(s,3,single ? 0xf2 : 0xf3,0x0f,0x5a,0xda,
+                p,0x0f,0x59,0xdb, p,0x0f,0x58,0xcb);
+        // The branch enters at the second arithmetic instruction.
+        s.frame.rflags|=ZF;
+        uint8_t branch[]={0x74,4, p,0x0f,0x58,0xc1, p,0x0f,0x59,0xc2, p,0x0f,0x5c,0xc1};
+        install(branch,sizeof branch);
+        compare_budget(s,3,4); // four instructions in the block, three executed
+        // A NaN at any position must retire exactly the prefix, including
+        // its floating point status, even after a preceding flag change.
+        uint8_t code[2+9*4]={0x31,0xc0};
+        for (unsigned j=0;j<9;j++) {
+            uint8_t op[]={p,0x0f,j&1 ? 0x59 : 0x58,0xc1+(j%7)};
+            memcpy(code+2+j*4,op,4);
+        }
+        install(code,sizeof code);
+        compare(s,10);
+        for (unsigned j=0;j<7;j++) {
+            X86System bad=s;
+            uint64_t nan=single ? 0x7fc12345 : UINT64_C(0x7ff8000000012345);
+            memcpy(bad.xmm[1+j],&nan,single ? 4 : 8);
+            compare_budget(bad,1+j,10);
+        }
+        // Invalid 0/0 in the middle followed by another dependent operation.
+        uint8_t invalid[]={p,0x0f,0x5c,0xc0, p,0x0f,0x5e,0xc0, p,0x0f,0x58,0xc1};
+        install(invalid,sizeof invalid);
+        compare_budget(s,1,3);
+        // An unrelated finite operation cannot mask an earlier NaN.
+        uint8_t split[]={p,0x0f,0x5c,0xc0, p,0x0f,0x5e,0xc0, p,0x0f,0x58,0xd1};
+        install(split,sizeof split);
+        compare_budget(s,1,3);
+        // A change of precision reads the merged XMM, including preserved bits.
+        memcpy(s.xmm[0],&(double){1.25},8);
+        memcpy(s.xmm[1],&(double){0.5},8);
+        RUN(s,3,p,0x0f,0x58,0xc1, p,0x0f,0x59,0xc1,
+                single ? 0xf2 : 0xf3,0x0f,0x58,0xc1);
+        s.code64=false;
+        s.segment[1]=27;
+        RUN(s,3,p,0x0f,0x58,0xc1, p,0x0f,0x59,0xc1, p,0x0f,0x5c,0xd0);
+    }
+}
+
 static void scalar_arithmetic(void)
 {
     setup();
@@ -1815,6 +2013,8 @@ static void scalar_moves_and_time(void)
         install((uint8_t[]){0x0f,0x31,0xeb,0xfc},4);
         compare(s,100);
         for (unsigned j=1;j<32;j++) {
+            RUN(s,1,0x66,0x0f,0xac,0xf8,j);
+            RUN(s,1,0x66,0x0f,0xa4,0x13,j);
             RUN(s,1,0x0f,0xac,0xc8,j);
             RUN(s,1,0x0f,0xa4,0xd1,j);
             RUN(s,1,0x0f,0xac,0x0b,j);
@@ -2573,7 +2773,8 @@ static void hvf_compare(X86DBT *hjit, X86Memory *hm, X86Memory *rm,
     want.fast_x87=true;
     assert(got.frame.rip==want.frame.rip);
     assert(got.frame.rflags==want.frame.rflags);
-    assert(got.ticks==want.ticks);
+    // SMP ticks follow the host clock during each independent run.
+    if (!base.smp) assert(got.ticks==want.ticks);
     assert(got.mxcsr==want.mxcsr);
     assert(got.fsw==want.fsw && got.ftw==want.ftw);
     assert(!memcmp(got.frame.gpr,want.frame.gpr,sizeof got.frame.gpr));
@@ -2664,6 +2865,44 @@ static void hvf_compat32_paths(void)
         hvf_compare(hjit,&hm,&rm,base,30,false);
     }
 
+    // The 32-bit HVF emitter has its own loop back-edge. Exercise both
+    // taken and fall-through edges with live flags across scalar and packed adds.
+    {
+        X86System s=base;
+        s.frame.gpr[0]=0;
+        memcpy(s.xmm[0],(float[]){1,2,3,4},16);
+        memcpy(s.xmm[1],(float[]){2,-3,4,-5},16);
+        const uint8_t code[]={
+            0x40,                       // inc eax
+            0x83,0xf8,0x05,             // cmp eax,5
+            0x0f,0x58,0xc1,             // addps xmm0,xmm1
+            0xf3,0x0f,0x58,0xc8,        // addss xmm1,xmm0
+            0x75,0xf3,                  // jne loop
+            0xcc
+        };
+        memcpy(hram+0x4000,code,sizeof code);
+        x86_dbt_flush(hjit);
+        hvf_compare(hjit,&hm,&rm,s,25,false);
+    }
+
+    // Scaled LEA must read both old inputs and preserve the preceding CMP.
+    {
+        X86System s=base;
+        s.frame.gpr[0]=0xfffffff0u;
+        s.frame.gpr[1]=4;
+        const uint8_t code[]={
+            0x83,0xf9,0x04,          // cmp ecx,4
+            0x8d,0x4c,0x88,0x08,     // lea ecx,[eax+ecx*4+8]
+            0x8d,0x04,0x40,          // lea eax,[eax+eax*2]
+            0x8d,0x50,0xc4,          // lea edx,[eax-60]
+            0x0f,0x94,0xc3,          // sete bl
+            0xcc
+        };
+        memcpy(hram+0x4000,code,sizeof code);
+        x86_dbt_flush(hjit);
+        hvf_compare(hjit,&hm,&rm,s,5,false);
+    }
+
     // Test 2: SSE + fast_x87 (exact + irrational FSQRT verifying MXCSR preservation) + RDTSC fallback
     {
         float fvals[4]={1.5f, 2.25f, -3.5f, 4.0f};
@@ -2690,6 +2929,25 @@ static void hvf_compat32_paths(void)
         memcpy(hram+0x4000,code,sizeof code);
         x86_dbt_flush(hjit);
         hvf_compare(hjit,&hm,&rm,base,14,false);
+    }
+
+    // Packed doubles from both RAM and live XMM registers. The final
+    // divide retries on +0/-0 in lane one, then execution resumes.
+    {
+        const double inputs[]={3.5,2, 4,-1, 5,2, 3,-0.0};
+        memcpy(hram+0x6000,inputs,sizeof inputs);
+        const uint8_t code[]={
+            0x66,0x0f,0x10,0x3b,      // movupd xmm7,[ebx]
+            0x66,0x0f,0x59,0x7b,16,   // mulpd xmm7,[ebx+16]
+            0x66,0x0f,0x10,0x53,32,   // movupd xmm2,[ebx+32]
+            0x66,0x0f,0x58,0xfa,      // addpd xmm7,xmm2
+            0x66,0x0f,0x5e,0x7b,48,   // divpd xmm7,[ebx+48]
+            0x66,0x0f,0x11,0x3f,      // movupd [edi],xmm7
+            0xcc
+        };
+        memcpy(hram+0x4000,code,sizeof code);
+        x86_dbt_flush(hjit);
+        hvf_compare(hjit,&hm,&rm,base,6,false);
     }
 
     // Test 3: Split cross-page read & write + #PF on unmapped page 0xa000 (exact RIP/GPRs/RFLAGS!)
@@ -2750,6 +3008,59 @@ static void hvf_compat32_paths(void)
         hvf_compare(hjit,&hm,&rm,base,2,false);
         hm.cr3=0;
         hvf_compare(hjit,&hm,&rm,base,2,false);
+    }
+
+    // CR3 A uses page 3 as a leaf table. CR3 B maps that physical page
+    // as data. Repeated user stores should eventually run in hardware.
+    {
+        const uint8_t code[]={
+            0x89,0x03, // mov [ebx],eax
+            0x40,      // inc eax
+            0x49,      // dec ecx
+            0x75,0xfa, // jne loop
+            0xcc
+        };
+        X86System s=base;
+        memcpy(hram+0x4000,code,sizeof code);
+        pt_b[6]=0x3067;
+        s.frame.gpr[3]=0x6800;
+        s.frame.gpr[1]=8192;
+        s.frame.gpr[0]=0;
+        hm.cr3=0;
+        x86_dbt_flush(hjit);
+        hvf_compare(hjit,&hm,&rm,s,4,false);
+        hm.cr3=0x10000;
+        uint64_t before=0, after=0;
+        assert(x86_dbt_hvf_stats(hjit,NULL,NULL,NULL,&before,NULL));
+        hvf_compare(hjit,&hm,&rm,s,4*8192,false);
+        assert(x86_dbt_hvf_stats(hjit,NULL,NULL,NULL,&after,NULL));
+        assert(*(uint32_t *)(hram+0x3800)==8191);
+        assert(after>before && after-before<2048);
+        // Change A's translation through B. Returning to A must use
+        // the new mapping, even if the old one was cached before the loop.
+        s.frame.gpr[3]=0x6030;
+        s.frame.gpr[0]=0x9067;
+        s.frame.gpr[1]=1;
+        hvf_compare(hjit,&hm,&rm,s,4,false);
+        assert(pt[6]==0x9067);
+        hm.cr3=0;
+        s.frame.gpr[3]=0x6800;
+        s.frame.gpr[0]=0xabcdef;
+        hvf_compare(hjit,&hm,&rm,s,4,false);
+        assert(*(uint32_t *)(hram+0x9800)==0xabcdef);
+        // In contrast, an alias of the active code page table must
+        // keep intercepting stores even after the cache was rebuilt.
+        pt[6]=0x3067;
+        x86_dbt_flush(hjit);
+        s.frame.gpr[0]=0;
+        s.frame.gpr[1]=2048;
+        assert(x86_dbt_hvf_stats(hjit,NULL,NULL,NULL,&before,NULL));
+        hvf_compare(hjit,&hm,&rm,s,4*2048,false);
+        assert(x86_dbt_hvf_stats(hjit,NULL,NULL,NULL,&after,NULL));
+        assert(after-before>=2048);
+        pt[6]=0x6067;
+        pt_b[6]=0x14067;
+        x86_dbt_flush(hjit);
     }
 
     // Test 6: REP MOVSD + REP STOSD + FISTP qword + mid-REP #PF + return to HVF
@@ -2848,12 +3159,612 @@ static void hvf_compat32_paths(void)
         hvf_compare(hjit,&hm,&rm,base,11,false);
     }
 
+    // Exercise narrow products inside HVF with lazy flags, aliased
+    // operands, and both a byte and a word read through the shadow MMU.
+    {
+        const uint8_t products[]={
+            0x01,0xc9,             // add ecx,ecx
+            0xf6,0xe2,             // mul dl
+            0xf6,0xec,             // imul ah
+            0xf6,0x23,             // mul byte [ebx]
+            0x66,0xf7,0xea,        // imul dx
+            0x66,0xf7,0x23,        // mul word [ebx]
+            0xcc};
+        memcpy(hram+0x4000,products,sizeof products);
+        x86_dbt_flush(hjit);
+        for (unsigned n=1;n<=6;n++) hvf_compare(hjit,&hm,&rm,base,n,false);
+    }
+    // A prefetched neighbor must trap on its first store while clean.
+    // An untouched neighbor must still set A on demand. A missing one
+    // must fault at the exact instruction following the successful ones.
+    {
+        const uint8_t code[]={
+            0x8b,0x03,                     // mov eax,[ebx]
+            0x89,0x83,0,0x10,0,0,        // mov [ebx+4096],eax
+            0x8b,0x8b,0,0x20,0,0,        // mov ecx,[ebx+8192]
+            0x8b,0x93,0,0x30,0,0,0xcc};  // mov edx,[ebx+12288]
+        memcpy(hram+0x4000,code,sizeof code);
+        X86System s=base;
+        s.frame.gpr[3]=0xc000;
+        pt[12]=0x18067; pt[13]=0x1b027; pt[14]=0x1a007; pt[15]=0;
+        memset(hram+0x18000,0x9a,4);
+        x86_dbt_flush(hjit);
+        hvf_compare(hjit,&hm,&rm,s,4,true);
+        assert(pt[13]==0x1b067 && pt[14]==0x1a027);
+    }
+    // The block is longer than the requested slice. A warm dispatch must
+    // retire the exact linear prefix without a round trip per instruction.
+    {
+        memset(hram+0x4000,0x40,24); // INC EAX in compat mode
+        hram[0x4018]=0xcc;
+        x86_dbt_flush(hjit);
+        for (unsigned i=0;i<4;i++) hvf_compare(hjit,&hm,&rm,base,13,false);
+        X86System got=base;
+        got.fast_x87=true;
+        assert(x86_dbt_dispatch(hjit,&hm,&got,13,NULL)==13);
+        assert(got.frame.rip==0x400d && got.ticks==base.ticks+13);
+        assert(got.frame.gpr[0]==(uint32_t)(base.frame.gpr[0]+13));
+    }
+    // Register-resident lazy flags, TRAMP_CF, RO->RW RMW fault ordering,
+    // fast ROL/ROR (const & variable, dead & live flags), CDQ, narrow TEST+JCC,
+    // LDUR/STUR negative offsets & underflow, 4..5 GiB alias, indexed hvf_addr,
+    // STUR-based PUSH/CALL/INDIRECT, and HVF SSE memory-operand math.
+    {
+        // 10a: TRAMP_CF + INC/DEC [mem] on clean (D=0) page + ROL/ROR + CDQ
+        const uint8_t code10[]={
+            0x01,0xd0,             // add eax,edx (sets CF=1)
+            0xff,0x03,             // inc dword [ebx] (RO->RW fault + TRAMP_CF preserves CF=1)
+            0x11,0xc9,             // adc ecx,ecx (consumes preserved CF=1)
+            0xc1,0xc0,0x05,        // rol eax,5 (dead flags)
+            0xc1,0xca,0x0d,        // ror edx,13 (dead flags)
+            0xd3,0xc0,             // rol eax,cl (variable)
+            0xd3,0xca,             // ror edx,cl (variable)
+            0x99,                  // cdq
+            0x29,0xc0,             // sub eax,eax (CF=0)
+            0x01,0xd0,             // add eax,edx (live flags before rol)
+            0xc1,0xc0,0x01,        // rol eax,1 (live flags before memory load)
+            0xff,0x4b,0x04,        // dec dword [ebx+4] (TRAMP_CF preserves CF from rol)
+            0x19,0xf7,             // sbb edi,esi
+            0xcc
+        };
+        memcpy(hram+0x4000,code10,sizeof code10);
+        X86System s=base;
+        s.frame.gpr[0]=0xffffffffu;
+        s.frame.gpr[1]=7;
+        s.frame.gpr[2]=0x80000005u;
+        s.frame.gpr[3]=0xc000;
+        s.frame.gpr[6]=3;
+        s.frame.gpr[7]=10;
+        pt[12]=0x18027; // D=0 clean page -> forces RO->RW fault on inc dword [ebx]
+        *(uint32_t *)(hram+0x18000)=0x7fffffffu;
+        *(uint32_t *)(hram+0x18004)=1;
+        x86_dbt_flush(hjit);
+        for (unsigned n=1;n<=13;n++) {
+            pt[12]=0x18027;
+            *(uint32_t *)(hram+0x18000)=0x7fffffffu;
+            *(uint32_t *)(hram+0x18004)=1;
+            x86_dbt_flush(hjit);
+            hvf_compare(hjit,&hm,&rm,s,n,false);
+        }
+        pt[12]=0x18067;
+
+        // 10b: LDUR/STUR negative frame, indexed [esi+eax*4+0x400], narrow MOV/EXTEND,
+        // narrow TEST+JZ, PUSH/CALL/INDIRECT/LEAVE/RET, and SSE memory-operand math.
+        const uint8_t code11[]={
+            0x8b,0x45,0xf4,                    // mov eax,[ebp-12]
+            0x03,0x84,0x86,0x00,0x04,0x00,0x00,// add eax,[esi+eax*4+0x400]
+            0x8a,0x45,0xf8,                    // mov al,[ebp-8]
+            0x66,0x8b,0x55,0xfa,               // mov dx,[ebp-6]
+            0x0f,0xbe,0x4d,0xf8,               // movsx ecx,byte [ebp-8]
+            0x0f,0xbf,0x7d,0xfa,               // movsx edi,word [ebp-6]
+            0xf6,0xc2,0x0c,                    // test dl,0xc
+            0x74,0x02,                         // jz +2
+            0x01,0xc8,                         // add eax,ecx
+            0xf6,0xc4,0x01,                    // test ah,1
+            0x75,0x02,                         // jnz +2
+            0x31,0xd0,                         // xor eax,edx
+            0xf2,0x0f,0x10,0x45,0xe0,          // movsd xmm0,[ebp-0x20]
+            0xf2,0x0f,0x59,0x45,0xe8,          // mulsd xmm0,[ebp-0x18]
+            0xf2,0x0f,0x58,0x43,0x10,          // addsd xmm0,[ebx+0x10]
+            0xf2,0x0f,0x11,0x45,0xd8,          // movsd [ebp-0x28],xmm0
+            0x0f,0x10,0x4b,0x20,               // movups xmm1,[ebx+0x20]
+            0x0f,0x59,0x4d,0xc0,               // mulps xmm1,[ebp-0x40]
+            0x0f,0x58,0x4b,0x30,               // addps xmm1,[ebx+0x30]
+            0x0f,0x11,0x4d,0xb0,               // movups [ebp-0x50],xmm1
+            0x54,                              // push esp
+            0x5a,                              // pop edx
+            0xff,0x53,0x04,                    // call [ebx+4] -> 0x4060
+            0xcc
+        };
+        const uint8_t callee11[]={
+            0x55,                              // push ebp
+            0x89,0xe5,                         // mov ebp,esp
+            0x53,                              // push ebx
+            0x5b,                              // pop ebx
+            0xc9,                              // leave
+            0xc3                               // ret
+        };
+        memset(hram+0x4000,0xcc,128);
+        memcpy(hram+0x4000,code11,sizeof code11);
+        memcpy(hram+0x4060,callee11,sizeof callee11);
+        X86System s11=base;
+        s11.frame.gpr[4]=0x8800; // ESP (separate stack page from EBP frame data)
+        s11.frame.gpr[5]=0x7800; // EBP
+        s11.frame.gpr[3]=0x6000; // EBX
+        s11.frame.gpr[6]=0x6000; // ESI
+        *(uint32_t *)(hram+0x7800-12)=2;
+        *(uint32_t *)(hram+0x6000+2*4+0x400)=0x12340100u;
+        *(int8_t *)(hram+0x7800-8)=-42;
+        *(int16_t *)(hram+0x7800-6)=-1024;
+        *(uint32_t *)(hram+0x6004)=0x4060u;
+        double d1=1.5, d2=2.25, d3=-0.75;
+        memcpy(hram+0x7800-0x20,&d1,8);
+        memcpy(hram+0x7800-0x18,&d2,8);
+        memcpy(hram+0x6010,&d3,8);
+        float vf1[4]={1.0f,-2.0f,3.5f,4.25f}, vf2[4]={0.5f,1.5f,-1.0f,2.0f}, vf3[4]={0.25f,0.75f,1.25f,-0.5f};
+        memcpy(hram+0x6020,vf1,16);
+        memcpy(hram+0x7800-0x40,vf2,16);
+        memcpy(hram+0x6030,vf3,16);
+        x86_dbt_flush(hjit);
+        hvf_compare(hjit,&hm,&rm,s11,27,false);
+        // Repeat with untaken narrow TEST branches (dl=0x04, ah=0x00 -> 29 steps).
+        *(uint32_t *)(hram+0x6000+2*4+0x400)=0x12340000u;
+        *(int16_t *)(hram+0x7800-6)=0x0004;
+        hvf_compare(hjit,&hm,&rm,s11,29,false);
+
+        // 10c: Negative LDUR underflow (< 0 -> EPD1=1 fault to SW DBT) and
+        // 4..5 GiB 32-bit wraparound alias (0xfffffff8 + 0x10 -> 0x00000008).
+        const uint8_t code12[]={
+            0x8b,0x43,0xe0, // mov eax,[ebx-0x20]
+            0xcc
+        };
+        memcpy(hram+0x4000,code12,sizeof code12);
+        X86System s12=base;
+        s12.frame.gpr[3]=0x10u; // 0x10 - 0x20 wraps to 0xfffffff0 (#PF unmapped)
+        x86_dbt_flush(hjit);
+        hvf_compare(hjit,&hm,&rm,s12,1,true);
+
+        const uint8_t code13[]={
+            0x8b,0x43,0x10, // mov eax,[ebx+0x10] (0xfffffff8 + 0x10 -> 0x00000008 via l1[4] alias)
+            0x89,0x4b,0x14, // mov [ebx+0x14],ecx (0xfffffff8 + 0x14 -> 0x0000000c via l1[4] alias)
+            0xcc
+        };
+        memcpy(hram+0x4000,code13,sizeof code13);
+        pt[0]=0x19067; // map VA 0x00000000..0x00000fff -> PA 0x19000 RW
+        *(uint32_t *)(hram+0x19008)=0xdeadbeefu;
+        *(uint32_t *)(hram+0x1900c)=0;
+        X86System s13=base;
+        s13.frame.gpr[3]=0xfffffff8u;
+        s13.frame.gpr[1]=0x55aa1234u;
+        x86_dbt_flush(hjit);
+        hvf_compare(hjit,&hm,&rm,s13,2,false);
+        assert(*(uint32_t *)(hram+0x1900c)==0x55aa1234u);
+        pt[0]=0;
+        x86_dbt_flush(hjit);
+
+        // 10d: HVF FLDPI / FLDLN2 in-place BRK #2 + comisd + sete/setb + xmm_z64/z32
+        const uint8_t code14[]={
+            0xd9,0xeb,                         // fldpi (in-place BRK #2)
+            0xd9,0xed,                         // fldln2 (in-place BRK #2)
+            0xde,0xc9,                         // fmulp st(1),st(0)
+            0xdd,0x5b,0x40,                    // fstp qword [ebx+0x40]
+            0xf2,0x0f,0x10,0x43,0x40,          // movsd xmm0,[ebx+0x40] (sets xmm_z64)
+            0xf2,0x0f,0x58,0xc0,               // addsd xmm0,xmm0 (uses fmov via xmm_z64)
+            0x66,0x0f,0x57,0xc9,               // xorpd xmm1,xmm1 (sets xmm_z64|xmm_z32)
+            0x66,0x0f,0x2f,0xc1,               // comisd xmm0,xmm1
+            0x0f,0x94,0xc0,                    // sete al (FP_COMPARE+SET flag skip)
+            0x66,0x0f,0x2f,0xc8,               // comisd xmm1,xmm0
+            0x0f,0x92,0xc2,                    // setb dl (FP_COMPARE+SET flag skip)
+            0xf3,0x0f,0x10,0x53,0x20,          // movss xmm2,[ebx+0x20] (sets xmm_z32)
+            0xf3,0x0f,0x59,0xd2,               // mulss xmm2,xmm2 (uses fmov via xmm_z32)
+            0xf2,0x0f,0x58,0xd9,               // addsd xmm3,xmm1 (xmm3 has random upper bits -> must preserve!)
+            0xcc
+        };
+        memcpy(hram+0x4000,code14,sizeof code14);
+        X86System s14=base;
+        s14.frame.gpr[3]=0x6000;
+        uint64_t x3[2]={0x3ff0000000000000ull, 0xdeadbeefcafebabeull};
+        memcpy(s14.xmm[3],x3,16); // non-zero upper 64 bits MUST be preserved!
+        float f_one=3.5f;
+        memcpy(hram+0x6020,&f_one,4);
+        x86_dbt_flush(hjit);
+        hvf_compare(hjit,&hm,&rm,s14,14,false);
+    }
     uint64_t hsteps=0, hentries=0, hfilled=0, hexits=0, hflushes=0;
     assert(x86_dbt_hvf_stats(hjit,&hsteps,&hentries,&hfilled,&hexits,&hflushes));
     printf("PASS HVF compat32 differential suite (steps=%llu entries=%llu filled=%llu abort_exits=%llu)\n",
            (unsigned long long)hsteps,(unsigned long long)hentries,
            (unsigned long long)hfilled,(unsigned long long)hexits);
     assert(hsteps>40 && hentries>0 && hfilled>0 && hexits>0);
+
+    // Run scalar SIMD memory operands with nonzero high lanes, including
+    // unaligned accesses, a page split and a fault that must preserve XMM0.
+    X86SMP smp;
+    const char *use_smp=getenv("PT_XNU_SMP_HVF");
+    if (use_smp && atoi(use_smp)) {
+        assert(x86_smp_init(&smp,2,ram_size));
+        base.smp=&smp;
+    }
+    {
+        const uint8_t code[]={
+            0x39,0xc8,                  // cmp eax,ecx
+            0xf2,0x0f,0x10,0x03,       // movsd xmm0,[ebx]
+            0xf2,0x0f,0x11,0x07,       // movsd [edi],xmm0
+            0xf3,0x0f,0x10,0x4b,8,     // movss xmm1,[ebx+8]
+            0xf3,0x0f,0x11,0x4f,8,     // movss [edi+8],xmm1
+            0x0f,0x92,0xc2,            // setb dl
+            0xf2,0x0f,0x58,0x43,16,    // addsd xmm0,[ebx+16]
+            0xf3,0x0f,0x59,0x4b,24,    // mulss xmm1,[ebx+24]
+            0xf2,0x0f,0x2c,0x43,16,    // cvttsd2si eax,[ebx+16]
+            0xcc};
+        memcpy(hram+0x4000,code,sizeof code);
+        pt[6]=0x6067; pt[7]=0x7067; pt[8]=0x8067; pt[9]=0x9067;
+        memset(base.xmm,0xff,sizeof base.xmm);
+        for (unsigned n=0;n<16;n++) {
+            unsigned src=0x6ff0+n;
+            base.frame.gpr[3]=src;
+            base.frame.gpr[7]=0x8ff0+n;
+            memcpy(hram+src,&(double){-0.0},8);
+            memcpy(hram+src+8,&(float){1.5f},4);
+            memcpy(hram+src+16,&(double){3.0},8);
+            memcpy(hram+src+24,&(float){2.0f},4);
+            x86_dbt_flush(hjit);
+            hvf_compare(hjit,&hm,&rm,base,9,false);
+        }
+        base.frame.gpr[3]=0x9ffc;
+        pt[10]=0;
+        x86_dbt_flush(hjit);
+        hvf_compare(hjit,&hm,&rm,base,9,true);
+    }
+    x86_dbt_destroy(hjit);
+    if (base.smp) x86_smp_destroy(&smp);
+    munmap(hram,ram_size);
+    munmap(rram,ram_size);
+}
+
+static void hvf_user64_paths(void)
+{
+    size_t ram_size=256*4096;
+    uint8_t *hram=mmap(NULL,ram_size,PROT_READ|PROT_WRITE,MAP_ANON|MAP_PRIVATE,-1,0);
+    uint8_t *rram=mmap(NULL,ram_size,PROT_READ|PROT_WRITE,MAP_ANON|MAP_PRIVATE,-1,0);
+    assert(hram!=MAP_FAILED && rram!=MAP_FAILED);
+    X86Memory hm={.ram=hram,.size=ram_size,.cr3=0};
+    X86Memory rm={.ram=rram,.size=ram_size,.cr3=0};
+    // 4-level x86-64 page tables spanning realistic macOS 64-bit user addresses:
+    //   code  = 0x0000000100004000 (PML4[0], PDPT[4], PD[0], PT[4..5] -> PA 0x10000..0x11000)
+    //   data  = 0x00007fff80006000 (PML4[255], PDPT[510], PD[0], PT[6..7] -> PA 0x12000..0x13000)
+    //   stack = 0x00007fff5fbff000 (PML4[255], PDPT[509], PD[477], PT[511] -> PA 0x14000)
+    uint64_t *pml4=(uint64_t *)(hram+0x0000);
+    uint64_t *pdpt_lo=(uint64_t *)(hram+0x1000);
+    uint64_t *pd_code=(uint64_t *)(hram+0x2000);
+    uint64_t *pt_code=(uint64_t *)(hram+0x3000);
+    uint64_t *pdpt_hi=(uint64_t *)(hram+0x4000);
+    uint64_t *pd_data=(uint64_t *)(hram+0x5000);
+    uint64_t *pt_data=(uint64_t *)(hram+0x6000);
+    uint64_t *pd_stk=(uint64_t *)(hram+0x7000);
+    uint64_t *pt_stk=(uint64_t *)(hram+0x8000);
+    pml4[0]=0x1007;   pdpt_lo[4]=0x2007;   pd_code[0]=0x3007;
+    pt_code[4]=0x10067; pt_code[5]=0x11067;
+    pml4[255]=0x4007; pdpt_hi[510]=0x5007; pd_data[0]=0x6007;
+    pt_data[6]=0x12007; // clean A=0,D=0 -> demand paging + RO->RW upgrade
+    pt_data[7]=0x13067; // gs_base TLS page
+    pdpt_hi[509]=0x7007; pd_stk[253]=0x8007;
+    pt_stk[511]=0x14067;
+
+    X86DBT *hjit=x86_dbt_create();
+    assert(hjit);
+    x86_dbt_set_coherent(hjit,true);
+
+    const uint64_t CODE_VA=UINT64_C(0x0000000100004000);
+    const uint64_t DATA_VA=UINT64_C(0x00007fff80006000);
+    const uint64_t TLS_VA =UINT64_C(0x00007fff80007000);
+    const uint64_t STK_VA =UINT64_C(0x00007fff5fbff800);
+
+    X86System base=cpu();
+    base.code64=true;
+    base.segment[1]=0x2b; // ring 3 64-bit CS
+    base.segment[2]=0x23;
+    base.mxcsr=0x1f80;
+    base.fpu_initialized=true;
+    base.fcw=0x037f;
+    base.gs_base=TLS_VA;
+    base.frame.rip=CODE_VA;
+    base.frame.gpr[4]=STK_VA;  // RSP
+    base.frame.gpr[5]=STK_VA;  // RBP
+    base.frame.gpr[3]=DATA_VA; // RBX
+    base.frame.gpr[7]=DATA_VA+0x80; // RDI
+
+    // Test 1: High 47-bit user VAs, R8..R15, XMM8..XMM15, 64-bit CALL/RET/LEAVE/PUSH/POP/MOVSXD,
+    // RIP-relative load/store, gs: 64-bit load, 64-bit mem ALU/CMP/RMW/IMUL/CMOV, comisd+sete/cmovb, RO->RW upgrade
+    {
+        uint64_t init_q[8]={0x1122334455667788ull, 0x00000000fffffff0ull, CODE_VA+0x60, 0x100, 7, 13, 0, 0};
+        memcpy(hram+0x12000,init_q,sizeof init_q);
+        double dvals[4]={3.5, -2.25, 10.0, 4.0};
+        memcpy(hram+0x12080,dvals,sizeof dvals);
+        uint64_t tls_val=0xcafebabedeadbeefull;
+        memcpy(hram+0x13010,&tls_val,8);
+        uint64_t rip_val=0x0102030405060708ull;
+        memcpy(hram+0x10100,&rip_val,8);
+        uint8_t code[0x90];
+        memset(code,0x90,sizeof code);
+        const uint8_t part1[]={
+            0x4c,0x8b,0x03,                    // mov r8,[rbx] (clean page -> RO)
+            0x4c,0x63,0x4b,0x08,               // movsxd r9,dword [rbx+8] (sign-extends 0xfffffff0 -> -16)
+            0x49,0x01,0xc8,                    // add r8,rcx
+            0x4c,0x89,0x43,0x30,               // mov [rbx+0x30],r8 (RO->RW upgrade!)
+            0x41,0x50,                         // push r8
+            0x41,0x5a,                         // pop r10
+            0xff,0x73,0x18,                    // push qword [rbx+0x18] (PUSH_MEMORY 64-bit)
+            0x58,                              // pop rax
+            0x48,0x03,0x43,0x20,               // add rax,[rbx+0x20]
+            0x48,0x01,0x43,0x28,               // add [rbx+0x28],rax (64-bit RMW)
+            0x48,0x0f,0xaf,0x43,0x20,          // imul rax,[rbx+0x20]
+            0x65,0x48,0x8b,0x14,0x25,0x10,0x00,0x00,0x00, // mov rdx,gs:[0x10] (64-bit gs_base)
+            0x48,0x8b,0x35,0xc7,0x00,0x00,0x00,// mov rsi,[rip+0xc7] (-> CODE_VA+0x100)
+            0xf2,0x44,0x0f,0x10,0x07,          // movsd xmm8,[rdi] (3.5)
+            0xf2,0x44,0x0f,0x10,0x4f,0x08,     // movsd xmm9,[rdi+8] (-2.25)
+            0xf2,0x45,0x0f,0x58,0xc1,          // addsd xmm8,xmm9 (1.25)
+            0xf2,0x44,0x0f,0x11,0x47,0x20,     // movsd [rdi+0x20],xmm8
+            0x66,0x45,0x0f,0x2f,0xc1,          // comisd xmm8,xmm9
+            0x0f,0x94,0xc1,                    // sete cl
+            0x48,0x0f,0x47,0x43,0x18,          // cmova rax,[rbx+0x18]
+            0xff,0x53,0x10,                    // call qword [rbx+0x10] (-> CODE_VA+0x60)
+            0xcc
+        };
+        // Fix exact RIP-relative displacement for `mov rsi,[rip+disp]` at offset 44 (len 7 -> next=51, target=0x100)
+        memcpy(code,part1,sizeof part1);
+        int32_t rip_disp=0x100-51;
+        memcpy(code+44+3,&rip_disp,4);
+        const uint8_t callee[]={
+            0x55,                              // push rbp
+            0x48,0x89,0xe5,                    // mov rbp,rsp
+            0x48,0x83,0xc0,0x05,               // add rax,5
+            0xc9,                              // leave
+            0xc3                               // ret
+        };
+        memcpy(code+0x60,callee,sizeof callee);
+        memcpy(hram+0x10000,code,sizeof code);
+        X86System s1=base;
+        s1.frame.gpr[1]=42;
+        uint64_t x12[2]={0x3ff8000000000000ull, 0x1122334455667788ull};
+        memcpy(s1.xmm[12],x12,16); // verify XMM12 preserved across HVF entry/exit!
+        hvf_compare(hjit,&hm,&rm,s1,26,false);
+    }
+
+    // Test 2: Security guard — attempting to read HVF_ENG_VA (bit 63 == 1) must trap cleanly (#GP),
+    // never touching TTBR1_EL1 engine memory!
+    {
+        const uint8_t code[]={
+            0x48,0x83,0xc0,0x01,               // add rax,1
+            0x48,0x8b,0x07,                    // mov rax,[rdi] (rdi = 0xfffffff200000000 -> #GP!)
+            0xcc
+        };
+        memcpy(hram+0x10000,code,sizeof code);
+        X86System s2=base;
+        s2.frame.gpr[0]=10;
+        s2.frame.gpr[7]=UINT64_C(0xfffffff200000000);
+        x86_dbt_flush(hjit);
+        X86System got=s2, want=s2;
+        memcpy(rram,hram,ram_size);
+        unsigned n=x86_dbt_dispatch(hjit,&hm,&got,2,NULL);
+        assert(n==1 && got.frame.rip==CODE_VA+4 && got.frame.gpr[0]==11);
+        assert(x86_dbt_dispatch(hjit,&hm,&got,1,NULL)==0);
+        X86Step gst=x86_system_step(&hm,&got);
+        assert(x86_system_step(&rm,&want).status==STEP_OK);
+        X86Step wst=x86_system_step(&rm,&want);
+        assert(gst.status!=STEP_OK && gst.status==wst.status && gst.error==wst.error);
+        assert(got.frame.rip==want.frame.rip && got.frame.rflags==want.frame.rflags);
+        assert(!memcmp(got.frame.gpr,want.frame.gpr,sizeof got.frame.gpr));
+        cases++;
+    }
+
+    // Test 3: Non-canonical 64-bit RET target must trap before mutating RSP, and CLI must trap #GP
+    {
+        uint64_t bad_ret=UINT64_C(0x0000800000000000);
+        memcpy(hram+0x14800,&bad_ret,8);
+        const uint8_t code[]={
+            0x48,0x83,0xc0,0x03,               // add rax,3
+            0xc3                               // ret -> non-canonical #GP before RSP+=8!
+        };
+        memcpy(hram+0x10000,code,sizeof code);
+        X86System s3=base;
+        s3.frame.gpr[0]=5;
+        x86_dbt_flush(hjit);
+        X86System got=s3, want=s3;
+        memcpy(rram,hram,ram_size);
+        unsigned n=x86_dbt_dispatch(hjit,&hm,&got,2,NULL);
+        assert(n==1 && got.frame.rip==CODE_VA+4 && got.frame.gpr[0]==8 && got.frame.gpr[4]==STK_VA);
+        assert(x86_dbt_dispatch(hjit,&hm,&got,1,NULL)==0);
+        X86Step gst=x86_system_step(&hm,&got);
+        assert(x86_system_step(&rm,&want).status==STEP_OK);
+        X86Step wst=x86_system_step(&rm,&want);
+        assert(gst.status!=STEP_OK && gst.status==wst.status && got.frame.gpr[4]==want.frame.gpr[4]);
+        cases++;
+
+        const uint8_t code_cli[]={ 0x48,0x83,0xc0,0x01, 0xfa, 0xcc }; // add rax,1; cli
+        memcpy(hram+0x10000,code_cli,sizeof code_cli);
+        x86_dbt_flush(hjit);
+        got=s3; want=s3;
+        memcpy(rram,hram,ram_size);
+        n=x86_dbt_dispatch(hjit,&hm,&got,2,NULL);
+        assert(n==1 && got.frame.rip==CODE_VA+4 && got.frame.gpr[0]==6);
+        assert(x86_dbt_dispatch(hjit,&hm,&got,1,NULL)==0);
+        gst=x86_system_step(&hm,&got);
+        assert(x86_system_step(&rm,&want).status==STEP_OK);
+        wst=x86_system_step(&rm,&want);
+        assert(gst.status!=STEP_OK && gst.status==wst.status);
+        cases++;
+    }
+
+    // Test 4: Mid-block Data Abort on unmapped high VA must preserve R8..R15, XMM8..XMM15, and lazy flags
+    {
+        const uint8_t code[]={
+            0x49,0x83,0xc0,0x07,               // add r8,7 (lazy flags!)
+            0xf2,0x45,0x0f,0x58,0xe5,          // addsd xmm12,xmm13
+            0x48,0x8b,0x06,                    // mov rax,[rsi] (unmapped high VA -> Data Abort!)
+            0xcc
+        };
+        memcpy(hram+0x10000,code,sizeof code);
+        X86System s4=base;
+        s4.frame.gpr[8]=100;
+        s4.frame.gpr[6]=DATA_VA+0x3000; // unmapped!
+        double d1=1.5, d2=2.25;
+        memcpy(s4.xmm[12],&d1,8);
+        memcpy(s4.xmm[13],&d2,8);
+        x86_dbt_flush(hjit);
+        hvf_compare(hjit,&hm,&rm,s4,3,true);
+    }
+
+    // Test 5: 64-bit HVF inline DIV/IDIV (64/64 fast path + 128-bit fallback) and 64-bit REP STOSQ/MOVSQ/CMPSQ
+    {
+        const uint8_t code[]={
+            0x49,0xf7,0xf0,                    // div r8 (unsigned 64/64: RDX=0)
+            0x48,0x99,                         // cqo
+            0x49,0xf7,0xf9,                    // idiv r9 (signed 64/64 negative dividend)
+            0x48,0xf7,0x73,0x20,               // div qword [rbx+0x20] (128-bit RDX!=0 -> fallback!)
+            0xf3,0x48,0xab,                    // rep stosq (fill 4 qwords at [rdi])
+            0xf3,0x48,0xa5,                    // rep movsq (copy 4 qwords [rsi]->[rdi])
+            0xf3,0x48,0xa7,                    // repe cmpsq (compare 4 qwords, match then diff)
+            0xcc
+        };
+        memcpy(hram+0x10000,code,sizeof code);
+        uint64_t div_m=1000000007ull;
+        memcpy(hram+0x12020,&div_m,8);
+        uint64_t src_q[4]={0x1111, 0x2222, 0x3333, 0x4444};
+        memcpy(hram+0x12100,src_q,sizeof src_q);
+        X86System s5=base;
+        s5.frame.gpr[0]=UINT64_C(0x123456789abcdef0); // RAX
+        s5.frame.gpr[2]=0;                            // RDX=0
+        s5.frame.gpr[8]=97;                           // R8
+        s5.frame.gpr[9]=(uint64_t)(int64_t)-13;       // R9
+        s5.frame.gpr[1]=4;                            // RCX=4
+        s5.frame.gpr[6]=DATA_VA+0x100;                // RSI
+        s5.frame.gpr[7]=DATA_VA+0x180;                // RDI
+        x86_dbt_flush(hjit);
+        // Step through DIV, CQO, IDIV, then set RDX=1 to test 128-bit fallback, then REP STOSQ/MOVSQ/CMPSQ
+        hvf_compare(hjit,&hm,&rm,s5,3,false);
+        X86System s5b=base;
+        s5b.frame.rip=CODE_VA+8; // div qword [rbx+0x20]
+        s5b.frame.gpr[0]=0x1000; s5b.frame.gpr[2]=5; // RDX=5 (128-bit!)
+        hvf_compare(hjit,&hm,&rm,s5b,1,false);
+        X86System s5c=base;
+        s5c.frame.rip=CODE_VA+12; // rep stosq
+        s5c.frame.gpr[0]=0x55aa55aa55aa55aaull;
+        s5c.frame.gpr[1]=4;
+        s5c.frame.gpr[7]=DATA_VA+0x200;
+        hvf_compare(hjit,&hm,&rm,s5c,4,false);
+        X86System s5d=base;
+        s5d.frame.rip=CODE_VA+15; // rep movsq
+        s5d.frame.gpr[1]=4;
+        s5d.frame.gpr[6]=DATA_VA+0x100;
+        s5d.frame.gpr[7]=DATA_VA+0x280;
+        hvf_compare(hjit,&hm,&rm,s5d,4,false);
+        X86System s5e=base;
+        s5e.frame.rip=CODE_VA+18; // repe cmpsq
+        s5e.frame.gpr[1]=4;
+        s5e.frame.gpr[6]=DATA_VA+0x100;
+        s5e.frame.gpr[7]=DATA_VA+0x280;
+        hvf_compare(hjit,&hm,&rm,s5e,4,false);
+    }
+    // Test 6: inline 80-bit FLD/FSTP/FLD st(i)/FSTP st(i)/FCHS/FABS, FLDL2T..FLDLN2, FRNDINT, FSCALE, FYL2X on 80-bit
+    {
+        // Four 80-bit test values:
+        // [0x300]: 1.0 + 2^-63 (mant=0x8000000000000001, exp=0x3fff -> rounds down to 1.0)
+        // [0x310]: tie-to-even (mant=0x8000000000000400, exp=0x3fff -> rounds to even 1.0)
+        // [0x320]: tie-to-odd  (mant=0x8000000000000c00, exp=0x3fff -> rounds up to 1.0 + 2^-51)
+        // [0x330]: mantissa carry-out (mant=0xffffffffffffffff, exp=0x3fff -> rounds to 2.0)
+        uint8_t t0[10]={0x01,0,0,0,0,0,0,0x80,0xff,0x3f};
+        uint8_t t1[10]={0x00,0x04,0,0,0,0,0,0x80,0xff,0x3f};
+        uint8_t t2[10]={0x00,0x0c,0,0,0,0,0,0x80,0xff,0x3f};
+        uint8_t t3[10]={0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x3f};
+        double d_two=2.0, d_frac=2.5;
+        memcpy(hram+0x12300,t0,10);
+        memcpy(hram+0x12310,t1,10);
+        memcpy(hram+0x12320,t2,10);
+        memcpy(hram+0x12330,t3,10);
+        memcpy(hram+0x12340,&d_two,8);
+        memcpy(hram+0x12348,&d_frac,8);
+        uint8_t code[]={
+            0xdb,0xab,0x00,0x03,0x00,0x00, // fld tbyte [rbx+0x300]
+            0xd9,0xc0,                     // fld st(0) (80-bit dup!)
+            0xd9,0xe0,                     // fchs (80-bit)
+            0xd9,0xe1,                     // fabs (80-bit)
+            0xdb,0xbb,0x60,0x03,0x00,0x00, // fstp tbyte [rbx+0x360] (exact 80-bit!)
+            0xdd,0x9b,0x70,0x03,0x00,0x00, // fstp qword [rbx+0x370] (80-bit -> fp64)
+            0xdb,0xab,0x10,0x03,0x00,0x00, // fld tbyte [rbx+0x310] (tie-to-even)
+            0xdd,0x9b,0x78,0x03,0x00,0x00, // fstp qword [rbx+0x378]
+            0xdb,0xab,0x20,0x03,0x00,0x00, // fld tbyte [rbx+0x320] (tie-to-odd)
+            0xdd,0x9b,0x80,0x03,0x00,0x00, // fstp qword [rbx+0x380]
+            0xdb,0xab,0x30,0x03,0x00,0x00, // fld tbyte [rbx+0x330] (carry-out -> 2.0)
+            0xdd,0x9b,0x88,0x03,0x00,0x00, // fstp qword [rbx+0x388]
+            0xd9,0xeb,                     // fldpi (inline 80-bit)
+            0xd9,0xc0,                     // fld st(0)
+            0xdd,0xd9,                     // fstp st(1) (80-bit!)
+            0xdd,0x9b,0x90,0x03,0x00,0x00, // fstp qword [rbx+0x390]
+            0xd9,0xed,                     // fldln2 (80-bit)
+            0xdd,0x83,0x40,0x03,0x00,0x00, // fld qword [rbx+0x340] (2.0)
+            0xd9,0xf1,                     // fyl2x (ln2 * log2(2.0) = ln2)
+            0xdd,0x9b,0x98,0x03,0x00,0x00, // fstp qword [rbx+0x398]
+            0xdd,0x83,0x48,0x03,0x00,0x00, // fld qword [rbx+0x348] (2.5)
+            0xd9,0xfc,                     // frndint (2.0)
+            0xd9,0xe8,                     // fld1
+            0xd9,0xfd,                     // fscale (1.0 * 2^2 = 4.0)
+            0xdd,0x9b,0xa0,0x03,0x00,0x00, // fstp qword [rbx+0x3a0]
+            0xdd,0xd8,                     // fstp st(0)
+            0xcc                           // sentinel so block ends at 26 insns
+        };
+        memcpy(hram+0x10000,code,sizeof code);
+        X86System s6=base;
+        s6.fpu_initialized=true;
+        s6.fcw=0x037f;
+        x86_dbt_flush(hjit);
+        hvf_compare(hjit,&hm,&rm,s6,26,false);
+        assert(!memcmp(hram+0x12300,hram+0x12360,10)); // bit-exact 80-bit preserved!
+    }
+    // Test 6b: TRAMP_X87_LD80 inline 80-bit -> FP64 arithmetic & FISTTP/FISTP + overflow fallback
+    {
+        // [0x3b0]: 3.5   (mant=0xe000000000000000, exp=0x4000)
+        // [0x3c0]: -1.25 (mant=0xa000000000000000, exp=0xbfff)
+        // [0x3d0]: 2^1100 (exp=0x444b, overflows double -> TRAMP_X87_LD80 returns 0 -> fallback!)
+        uint8_t v3_5[10] ={0,0,0,0,0,0,0,0xe0,0x00,0x40};
+        uint8_t vm125[10]={0,0,0,0,0,0,0,0xa0,0xff,0xbf};
+        uint8_t vhuge[10]={0,0,0,0,0,0,0,0x80,0x4b,0x44};
+        memcpy(hram+0x123b0,v3_5,10);
+        memcpy(hram+0x123c0,vm125,10);
+        memcpy(hram+0x123d0,vhuge,10);
+        uint8_t code[]={
+            0xdb,0xab,0xb0,0x03,0x00,0x00, // fld tbyte [rbx+0x3b0] (3.5, 80-bit!)
+            0xdb,0xab,0xc0,0x03,0x00,0x00, // fld tbyte [rbx+0x3c0] (-1.25, 80-bit!)
+            0xde,0xc1,                     // faddp st(1),st(0) (2.25 via TRAMP_X87_LD80!)
+            0xdb,0xab,0xb0,0x03,0x00,0x00, // fld tbyte [rbx+0x3b0] (3.5, 80-bit!)
+            0xd8,0xc9,                     // fmul st(0),st(1)  (7.875)
+            0xde,0xe1,                     // fsubrp st(1),st(0) (5.625)
+            0xdb,0x8b,0xe0,0x03,0x00,0x00, // fisttp dword [rbx+0x3e0] (5)
+            0xdb,0xab,0xb0,0x03,0x00,0x00, // fld tbyte [rbx+0x3b0] (3.5, 80-bit!)
+            0xdb,0x9b,0xe4,0x03,0x00,0x00, // fistp dword [rbx+0x3e4] (4, tie-to-even)
+            0xdb,0xab,0xd0,0x03,0x00,0x00, // fld tbyte [rbx+0x3d0] (2^1100 -> overflow fallback!)
+            0xd9,0xe8,                     // fld1
+            0xde,0xc1,                     // faddp st(1),st(0) (fallback preserves 80-bit 2^1100!)
+            0xdb,0xbb,0xf0,0x03,0x00,0x00, // fstp tbyte [rbx+0x3f0]
+            0xcc
+        };
+        memcpy(hram+0x10000,code,sizeof code);
+        X86System s6b=base;
+        s6b.fpu_initialized=true;
+        s6b.fcw=0x037f;
+        x86_dbt_flush(hjit);
+        hvf_compare(hjit,&hm,&rm,s6b,13,false);
+        assert(*(int32_t *)(hram+0x123e0)==5);
+        assert(*(int32_t *)(hram+0x123e4)==4);
+        assert(!memcmp(hram+0x123d0,hram+0x123f0,10));
+    }
+
+    uint64_t hsteps=0, hentries=0, hfilled=0, hexits=0, hflushes=0;
+    assert(x86_dbt_hvf_stats(hjit,&hsteps,&hentries,&hfilled,&hexits,&hflushes));
+    printf("PASS HVF user64 differential suite (steps=%llu entries=%llu filled=%llu abort_exits=%llu)\n",
+           (unsigned long long)hsteps,(unsigned long long)hentries,
+           (unsigned long long)hfilled,(unsigned long long)hexits);
+    assert(hsteps>=80 && hentries>0 && hfilled>0 && hexits>0);
 
     x86_dbt_destroy(hjit);
     munmap(hram,ram_size);
@@ -2900,6 +3811,180 @@ static X86System step_user(bool wide)
     s.fcw=0x37f;
     s.fpu_initialized=true;
     return s;
+}
+
+static void integer_memory_runs(void)
+{
+    // R13+R10*2 points at the input. Exercise resident and spilled targets,
+    // both kinds of extension, mixed SSE/integer moves and immediate stores.
+    uint8_t code[]={
+        0x47,0x8b,0x5c,0x55,0x28,        // mov r11d,[input+40]
+        0x47,0x8b,0x4c,0x55,0x2c,        // mov r9d,[input+44]
+        0x43,0x8b,0x74,0x55,0x30,        // mov esi,[input+48]
+        0x4f,0x63,0x64,0x55,0x34,        // movsxd r12,[input+52]
+        0x47,0x0f,0xbf,0x74,0x55,0x38,   // movsx r14d,word [input+56]
+        0x43,0x0f,0xb6,0x44,0x55,0x3a,   // movzx eax,byte [input+58]
+        0xf2,0x43,0x0f,0x10,0x4c,0x55,0x40, // movsd xmm1,[input+64]
+        0x44,0x89,0x1f, 0x44,0x89,0x4f,4, 0x89,0x77,8,
+        0x4c,0x89,0x67,16, 0x66,0x44,0x89,0x77,24, 0x88,0x47,26,
+        0xc6,0x47,27,0, 0xc7,0x47,28,1,2,3,4,
+        0xf2,0x0f,0x11,0x4f,32,
+        0xeb,0};
+    code[sizeof code-1]=(uint8_t)(0-sizeof code);
+    const unsigned offsets[]={0,1,0xfe8,0xffc};
+    for (unsigned shared=0;shared<2;shared++)
+    for (unsigned n=0;n<sizeof offsets/sizeof *offsets;n++) {
+        setup();
+        install(code,sizeof code);
+        pages[3][7]=0xb067;
+        pages[3][9]=0xc067;
+        for (unsigned k=0;k<512;k++) pages[6][k]=pages[11][k]=random64()|0x8080808080808080ull;
+        X86SMP smp;
+        assert(x86_smp_init(&smp,2,sizeof pages));
+        X86DBT *j=x86_dbt_create();
+        assert(j);
+        x86_dbt_set_coherent(j,true);
+        X86System got=step_user(true);
+        got.frame.gpr[13]=0x6000+offsets[n]-48;
+        got.frame.gpr[10]=4;
+        got.frame.gpr[7]=0x8000+offsets[n];
+        got.frame.gpr[9]=got.frame.gpr[11]=got.frame.gpr[14]=UINT64_MAX;
+        X86System want=got;
+        if (shared) got.smp=&smp;
+        memcpy(mirror,pages,sizeof pages);
+        step_run(j,&mem,&got,17*8);
+        step_reference(&want,17*8);
+        assert(got.frame.rip==0x4000 && got.frame.rip==want.frame.rip);
+        // SMP samples elapsed host time. Only single-core ticks count instructions.
+        if (!shared) assert(got.ticks==want.ticks);
+        if (!offsets[n]) assert(x86_dbt_stats(j).instructions>=17);
+        assert(got.frame.rflags==want.frame.rflags);
+        assert(!memcmp(got.frame.gpr,want.frame.gpr,sizeof got.frame.gpr));
+        assert(!memcmp(got.xmm,want.xmm,sizeof got.xmm));
+        assert(!memcmp(mirror,pages,sizeof pages));
+        cases++;
+        x86_dbt_destroy(j);
+        x86_smp_destroy(&smp);
+    }
+
+    // A fault on the third access must leave the first two committed.
+    // Retry from the third guest instruction, including on a warm TLB.
+    for (unsigned store=0;store<2;store++) {
+        setup();
+        uint8_t op=store ? 0x89 : 0x8b;
+        const uint8_t triplet[]={0x45,op,0x5d,0x28, 0x45,op,0x4d,0x2c, 0x41,op,0x75,0x30};
+        install(triplet,sizeof triplet);
+        pages[3][7]=store ? 0x7065 : 0;
+        pages[6][511]=random64();
+        X86SMP smp;
+        assert(x86_smp_init(&smp,2,sizeof pages));
+        X86DBT *j=x86_dbt_create();
+        assert(j);
+        for (unsigned repeat=0;repeat<3;repeat++) {
+            X86System got=step_user(true);
+            got.frame.gpr[13]=0x7000-0x30;
+            X86System want=got;
+            got.smp=&smp;
+            memcpy(mirror,pages,sizeof pages);
+            step_reference(&want,2);
+            unsigned ran=0;
+            for (unsigned heat=0;heat<3 && !ran;heat++) ran=x86_dbt_run(j,&mem,&got,3,NULL);
+            assert(ran==2 && got.frame.rip==0x4008);
+            assert(!memcmp(got.frame.gpr,want.frame.gpr,sizeof got.frame.gpr));
+            assert(!memcmp(mirror,pages,sizeof pages));
+            cases++;
+        }
+        x86_dbt_destroy(j);
+        x86_smp_destroy(&smp);
+    }
+}
+
+static void ordered_mixed_access(void)
+{
+    // Alternate aligned and unaligned accesses, including at the edge of
+    // a non-contiguous page. Carry must survive every load and store.
+    uint8_t code[]={
+        0x39,0xc8,                      // cmp eax,ecx
+        0x66,0x8b,0x03, 0x66,0x89,0x07, // word
+        0x8b,0x53,2, 0x89,0x57,2,       // dword
+        0x48,0x8b,0x73,6, 0x48,0x89,0x77,6, // qword
+        0x0f,0x10,0x43,14, 0x0f,0x11,0x47,14, // movups
+        0x0f,0x92,0xc1,                 // setb cl
+        0xeb,0};
+    code[sizeof code-1]=(uint8_t)(0-sizeof code);
+    X86SMP smp;
+    assert(x86_smp_init(&smp,2,sizeof pages));
+    X86DBT *j=x86_dbt_create();
+    assert(j);
+    x86_dbt_set_coherent(j,true);
+    for (unsigned n=0;n<64;n++) {
+        setup();
+        install(code,sizeof code);
+        pages[3][7]=0xb067;
+        pages[3][9]=0xc067;
+        for (unsigned t=0;t<512;t++) pages[6][t]=random64(),pages[11][t]=random64();
+        X86System got=step_user(true);
+        got.frame.gpr[3]=0x6000+(n<32 ? n : 4096-64+n);
+        got.frame.gpr[7]=0x8000+(4095-n);
+        X86System want=got;
+        got.smp=&smp;
+        memcpy(mirror,pages,sizeof pages);
+        step_run(j,&mem,&got,11*4);
+        step_reference(&want,11*4);
+        assert(got.frame.rip==0x4000 && got.frame.rip==want.frame.rip);
+        assert(got.frame.rflags==want.frame.rflags);
+        assert(!memcmp(got.frame.gpr,want.frame.gpr,sizeof got.frame.gpr));
+        assert(!memcmp(got.xmm,want.xmm,sizeof got.xmm));
+        assert(!memcmp(mirror,pages,sizeof pages));
+        cases++;
+    }
+    x86_dbt_destroy(j);
+    x86_smp_destroy(&smp);
+}
+
+static void ordered_scalar_runs(void)
+{
+    // MOVSD / MOVSS through an extended base. Include descending offsets,
+    // misalignment and a run spanning non-contiguous guest pages.
+    const uint8_t code[]={
+        0xf2,0x41,0x0f,0x10,0x48,8,    // movsd xmm1,[r8+8]
+        0xf3,0x41,0x0f,0x10,0x00,      // movss xmm0,[r8]
+        0xf2,0x41,0x0f,0x10,0x50,16,   // movsd xmm2,[r8+16]
+        0xf3,0x0f,0x11,0x07,           // movss [rdi],xmm0
+        0xf2,0x0f,0x11,0x4f,8,         // movsd [rdi+8],xmm1
+        0xf2,0x0f,0x11,0x57,16,        // movsd [rdi+16],xmm2
+        0xeb,0xdf};                     // jmp start
+    const unsigned offsets[]={0,1,0xff0,0xffc};
+    for (unsigned n=0;n<sizeof offsets/sizeof *offsets;n++) {
+        setup();
+        install(code,sizeof code);
+        pages[3][7]=0xb067;
+        pages[3][9]=0xc067;
+        for (unsigned j=0;j<512;j++) {
+            pages[6][j]=random64();
+            pages[11][j]=random64();
+        }
+        X86SMP smp;
+        assert(x86_smp_init(&smp,2,sizeof pages));
+        X86DBT *j=x86_dbt_create();
+        assert(j);
+        x86_dbt_set_coherent(j,true);
+        X86System got=step_user(true);
+        got.frame.gpr[8]=0x6000+offsets[n];
+        got.frame.gpr[7]=0x8000+offsets[n];
+        X86System want=got;
+        got.smp=&smp;
+        memcpy(mirror,pages,sizeof pages);
+        step_run(j,&mem,&got,7*8);
+        step_reference(&want,7*8);
+        assert(got.frame.rip==0x4000 && got.frame.rip==want.frame.rip);
+        assert(got.frame.rflags==want.frame.rflags);
+        assert(!memcmp(got.xmm,want.xmm,sizeof got.xmm));
+        assert(!memcmp(mirror,pages,sizeof pages));
+        cases++;
+        x86_dbt_destroy(j);
+        x86_smp_destroy(&smp);
+    }
 }
 
 // MOV dword [target],imm32 at `at`: absolute in 32-bit code, RIP-relative in 64-bit.
@@ -3508,6 +4593,7 @@ int main(void)
     x86_dbt_destroy(jit);
     return 0;
 #endif
+    high_register_runs();
     arithmetic();
     memory();
     vectors();
@@ -3553,6 +4639,8 @@ int main(void)
     variable_shifts();
     float_conversions();
     packed_math();
+    fp_branch_flags();
+    packed_retries();
     narrow_and_flags();
     integer_vectors();
     division_other_widths();
@@ -3562,6 +4650,7 @@ int main(void)
     scalar_arithmetic();
     address_widths();
     indexed_transfers();
+    scalar_chains();
     setup();
     // Permanent trace point outside the first pair of instructions.
     x86_dbt_destroy(jit);
@@ -3585,7 +4674,11 @@ int main(void)
     x86_dbt_destroy(jit);
 #ifdef PT_X86_HVF
     hvf_compat32_paths();
+    hvf_user64_paths();
 #endif
+    ordered_scalar_runs();
+    ordered_mixed_access();
+    integer_memory_runs();
     smp_dual_vcpu_paths();
     precise_step_paths();
     printf("PASS %u ARM64 differential cases and dispatch guards\n",cases);

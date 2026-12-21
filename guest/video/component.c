@@ -73,6 +73,12 @@ static void touch(volatile char *p, uint32_t n, int writing) {
             p[i] = c;
     }
 }
+#ifdef __i386__
+static int host_answers(void) {
+    uint32_t r[3] = {0};
+    return ptagent_call(PTA_VIDEO_PROBE,0,0,0,0,r)==PTA_OK && r[0]==PTV_VERSION && r[1];
+}
+#else
 /* Does the host answer the video calls? On a machine that does not know the instruction this is SIGILL. */
 static sigjmp_buf illegal;
 static void on_illegal(int s) {
@@ -93,6 +99,7 @@ static int host_answers(void) {
     sigaction(SIGILL, &before, NULL);
     return yes;
 }
+#endif
 /* Opens the stream on the host from the avcC kept at Preflight; also after the host forgot the session. */
 static int start(Globals *g) {
     uint32_t r[3] = {0, 0, 0}, n = (uint32_t)GetHandleSize(g->avcc);

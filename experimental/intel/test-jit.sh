@@ -26,13 +26,54 @@ clang -arch arm64 -O2 -Wall -Wextra -Werror jit/snow-bridge.c jit/test-snow-brid
 "$work/test-sharing"
 clang -arch arm64 -std=c11 -O2 -Wall -Wextra -Werror jit/test-snow-pause.c -o "$work/test-pause"
 "$work/test-pause"
+clang -arch arm64 -std=c11 -O2 -Wall -Wextra -Werror jit/test-snow-type.c -o "$work/test-type"
+"$work/test-type"
+# The host's reader for boot files, against volumes made by this Mac: a
+# GUID table and an Apple partition map, a directory large enough for index
+# nodes, and a file in more than eight pieces.
+clang -arch arm64 -std=c11 -O2 -Wall -Wextra -Werror jit/test-snow-hfs.c -o "$work/test-hfs"
+if [ -n "${PT_TEST_DESKTOP:-}" ]; then
+    # The diagnostic runner enables profiling. Also check the actual
+    # viewer without it, with and without the native graphics backend.
+    for mode in "" "-DPT_XNU_OPTICS -DPT_XNU_PRIMARY -DPT_SNOW_BRIDGE -DPT_SNOW_NET -DPT_SNOW_MEDIA -DPT_SNOW_CAMERA -DPT_SNOW_WEB"; do
+        clang -arch arm64 -std=c11 -fsyntax-only -Wall -Wextra -Werror \
+            -DPT_XNU_WINDOW -DPT_XNU_AUDIO -DPT_X86_HVF $mode \
+            -iquote ../../include -Wno-nonportable-include-path jit/xnu-run.c
+    done
+    echo "PASS non-profiling Snow Leopard viewer compilation with and without Optics"
+    for layout in GPTSPUD SPUD; do
+        hdiutil create -quiet -size 48m -fs HFS+ -layout "$layout" -volname "PtolemyTest$$" "$work/hfs-$layout.dmg"
+        mounted=$(hdiutil attach -nobrowse -noautoopen "$work/hfs-$layout.dmg" 2>/dev/null)
+        device=$(printf '%s\n' "$mounted" | awk 'NR==1 {print $1}')
+        volume=$(printf '%s\n' "$mounted" | sed -n 's|.*\(/Volumes/PtolemyTest.*\)$|\1|p' | head -1)
+        test -d "$volume"
+        mkdir -p "$volume/System/Library/Many"
+        i=0
+        while [ $i -lt 1500 ]; do printf '%s\n' "$i" > "$volume/System/Library/Many/File Number $i.txt"; i=$((i+1)); done
+        # Two files grown in turns end up interleaved on the volume.
+        i=0
+        while [ $i -lt 24 ]; do
+            dd if=/dev/urandom bs=65536 count=1 2>/dev/null >> "$volume/mach_kernel"
+            dd if=/dev/urandom bs=65536 count=1 2>/dev/null >> "$volume/System/Library/Other"
+            sync
+            i=$((i+1))
+        done
+        cp "$volume/mach_kernel" "$volume/System/Library/Other" "$volume/System/Library/Many/File Number 777.txt" "$work/"
+        hdiutil detach -quiet "$device"
+        hdiutil convert -quiet -format UDTO -o "$work/hfs-$layout.raw" "$work/hfs-$layout.dmg"
+        "$work/test-hfs" "$work/hfs-$layout.raw.cdr" /mach_kernel "$work/mach_kernel" /MACH_KERNEL "$work/mach_kernel" \
+            /System/Library/Other "$work/Other" "/system/library/many/file number 777.txt" "$work/File Number 777.txt" \
+            /mach_kernel -fragmented /System/Library/Missing -missing /System/Library/Many/Nothing -missing | sed "s/^PASS/PASS $layout/"
+        rm -f "$work/mach_kernel" "$work/Other" "$work/File Number 777.txt" "$work/hfs-$layout.dmg" "$work/hfs-$layout.raw.cdr"
+    done
+fi
 if [ -n "${PT_TEST_DESKTOP:-}" ]; then
     clang -arch arm64 -std=c11 -O2 -Wall -Wextra -Werror -fobjc-arc -I../../include \
         jit/test-snow-window.m jit/snow-bridge.c ../../src/hid.c ../../src/platform.c \
-        -framework AppKit -o "$work/test-window"
+        -framework AppKit -framework MetalFX -framework Metal -framework IOSurface -framework QuartzCore -o "$work/test-window"
     "$work/test-window"
 fi
-clang -arch arm64 -O2 -Wall -Wextra -Werror -fobjc-arc jit/test-snow-drop.m -framework Foundation -o "$work/test-drop"
+clang -arch arm64 -O2 -Wall -Wextra -Werror -fobjc-arc jit/test-snow-drop.m jit/snow-bridge.c -framework Foundation -o "$work/test-drop"
 "$work/test-drop"
 clang -arch arm64 -std=c11 -O2 -Wall -Wextra -Werror -Wno-nonportable-include-path -iquote ../../include \
     jit/test-snow-media.c ../../src/ohci.c ../../src/hid.c ../../src/usb_msc.c ../../src/scsi.c ../../src/block.c \
@@ -41,7 +82,12 @@ clang -arch arm64 -std=c11 -O2 -Wall -Wextra -Werror -Wno-nonportable-include-pa
 clang -arch arm64 -std=c11 -O2 -Wall -Wextra -Werror -I../../include jit/test-snow-net.c \
     ../../src/net_user.c ../../src/ohci.c ../../src/hid.c ../../src/platform.c -o "$work/test-net"
 "$work/test-net"
-clang -arch arm64 -mcpu="$cpu" -O2 -Wall -Wextra -Werror \
+clang -arch arm64 -std=c11 -O2 -Wall -Wextra -Werror -I../../include ../../tests/ohci-quiet.c \
+    ../../src/ohci.c ../../src/hid.c ../../src/platform.c -o "$work/test-ohci"
+"$work/test-ohci"
+clang -arch arm64 -O2 -Wall -Wextra -Werror jit/test-snow-efi.c -o "$work/test-efi"
+"$work/test-efi"
+clang -arch arm64 -mcpu="$cpu" -O2 -Wall -Wextra -Werror -DPT_SNOW_EFI \
     jit/x86-mmu.c jit/test-x86-mmu.c -o "$work/test-mmu"
 "$work/test-mmu"
 clang -arch arm64 -mcpu="$cpu" -O2 -Wall -Wextra -Werror \
@@ -51,7 +97,8 @@ clang -arch arm64 -mcpu="$cpu" -O2 -Wall -Wextra -Werror \
     jit/x86-mmu.c jit/x86-system.c jit/xnu-image.c jit/test-x86-system.c -o "$work/test-system"
 "$work/test-system"
 if [ -n "${PT_TEST_DESKTOP:-}" ]; then
-    clang -arch arm64 -mcpu="$cpu" -O2 -Wall -Wextra -Werror -DPT_SNOW_BRIDGE \
+    sh jit/build-snow-efi.sh "$work"
+    clang -arch arm64 -mcpu="$cpu" -O2 -Wall -Wextra -Werror -DPT_SNOW_BRIDGE -DPT_SNOW_EFI -iquote "$work" \
         jit/snow-bridge.c jit/x86-mmu.c jit/x86-system.c jit/xnu-image.c jit/test-x86-system.c \
         -o "$work/test-system-sharing"
     "$work/test-system-sharing"
@@ -60,6 +107,10 @@ clang -arch arm64 -mcpu="$cpu" -O2 -Wall -Wextra -Werror -DPT_X86_HVF -framework
     jit/x86-mmu.c jit/x86-system.c jit/x86-dbt.c jit/test-x86-dbt.c -o "$work/test-dbt"
 codesign -s - -f --entitlements ../../epicycle/hv.entitlements "$work/test-dbt"
 "$work/test-dbt"
+PT_XNU_HVF_CACHE=1 "$work/test-dbt"
+clang -arch arm64 -mcpu="$cpu" -O2 -Wall -Wextra -Werror -DPT_X86_HVF -framework Hypervisor \
+    jit/x86-mmu.c jit/x86-system.c jit/test-hvf-cache.c -o "$work/test-hvf-cache"
+"$work/test-hvf-cache"
 clang -arch arm64 -mcpu="$cpu" -O2 -Wall -Wextra -Werror \
     -I../../include ../../src/platform.c ../../src/hid.c ../../src/ohci.c \
     -DPT_AHCI_TEST jit/x86-ahci.c -lsqlite3 jit/test-x86-ahci.c -o "$work/test-ahci"

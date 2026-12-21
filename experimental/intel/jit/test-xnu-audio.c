@@ -140,8 +140,72 @@ static void restart_test(void)
     }
 }
 
+// Alternate slow translated frames and fast ones, with the same
+// time-based 44.1 kHz sink throughout. No adaptation or silence insertion.
+static void playback_clock_test(void)
+{
+    SnowPlaybackClock clock={0};
+    uint64_t now=1000000,ticks=0,next_usb=2000000,next_callback=now+10000000;
+    pt_pcm_init(&a.pcm,2048);
+    a.host=(PtAudioHost *)&a; // presence flag only, no real output device
+    request(9,1,0,0);
+    request(0x10b,1,1,0);
+    assert(atomic_load(&a.pcm.latency)==SNOW_AUDIO_START);
+    assert(!snow_playback_delay(&clock,&a,&ticks,now));
+    for (unsigned i=0;i<40000;i++) {
+        unsigned elapsed=(i/4000)%2 ? 60000 : 300000;
+        // A blocking write outlasts the clock's catch-up allowance.
+        // The queue should refill before the next one.
+        if (i%8000==2500) elapsed+=27000000;
+        now+=elapsed;
+        ticks+=200000;
+        uint64_t nap=snow_playback_delay(&clock,&a,&ticks,now);
+        assert(nap<=2000000);
+        now+=nap;
+        while (next_usb<=ticks) {
+            unsigned n=44+(next_usb%20000000==0);
+            next_usb+=2000000;
+            for (unsigned j=0;j<n;j++) assert(pt_pcm_push(&a.pcm,.125f,-.125f));
+        }
+        while (now>=next_callback) {
+            float out[882];
+            next_callback+=10000000;
+            pt_pcm_render(&a.pcm,out,441);
+            if (i>500) assert(out[880]==.125f && out[881]==-.125f);
+        }
+    }
+    assert(!atomic_load(&a.pcm.dropped) && !atomic_load(&a.pcm.underruns));
+    uint64_t old=ticks;
+    assert(!snow_playback_delay(&clock,&a,&ticks,now+=500000000) && ticks==old);
+    assert(!snow_playback_delay(&clock,&a,&ticks,now+=50000000) && ticks==old+1000000);
+    old=ticks;
+    request(0x10b,0,1,0);
+    pt_pcm_drain(&a.pcm);
+    request(0x10b,1,1,0);
+    assert(atomic_load(&a.pcm.latency)==SNOW_AUDIO_START);
+    assert(!snow_playback_delay(&clock,&a,&ticks,now+1000000) && ticks==old && !clock.debt);
+    float out[2*SNOW_AUDIO_START];
+    for (unsigned i=0;i<SNOW_AUDIO_START;i++) assert(pt_pcm_push(&a.pcm,0,0));
+    pt_pcm_render(&a.pcm,out,SNOW_AUDIO_START);
+    now+=1100000;
+    assert(!snow_playback_delay(&clock,&a,&ticks,now) && ticks==old+208000);
+    assert(atomic_load(&a.pcm.latency)==SNOW_AUDIO_REFILL);
+    for (unsigned i=0;i<3300;i++) assert(pt_pcm_push(&a.pcm,0,0));
+    assert(!snow_playback_delay(&clock,&a,&ticks,now+100000) && ticks==old+400000);
+    pt_pcm_render(&a.pcm,out,SNOW_AUDIO_START);
+    pt_pcm_render(&a.pcm,out,SNOW_AUDIO_START);
+    assert(atomic_load(&a.pcm.underruns)==1 && !atomic_load(&a.pcm.primed));
+    for (unsigned i=0;i<SNOW_AUDIO_REFILL;i++) assert(pt_pcm_push(&a.pcm,.25f,-.25f));
+    pt_pcm_render(&a.pcm,out,441);
+    assert(out[880]==.25f && out[881]==-.25f);
+    a.host=NULL;
+    snow_audio_reset(&a);
+    puts("PASS active playback clock, mixed CPU rates, bounded stalls, pause, restart and refill");
+}
+
 int main(void)
 {
+    playback_clock_test();
     priming_test();
     PtOhci o;
     pt_pcm_init(&a.pcm,1);

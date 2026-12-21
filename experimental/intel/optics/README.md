@@ -60,6 +60,22 @@ It times the system Disk Utility executable until its startup log message
 and waits for the app to quit. This avoids Launch Services in the installer.
 Window visibility and responsiveness can occur at different times.
 
+### Snow Leopard 10.6.8 startup
+
+On the native primary display, the ATI driver checks AVIVO DC_LUT_RW_INDEX
+(0x6488) after writing each color. Leaving the index at its last programmed
+value makes WindowServer and the driver's interrupt work loop poll until
+timeout. A symptom is a long blue or black screen after the system disk
+is already mounted, sometimes with a responsive cursor.
+
+For a regression check, boot a copy of a 10.6.8 disk at 1920×1080 with two
+processors and 128 MiB of VRAM. Time to a populated Finder window and check
+the final `Optics probes` register count. The failing boot made about
+85 million register accesses. A corrected boot made under 300,000 before
+the test stopped at the desktop. The count includes other device traffic
+and depends on when the test ends. Run `test-native-optics.sh` to check
+index advance, wrap and reset on every supported panel size.
+
 ## Strict desktop rendering on build 81
 
 The configured retail 10.6 disk reached Finder, the menu bar, the Dock
@@ -149,6 +165,13 @@ open /tmp/gb/Geekbench.app
 Choose Later and run Intel (32-bit). Keep networking off. The tryout
 requires an online submission to view a score. A workload's elapsed time
 is not a Geekbench score.
+
+The same offline check works with Geekbench 3 on 10.6.8. Select Intel
+(32-bit) and check that the progress sheet reaches “Uploading results”.
+The trial will time out there on an isolated network. A virtual CPU stop
+during a workload is a failure. The native CPU tests exercise 16-bit
+SHRD/SHLD and the user-mode segment reloads used by 32-bit context
+restores. Both trial editions require registration for 64-bit runs.
 
 ## PCI device on a private QEMU build
 

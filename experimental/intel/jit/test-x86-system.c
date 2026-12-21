@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "xnu-image.h"
+#include "snow-idle.h"
+#include "snow-efi-layout.h"
 #include <assert.h>
+#include <math.h>
+#include <sys/mman.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +28,33 @@ static void setup(const uint8_t *code, size_t n)
 static void advance(unsigned count)
 {
     while (count--) assert(x86_system_step(&mem, &s).status == STEP_OK);
+}
+
+static void double_shift_words(void)
+{
+    // 32-bit Snow Leopard process: SHRD AX,DI,8 then MOVZX EAX,AX.
+    const uint8_t bytes[]={0x66,0x0f,0xac,0xf8,0x08,0x0f,0xb7,0xc0};
+    setup(bytes,sizeof bytes);
+    s.code64=false;
+    s.frame.gpr[0]=0xdec012ab;
+    s.frame.gpr[7]=0x457f;
+    advance(1);
+    assert(s.frame.rip==0x4005 && s.frame.gpr[0]==0xdec07f12 && s.frame.gpr[7]==0x457f);
+    assert((s.frame.rflags&0xc5)==5);
+    advance(1);
+    assert(s.frame.gpr[0]==0x7f12);
+    const uint8_t left[]={0x66,0x0f,0xa5,0xd0};
+    for (unsigned count=0;count<=16;count++) {
+        setup(left,sizeof left);
+        s.frame.gpr[0]=0x123456788001ull;
+        s.frame.gpr[1]=count+32;
+        s.frame.gpr[2]=0x7654;
+        s.frame.rflags=0x8d7;
+        advance(1);
+        assert(s.frame.gpr[0]==(0x123456780000ull | ((0x80017654u<<count)>>16)));
+        if (!count) assert(s.frame.rflags==0x8d7);
+        if (count==1) assert((s.frame.rflags&0x801)==0x801);
+    }
 }
 
 static void transition(void)
@@ -268,6 +299,39 @@ static void high_precision_timer(void)
     assert(!s.hpet_status);
 }
 
+static void idle_clock(void)
+{
+    // Count deadlines under 5 ms polling jitter and after a long pause.
+    uint64_t due=0;
+    unsigned frames=0;
+    for (uint64_t now=0;now<1000000000;now+=5000000) {
+        if (now<due) continue;
+        due=snow_next_present(due,now);
+        assert(due>now);
+        frames++;
+    }
+    assert(frames==60 && due==60ull*16666667);
+    assert(snow_next_present(due,3000000000ull)==3016666667ull);
+    puts("PASS rolling 60 Hz viewer deadlines and pause recovery");
+    SnowIdleClock pace={0};
+    assert(!snow_idle_delay(&pace,0,10000000));
+    assert(snow_idle_delay(&pace,2000000,10100000)==900000);
+    // A late scheduler wake is deducted from the next wait.
+    assert(snow_idle_delay(&pace,4000000,11200000)==800000);
+    assert(!snow_idle_delay(&pace,6000000,23000000)); // 10 ms behind
+    assert(!snow_idle_delay(&pace,8000000,23000000)); // one frame of slack
+    assert(snow_idle_delay(&pace,10000000,23000000)==900000);
+    for (uint64_t i=0;i<178;i++)
+        assert(snow_idle_delay(&pace,12000000+2000000*i,24000000+950000*i)==850000);
+    assert(snow_idle_delay(&pace,368000000,193000000)==1000000);
+    assert(!snow_idle_delay(&pace,370000000,500000000)); // host pause
+    assert(snow_idle_delay(&pace,372000000,500000000)==1000000);
+    assert(!snow_idle_delay(&pace,450000000,501000000)); // active burst
+    assert(!snow_idle_delay(&pace,0,502000000)); // reset
+    assert(snow_idle_delay(&pace,5000000,502000000)==1000000);
+    puts("PASS single-CPU idle pacing, late wake, stall and reset");
+}
+
 static void idle_wait(void)
 {
     static const uint8_t code[] = {
@@ -303,8 +367,22 @@ static void idle_wait(void)
     s.svr = 0x1ff;
     s.lvt[0] = 0xde;
     s.deadline = 500;
+    s.idle_quantum = 100; // HLT cannot return early
     advance(3);
     assert(s.ticks == 501 && s.interrupts == 1 && pages[8][507] == 0x4002);
+
+    // A masked MWAIT returns to device service before a distant timer.
+    setup(code+8, sizeof(code)-8);
+    s.frame.gpr[0]=0x5008;
+    s.frame.gpr[1]=0;
+    s.svr=0x1ff;
+    s.lvt[0]=0xde;
+    s.deadline=20000000;
+    s.idle_quantum=2000000;
+    advance(1);
+    s.frame.gpr[1]=1;
+    advance(1);
+    assert(s.idle_waits==1 && s.ticks==2000001 && !s.pending);
 }
 
 static void platform(void)
@@ -384,6 +462,118 @@ static void put(uint8_t *buf, uint64_t value, size_t n)
     memcpy(buf, &value, n);
 }
 
+static void check_cpu_aml(const uint8_t *ram, unsigned cpus)
+{
+    uint32_t dsdt, hpet, length;
+    memcpy(&dsdt,ram+0xe0400+40,4);
+    memcpy(&hpet,ram+0xe0100+44,4);
+    assert(dsdt==0xe0600 && hpet==0xe0900 && !memcmp(ram+hpet,"HPET",4));
+    memcpy(&length,ram+dsdt+4,4);
+    assert(length>=36+cpus*56 && length<=hpet-dsdt);
+    unsigned sum=0;
+    for (unsigned i=0;i<length;i++) sum+=ram[dsdt+i];
+    assert(!(sum&255));
+    const uint8_t *p=ram+dsdt+36;
+    for (unsigned c=0;c<cpus;c++,p+=56) {
+        assert(p[0]==0x10 && p[1]==55 && !memcmp(p+2,"\\_PR_",5));
+        assert(p[7]==0x5b && p[8]==0x83 && p[9]==47);
+        assert(!memcmp(p+10,"CPU",3) && p[13]=='0'+c && p[14]==c);
+        assert(p[20]==8 && !memcmp(p+21,"_CST",4));
+        assert(p[25]==0x12 && p[26]==30 && p[27]==2 && p[28]==1);
+        assert(p[29]==0x12 && p[30]==26 && p[31]==4);
+        assert(p[32]==0x11 && p[33]==20 && p[35]==17);
+        assert(p[36]==0x82 && p[37]==12 && p[39]==0x7f && p[51]==0x79 && p[53]==1);
+    }
+    assert(!memcmp(p+3,"_SB_",4));
+}
+
+#ifdef PT_SNOW_EFI
+// Exercise the actual x86-64 service image and EFI calling convention.
+// AppleEFINVRAM can answer a guest nvram read entirely from its own cache.
+static uint64_t efi_call(X86Memory *m, unsigned slot, uint64_t a, uint64_t b,
+                         uint64_t c, uint64_t d, uint64_t e)
+{
+    X86System cpu={.frame={.rflags=2,.gpr={[1]=a,[2]=b,[4]=0x8fc8,[8]=c,[9]=d}},
+                   .cr0=0x80010011,.cr4=32,.efer=0xd00,.segment={0,8,16},.code64=true};
+    memcpy(&cpu.frame.rip,m->ram+X86_EFI_DATA+128+24+slot*8,8);
+    put(m->ram+0x8fc8,0x5000,8); // return address, then 32 bytes of shadow space
+    put(m->ram+0x8ff0,e,8);
+    for (unsigned step=0;step<20000;step++) {
+        if (cpu.frame.rip==0x5000) {
+            assert(cpu.frame.gpr[4]==0x8fd0);
+            return cpu.frame.gpr[0];
+        }
+        assert(x86_system_step(m,&cpu).status==STEP_OK);
+    }
+    assert(0 && "EFI service failed to return");
+    return 0;
+}
+
+static void exercise_efi(uint8_t *ram)
+{
+    // Map low test buffers and the kernel's high alias of the EFI pages.
+    X86Memory m={.ram=ram,.size=0x100000};
+    memset(ram,0,0xa000);
+    put(ram,0x1003,8);
+    put(ram+511*8,0x1003,8);
+    put(ram+4096,0x2003,8);
+    put(ram+8192,0x3003,8);
+    for (unsigned i=0;i<X86_EFI_END/4096;i++) {
+        unsigned flags=i<X86_EFI_DATA/4096 ? 3 : i==X86_EFI_CODE/4096 ? 0x11 : 0x13;
+        put(ram+0x3000+8*i,4096*i+flags,8);
+    }
+    enum { NAME=0x9000, GUID=0x9100, ATTR=0x9200, SIZE=0x9300, DATA=0x9400 };
+    ram[NAME]='T'; ram[GUID]=42; ram[DATA]=123;
+    assert(efi_call(&m,8,NAME,GUID,7,1,DATA)==0);
+    ram[NAME]=ram[GUID]=ram[DATA]=0;
+    ram[SIZE]=64;
+    assert(efi_call(&m,7,SIZE,NAME,GUID,0,0)==0);
+    assert(ram[NAME]=='T' && ram[GUID]==42 && ram[SIZE]==4);
+    assert(efi_call(&m,6,NAME,GUID,ATTR,SIZE,DATA)==0);
+    assert(ram[ATTR]==7 && ram[SIZE]==1 && ram[DATA]==123);
+    assert(efi_call(&m,8,NAME,GUID,0,0,0)==0);
+    assert(efi_call(&m,6,NAME,GUID,ATTR,SIZE,DATA)==UINT64_C(0x800000000000000e));
+    puts("PASS x86-64 EFI SetVariable, GetNextVariableName, GetVariable and deletion");
+}
+
+static void check_runtime(const uint8_t *ram, const uint8_t *guid)
+{
+    const uint8_t *args=ram+XNU_ARGS,*st=ram+X86_EFI_DATA,*rt=st+128;
+    uint32_t addr,len;
+    memcpy(&addr,args+0x444,4);
+    assert(addr==X86_EFI_DATA && args[0x448]==64);
+    assert(!memcmp(st,"IBI SYST",8) && !memcmp(rt,"RUNTSERV",8));
+    uint64_t ptr;
+    memcpy(&ptr,st+88,8);
+    assert(ptr==XNU_BASE+X86_EFI_DATA+128);
+    for (unsigned i=0;i<11;i++) {
+        memcpy(&ptr,rt+24+i*8,8);
+        assert(ptr>=XNU_BASE+X86_EFI_CODE && ptr<XNU_BASE+X86_EFI_END);
+    }
+    memcpy(&addr,args+0x404,4);
+    memcpy(&len,args+0x408,4);
+    uint64_t end=0;
+    for (unsigned i=0;i<len;i+=40) {
+        const uint8_t *e=ram+addr+i;
+        uint64_t pa,pages;
+        memcpy(&pa,e+8,8);
+        memcpy(&pages,e+24,8);
+        assert(end==pa && pages);
+        end=pa+(pages<<12);
+        if (pa==X86_EFI_DATA) assert(e[0]==6 && e[39]==128 && end==X86_EFI_CODE);
+        if (pa==X86_EFI_CODE) assert(e[0]==5 && e[39]==128 && end==X86_EFI_END);
+    }
+    memcpy(&addr,args+0x42c,4);
+    memcpy(&len,args+0x430,4);
+    assert(addr+len<=X86_EFI_DATA && ram[addr+4]==2);
+    bool found=false;
+    for (unsigned i=0;i+52<=len;i++)
+        if (!memcmp(ram+addr+i,"system-id",10) && !memcmp(ram+addr+i+36,guid,16)) found=true;
+    assert(found);
+    puts("PASS native EFI data/code pages, runtime entry points and stable system-id");
+}
+#endif
+
 static void images(void)
 {
     uint8_t fat[32 + 320] = {0xca,0xfe,0xba,0xbe, 0,0,0,1, 1,0,0,7};
@@ -412,10 +602,10 @@ static void images(void)
     assert(xnu_load(fat, sizeof(fat), NULL, 0, &m, &s, NULL));
     assert(s.frame.rip == 0x200000 && s.frame.gpr[0] == XNU_ARGS && !s.code64);
     assert(m.ram[0x200000] == 0x90 && !m.ram[0x200001]);
-    assert(!memcmp(m.ram+0xe0800, "HPET", 4));
+    check_cpu_aml(m.ram,1);
     assert(!memcmp(m.ram+0xe0000, "RSD PTR ", 8));
-    for (unsigned i = 0; i < 9; ++i) {
-        if (i == 5 || i == 7) continue; // FACS has no checksum.
+    for (unsigned i = 0; i < 10; ++i) {
+        if (i == 5 || i == 7 || i == 8) continue; // FACS and DSDT continuation.
         uint8_t *table = m.ram + 0xe0000 + i*256;
         uint32_t length = 36;
         if (i) memcpy(&length, table+4, 4);
@@ -450,20 +640,58 @@ static void images(void)
         assert(!strcmp((const char *)full.ram+XNU_ARGS+4,"-v"));
         xnu_probe_media=false;
 #endif
+        // 2 and 4 GiB: memory continues after the display copy up to the
+        // device window, and a 4 GiB machine has its second half from 4 GiB.
+        for (unsigned gb=2;gb<=4;gb+=2) {
+            X86Memory big={.size=xnu_ram_bytes(gb)};
+            big.ram=mmap(NULL,big.size,PROT_READ|PROT_WRITE,MAP_ANON|MAP_PRIVATE,-1,0);
+            assert(big.ram!=MAP_FAILED && xnu_ram_valid(big.size) && xnu_ram_guest(big.size)==(uint64_t)gb<<30);
+            if (gb==4)
+                assert(!mprotect(big.ram+X86_DEVICE_BASE,X86_DEVICE_END-X86_DEVICE_BASE,PROT_NONE));
+            big.ram[X86_DEVICE_BASE-1]=big.ram[big.size-1]=0x55;
+            assert(xnu_load(image,320,NULL,0,&big,&s,NULL));
+            assert(!big.ram[X86_DEVICE_BASE-1] && !big.ram[big.size-1]);
+            uint32_t at,bytes;
+            memcpy(&at,big.ram+XNU_ARGS+0x404,4);
+            memcpy(&bytes,big.ram+XNU_ARGS+0x408,4);
+            assert(bytes==40*(gb==4 ? 7u : 6u));
+            uint64_t start,pages,usable=0;
+            for (unsigned i=0;i<bytes/40;i++) {
+                uint32_t type;
+                memcpy(&type,big.ram+at+40*i,4);
+                memcpy(&start,big.ram+at+40*i+8,8);
+                memcpy(&pages,big.ram+at+40*i+24,8);
+                if (type!=7) continue;
+                usable+=pages<<12;
+                for (uint64_t pa=start;pa<start+(pages<<12);pa+=pages<<11)
+                    assert(x86_is_ram(&big,pa) && !x86_is_video(&big,pa));
+                assert(x86_is_ram(&big,start+(pages<<12)-1));
+            }
+            // Everything but page zero, the boot tables up to 1 MiB and the display copy.
+            assert(usable==((uint64_t)gb<<30)-X86_VIDEO_SIZE-0x100000+XNU_ARGS-0x1000);
+            assert(start==(gb==4 ? X86_DEVICE_END : (uint64_t)XNU_DESKTOP_RAM));
+            assert(!x86_is_ram(&big,X86_DEVICE_BASE) && !x86_is_ram(&big,X86_DEVICE_END-1) && !x86_is_ram(&big,big.size));
+            assert(x86_is_ram(&big,X86_DEVICE_END)==(gb==4) && x86_is_video(&big,X86_VIDEO_BASE));
+            munmap(big.ram,big.size);
+        }
+        assert(!xnu_ram_valid((size_t)3<<30) && xnu_ram_bytes(1)==XNU_DESKTOP_RAM);
+        puts("PASS 2 and 4 GiB memory maps: display copy and device window excluded, second half from 4 GiB");
         uint32_t base;
         memcpy(&base,full.ram+XNU_ARGS+0x414,4);
         assert(base==X86_VIDEO_BASE && full.ram[XNU_ARGS+0x428]==32);
+        xnu_smp_ncpus=2;
+        assert(xnu_load_root(image,320,NULL,0,&full,&s,NULL,root_id));
+        xnu_smp_ncpus=1;
+#ifdef PT_SNOW_EFI
+        check_runtime(full.ram,root_id);
+        exercise_efi(full.ram);
+#endif
         uint8_t sample[64]={0};
         X86SMC smc={.local=sample};
         assert(xnu_attach_smc(&full,&s,&smc) && s.smc==&smc);
         assert(!xnu_attach_smc(&full,&s,&smc));
-        uint32_t length;
-        uint8_t *dsdt=full.ram+0xe0600;
-        memcpy(&length,dsdt+4,4);
-        assert(length>256 && length<=512);
-        unsigned sum=0;
-        for (unsigned i=0; i<length; ++i) sum+=dsdt[i];
-        assert(!(sum&255));
+        check_cpu_aml(full.ram,2);
+        puts("PASS per-CPU ACPI C1 descriptors, DSDT checksum and HPET after SMC attachment");
         free(full.ram);
     }
     thread[144] = 1; // entry in zero fill
@@ -749,6 +977,153 @@ static void sse41_round(void)
     assert(nan==0x7fc00123 && (s.mxcsr&1));
 }
 
+// SSSE3 and SSE4.1, as CPUID offers them: one instruction of each kind.
+static void sse41_integer(void)
+{
+    static const uint8_t code[]={
+        0x66,0x0f,0x3a,0x17,0xe0,1,        // EXTRACTPS eax, xmm4, 1
+        0x66,0x48,0x0f,0x3a,0x16,0xc9,1,   // PEXTRQ rcx, xmm1, 1
+        0x66,0x0f,0x3a,0x22,0xd0,3,        // PINSRD xmm2, eax, 3
+        0x66,0x0f,0x3a,0x21,0xc1,0x98,     // INSERTPS xmm0, xmm1: lane 2 to lane 1, clear lane 3
+        0x66,0x0f,0x38,0x00,0xc1,          // PSHUFB xmm0, xmm1
+        0x66,0x0f,0x38,0x40,0xd3,          // PMULLD xmm2, xmm3
+        0x66,0x0f,0x38,0x31,0xee,          // PMOVZXBD xmm5, xmm6
+        0x66,0x0f,0x38,0x23,0xee,          // PMOVSXWD xmm5, xmm6
+        0x66,0x0f,0x38,0x14,0xd3,          // BLENDVPS xmm2, xmm3 by xmm0
+        0x66,0x0f,0x38,0x17,0xc9,          // PTEST xmm1, xmm1
+        0x66,0x0f,0x38,0x2b,0xd3,          // PACKUSDW xmm2, xmm3
+        0x66,0x0f,0x3a,0x40,0xc1,0x71,     // DPPS xmm0, xmm1: three lanes into lane 0
+        0x66,0x0f,0x3a,0x0e,0xc1,0xaa,     // PBLENDW xmm0, xmm1: odd words
+        0x66,0x0f,0x38,0x39,0xd3,          // PMINSD xmm2, xmm3
+        0x66,0x0f,0x38,0x3f,0xd3,          // PMAXUD xmm2, xmm3
+        0x66,0x0f,0x38,0x0b,0xd3,          // PMULHRSW xmm2, xmm3
+        0x66,0x0f,0x38,0x1e,0xd3,          // PABSD xmm2, xmm3
+        0x66,0x0f,0xf6,0xd3                // PSADBW xmm2, xmm3 (SSE2)
+    };
+    setup(code,sizeof(code));
+    s.cr4|=512;
+    s.mxcsr=0x1f80;
+    uint32_t four[]={0x11111111,0x22222222,0x33333333,0x44444444};
+    memcpy(s.xmm[4],four,16);
+    s.frame.gpr[0]=~UINT64_C(0);
+    advance(1);
+    assert(s.frame.gpr[0]==0x22222222);
+    uint64_t two[]={0x0123456789abcdef,0xfedcba9876543210};
+    memcpy(s.xmm[1],two,16);
+    advance(1);
+    assert(s.frame.gpr[1]==0xfedcba9876543210);
+    memset(s.xmm[2],0,16);
+    advance(1);
+    uint32_t inserted[]={0,0,0,0x22222222};
+    assert(!memcmp(s.xmm[2],inserted,16));
+    memcpy(s.xmm[0],four,16);
+    uint32_t other[]={1,2,3,4};
+    memcpy(s.xmm[1],other,16);
+    advance(1);
+    uint32_t placed[]={0x11111111,3,0x33333333,0};
+    assert(!memcmp(s.xmm[0],placed,16));
+    uint8_t bytes[16],order[16],shuffled[16];
+    for (int i=0;i<16;i++) { bytes[i]=(uint8_t)(0xa0+i); order[i]=(uint8_t)(i&1 ? 0x80 : 15-i); shuffled[i]=i&1 ? 0 : (uint8_t)(0xa0+15-i); }
+    memcpy(s.xmm[0],bytes,16);
+    memcpy(s.xmm[1],order,16);
+    advance(1);
+    assert(!memcmp(s.xmm[0],shuffled,16));
+    int32_t x[]={3,-5,65536,0x7fffffff}, y[]={7,6,65536,2}, product[]={21,-30,0,-2};
+    memcpy(s.xmm[2],x,16);
+    memcpy(s.xmm[3],y,16);
+    advance(1);
+    assert(!memcmp(s.xmm[2],product,16));
+    uint8_t narrow[16]={0x01,0xff,0x80,0x7f,0x00,0x90,0xff,0xff};
+    memcpy(s.xmm[6],narrow,16);
+    advance(1);
+    uint32_t zero_extended[]={0x01,0xff,0x80,0x7f};
+    assert(!memcmp(s.xmm[5],zero_extended,16));
+    advance(1);
+    uint32_t sign_extended[]={0xffffff01,0x00007f80,0xffff9000,0xffffffff};
+    assert(!memcmp(s.xmm[5],sign_extended,16));
+    uint32_t choose[]={0x80000000,0x7fffffff,0xffffffff,0}, chosen[]={7,-5,65536,0x7fffffff};
+    memcpy(s.xmm[0],choose,16);
+    memcpy(s.xmm[2],x,16);
+    advance(1);
+    assert(!memcmp(s.xmm[2],chosen,16));
+    memset(s.xmm[1],0,16);
+    s.frame.rflags=2|0x8d5;
+    advance(1);
+    assert((s.frame.rflags&0x8d5)==0x41); // nothing set: ZF and CF
+    int32_t wide[]={-1,70000,65535,12}, more[]={0,1,0x10000,-70000};
+    uint16_t packed[]={0,65535,65535,12,0,1,65535,0};
+    memcpy(s.xmm[2],wide,16);
+    memcpy(s.xmm[3],more,16);
+    advance(1);
+    assert(!memcmp(s.xmm[2],packed,16));
+    float u[]={1,2,3,4}, v[]={5,6,7,8}, dot[]={38,0,0,0};
+    memcpy(s.xmm[0],u,16);
+    memcpy(s.xmm[1],v,16);
+    advance(1);
+    assert(!memcmp(s.xmm[0],dot,16));
+    uint16_t even[]={0,1,2,3,4,5,6,7}, odd[]={10,11,12,13,14,15,16,17}, mixed[]={0,11,2,13,4,15,6,17};
+    memcpy(s.xmm[0],even,16);
+    memcpy(s.xmm[1],odd,16);
+    advance(1);
+    assert(!memcmp(s.xmm[0],mixed,16));
+    int32_t p[]={-1,5,-9,0}, q[]={1,-5,-10,0}, least[]={-1,-5,-10,0};
+    uint32_t most[]={0xffffffff,0xfffffffb,0xfffffff6,0};
+    memcpy(s.xmm[2],p,16);
+    memcpy(s.xmm[3],q,16);
+    advance(1);
+    assert(!memcmp(s.xmm[2],least,16));
+    advance(1);
+    assert(!memcmp(s.xmm[2],most,16));
+    int16_t h[]={0x4000,-0x4000,0x7fff,-0x8000,1,3,100,0}, k[]={0x4000,0x4000,0x7fff,-0x8000,0x4000,0x4000,-0x2000,5};
+    int16_t rounded[]={0x2000,-0x2000,0x7ffe,-0x8000,1,2,-25,0};
+    memcpy(s.xmm[2],h,16);
+    memcpy(s.xmm[3],k,16);
+    advance(1);
+    assert(!memcmp(s.xmm[2],rounded,16));
+    memcpy(s.xmm[3],q,16);
+    advance(1);
+    uint32_t magnitude[]={1,5,10,0};
+    assert(!memcmp(s.xmm[2],magnitude,16));
+    uint8_t left[16]={1,2,3,4,5,6,7,8,255,0,255,0,255,0,255,0}, right[16]={8,7,6,5,4,3,2,1,0,255,0,255,0,255,0,255};
+    uint64_t sums[]={32,2040};
+    memcpy(s.xmm[2],left,16);
+    memcpy(s.xmm[3],right,16);
+    advance(1);
+    assert(!memcmp(s.xmm[2],sums,16));
+}
+
+// MMX registers live in the x87 registers: using one fills the stack's
+// tags, EMMS empties them.
+static void mmx(void)
+{
+    static const uint8_t code[]={
+        0x0f,0x6e,0xc0,        // MOVD mm0, eax
+        0x0f,0x6f,0xc8,        // MOVQ mm1, mm0
+        0x0f,0xfc,0xc8,        // PADDB mm1, mm0
+        0x0f,0x73,0xf1,4,      // PSLLQ mm1, 4
+        0x0f,0x7e,0xc9,        // MOVD ecx, mm1
+        0x0f,0xe5,0xc8,        // PMULHW mm1, mm0
+        0x0f,0x70,0xd0,0x1b,   // PSHUFW mm2, mm0, reversed
+        0x0f,0x77              // EMMS
+    };
+    setup(code,sizeof(code));
+    s.frame.gpr[0]=0x01020380;
+    s.frame.gpr[1]=~UINT64_C(0);
+    s.ftw=0;
+    advance(5);
+    assert(s.frame.gpr[1]==0x20406000 && s.ftw==0xff && !(s.fsw&0x3800));
+    assert(s.st[0][8]==0xff && s.st[0][9]==0xff);
+    advance(1);
+    uint16_t high[4];
+    memcpy(high,s.st[1],8);
+    assert(high[0]==(uint16_t)((0x6000*0x0380)>>16) && high[1]==(uint16_t)((0x2040*0x0102)>>16) && !high[2]);
+    advance(1);
+    uint16_t turned[]={0,0,0x0102,0x0380};
+    assert(!memcmp(s.st[2],turned,8));
+    advance(1);
+    assert(!s.ftw);
+}
+
 static void single_stores(void)
 {
     static const uint8_t code[]={
@@ -883,6 +1258,46 @@ static void floating_point(void)
     assert(v==1.25 && s.ftw==0);
     advance(4);
     assert(pages[5][7]==(uint64_t)-42 && s.ftw==0);
+}
+
+// FPREM outside ordinary operands: 0 mod 0 is a masked invalid operation
+// (default NaN, IE set), and a finite value mod infinity is itself.
+static void remainder_edges(void)
+{
+    static const uint8_t code[] = {
+        0xdb,0xe3, 0xdd,0x03, 0xdd,0x43,8, 0xd9,0xf8, 0xdd,0x5b,16, 0xdd,0xd8,
+        0xdd,0x43,24, 0xdd,0x43,32, 0xd9,0xf8, 0xdd,0x5b,40
+    };
+    setup(code,sizeof(code));
+    s.frame.gpr[3]=0x5000;
+    double operands[]={0.0,0.0,0.0,INFINITY,5.5};
+    memcpy(pages[5],operands,sizeof(operands));
+    advance(4);
+    assert((s.fsw&0x4701)==1); // IE, reduction complete
+    advance(2);
+    double v;
+    memcpy(&v,pages[5]+2,8);
+    assert(isnan(v) && s.ftw==0);
+    advance(4);
+    memcpy(&v,pages[5]+5,8);
+    assert(v==5.5 && !(s.fsw&0x4700));
+    // FPREM1 against the C library's IEEE remainder, quotient bits included.
+    static const double pairs[][2]={{9.25,2.0},{7.0,2.0},{5.0,2.0},{3.5,2.0},{1.5,2.0},{1.0,2.0},{0.75,2.0},{-7.5,2.0},
+        {1e10,3.0},{6.0,4.0},{10.0,4.0},{0.3,0.1},{-1.9,2.0},{1.0,3.0},{2.0,3.0}};
+    static const uint8_t nearest[] = {0xdb,0xe3, 0xdd,0x03, 0xdd,0x43,8, 0xd9,0xf5, 0xdd,0x5b,16};
+    for (unsigned i=0;i<sizeof pairs/sizeof *pairs;i++) {
+        setup(nearest,sizeof(nearest));
+        s.frame.gpr[3]=0x5000;
+        double pair[]={pairs[i][1],pairs[i][0]};
+        memcpy(pages[5],pair,sizeof pair);
+        advance(4);
+        int q;
+        double want=remquo(pairs[i][0],pairs[i][1],&q);
+        unsigned bits=(unsigned)abs(q)&7, got=((s.fsw>>6)&4)|((s.fsw>>13)&2)|((s.fsw>>9)&1);
+        advance(1);
+        memcpy(&v,pages[5]+2,8);
+        assert(v==want && got==bits && !(s.fsw&0x400));
+    }
 }
 
 static void short_exchange(void)
@@ -1043,6 +1458,12 @@ static void idle_deadlines(void)
 {
     X86SMP smp;
     assert(x86_smp_init(&smp,2,4096));
+    if (!getenv("PT_XNU_SMP_WARP")) {
+        assert(!smp.warp);
+        uint64_t start=x86_smp_now_ticks(&smp);
+        x86_smp_wait(&smp,0,start+2000000000ull,false);
+        assert(!smp.tsc_offset && !smp.warps);
+    }
     smp.warp=true;
     smp.vcpu[1].ap_state=X86_AP_RUNNING;
     X86SMPVCPU *peer=&smp.vcpu[1];
@@ -1065,12 +1486,29 @@ static void idle_deadlines(void)
     assert(x86_smp_try_warp(&smp,0,far));
     assert(x86_smp_now_ticks(&smp)>=smp.device_next_ticks && smp.tsc_offset<=smp.device_next_ticks-now);
     x86_smp_end_wait(&smp,peer);
+    smp.warp=false;
+    smp.device_next_ticks=0;
+    now=x86_smp_now_ticks(&smp);
+    uint64_t before=smp.tsc_offset;
+    smp.boot_warp_until=now+2000000000ull;
+    assert(!x86_smp_try_warp(&smp,0,far)); // peer running
+    x86_smp_publish_wait(peer,0);
+    assert(x86_smp_try_warp(&smp,0,far));
+    assert(smp.tsc_offset>before && smp.tsc_offset-before<=2000000000ull);
+    assert(!x86_smp_try_warp(&smp,0,far) && !x86_smp_can_warp(&smp));
+    smp.boot_warp_until=far;
+    before=smp.tsc_offset;
+    x86_smp_finish_boot_warp(&smp);
+    assert(!x86_smp_can_warp(&smp));
+    assert(!x86_smp_try_warp(&smp,0,far) && smp.tsc_offset==before);
+    x86_smp_end_wait(&smp,peer);
     x86_smp_destroy(&smp);
     puts("PASS SMP idle timer publication, wake and USB deadline");
 }
 
 int main(void)
 {
+    double_shift_words();
     clock_conversion();
     interrupt_hint();
     idle_deadlines();
@@ -1082,8 +1520,20 @@ int main(void)
     s.frame.gpr[0]=0x2c01;
     uint64_t before=s.frame.rip;
     X86Step sleep=x86_system_step(&mem,&s);
-    assert(sleep.status==STEP_SLEEP_UNSUPPORTED && sleep.address==0x404 && sleep.error==0x2c01);
-    assert(s.frame.rip==before && s.pm_control==0);
+    // A sleep state the machine does not advertise: the write completes
+    // and asks the machine's owner to resume the CPU at the waking vector.
+    assert(!sleep.status && s.frame.rip==before+2 && s.pm_control==0 && x86_sleep_requests==1 && s.sleep_request);
+    s.sleep_request=false;
+    static const uint8_t status[]={0x66,0xed,0x66,0xef,0x66,0xed}; // IN AX,DX; OUT DX,AX; IN AX,DX
+    setup(status,sizeof status);
+    s.frame.gpr[2]=0x400;
+    s.frame.gpr[0]=0;
+    advance(1);
+    assert((s.frame.gpr[0]&0xffff)==0x8000); // WAK_STS after the refused sleep
+    advance(2);
+    assert((s.frame.gpr[0]&0xffff)==0);      // cleared by writing it back
+    setup(power,sizeof power);
+    s.frame.gpr[2]=0x404;
     s.frame.gpr[0]=0x3401;
     advance(1);
     assert(s.pm_control==0x3401);
@@ -1138,11 +1588,14 @@ int main(void)
     graphics_instructions();
     directed_rounding();
     sse41_round();
+    sse41_integer();
+    mmx();
     single_stores();
     extended_math();
     packed_math();
     rounding_modes();
     floating_point();
+    remainder_edges();
     transition();
     operands();
     pop_memory();
@@ -1153,6 +1606,7 @@ int main(void)
     boundaries();
     virtual_cpu();
     platform();
+    idle_clock();
     idle_wait();
     high_precision_timer();
     images();

@@ -1,6 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import Foundation
 
+#if SNOW_PRIMARY
+// Exercise the same copy path as the menu without changing the machine list.
+if CommandLine.arguments.dropFirst().first == "--grow-snow-copy" {
+    do {
+        let args = CommandLine.arguments
+        guard args.count == 4, let size = Int(args[3]) else {
+            throw InstallError("Usage: --grow-snow-copy disk.qcow2 largerSizeGB")
+        }
+        print(try SnowLibrary.growCopy(URL(fileURLWithPath: args[2]), to: size).path)
+        exit(0)
+    } catch {
+        fputs("Disk growth failed: \(error)\n", stderr)
+        exit(1)
+    }
+}
+#endif
+
 if CommandLine.arguments.dropFirst().first == "--check-native-desktop" {
     do {
         guard let disk = NativeSnow.disk else { throw InstallError("Choose a native Snow Leopard disk first.") }

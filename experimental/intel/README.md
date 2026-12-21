@@ -1,5 +1,31 @@
 # Intel Mac experiment
 
+## Snow Leopard desktop settings
+
+Open Settings on a stopped machine. Choose **Graphics memory** (64, 128
+or 256 MiB, default 64), the preferred boot display, networking and web
+mode. **Save** keeps those choices without starting the machine. Drag a
+machine within the Snow Leopard section to reorder it. **Remove from
+List** leaves its files intact.
+
+**3D Graphics** defaults to **As the System Draws** (native resolution).
+The 1.5× and 2× choices increase each dimension of eligible render targets.
+For 1080p games with multisampling, use native resolution and 256 MiB
+graphics memory to reduce render target pressure. Reduce the game's
+sampling level if frame pacing suffers.
+
+For an existing guest, bring Finder to the front and use **Sharing →
+Install Sharing Tools in Snow Leopard…** once to upgrade, or open
+**PTTOOLS → Login.command** inside the guest. Wait for **Sharing ready**.
+In **View → Fit**, **Resize Desktop with Window** asks Snow Leopard to
+switch to the closest available mode when resizing ends or full screen
+changes. **View → Desktop Resolution** selects a mode directly. The panel
+and guest driver determine which sizes are available. Without updated
+tools the viewer scales the current picture.
+
+The launcher uses graphical startup by default. Set `PT_XNU_VERBOSE=1`
+when launching the app to see the kernel console during startup.
+
 ## Native Snow Leopard USB Ethernet preview
 
 With the guest stopped, open **Machine → Snow Leopard Setup…** and choose
@@ -11,8 +37,8 @@ Switching to a new disk starts with networking off.
   The guest should receive 10.77.0.15 on its USB Ethernet interface.
 * **Shared (NAT)** permits guest-initiated IPv4 connections including to the
   local network. Use it only for a guest you intend to bring online. This
-  uses the existing Ptolemy user network backend. There is no port forwarding
-  or automatic web gateway.
+  uses the Ptolemy user network backend. **Web pages** controls how the Mac
+  handles guest HTTP requests.
 
 **Machine → Snow Leopard Processors** defaults to one processor. Two
 processors remain experimental, with or without Ethernet. Snow Leopard
@@ -30,20 +56,33 @@ panic, virtual CPU stop or viewer crash with two processors, **Restart with
 Changes from a temporary session are lost when it stops.
 
 The native adapter uses the guest's AppleUSBEthernet
-driver on a fifth OHCI port. No PTTOOLS installation is required. If an
-existing installation prompts to add the interface, select USB Ethernet
-in System Preferences → Network, configure IPv4 using DHCP and click Apply.
+driver on a fifth OHCI port. It groups incoming frames into the receive
+buffer size selected by the driver (16 KiB on 10.6.0). Each frame has a
+four-byte length header and an even-byte boundary, including the last
+frame in a transfer. The USB configuration advertises remote wake so
+10.6.8's AppleUSBEthernet driver can start without repeatedly attempting
+a firmware update. It also supplies nonzero vendor PHY registers
+0x14–0x17 to avoid repeated link resets and supports multicast filter
+readback. The adapter tracks the driver's remote wake setting
+but does not wake a sleeping VM on network traffic.
+No PTTOOLS installation is required. If an
+existing installation stays offline, open System Preferences → Network,
+accept the new interface, select **USB Ethernet**, configure IPv4 using
+DHCP and click **Apply**. The old Ethernet entry can remain disconnected.
 
-The native loader reads the HFS+ system partition UUID from GPT entry 2
-using the same disk overlay as the guest. This lets Snow Leopard find the
-system volume even when a tools or test disk changes the disk numbers.
-Images without a usable UUID fall back to the original disk numbering.
+Native boot uses the GPT identifier of the HFS+ volume that supplied the
+kernel. A temporary restart restores disk changes before choosing that
+volume. This lets Snow Leopard find it even when a tools or test disk
+changes the disk numbers. Diagnostics with explicit kernel and driver
+files still check GPT entry 2. Installed disks without a usable UUID
+fall back to the original disk numbering.
 
 For the primary diagnostic build, run these from experimental/intel with
 PT_OSK_FILE set and an installed standalone disk. The tests use disposable
 sessions. The first checks the actual interface address via getifaddrs.
-The second additionally checks a guest TCP request and exact response using
-a one-shot loopback server. The diagnostic routes 192.0.2.1 port 80 to the
+The second checks 15 separate TCP connections and exact responses from a
+loopback server, with a 20 ms delay before each reply so the guest can idle.
+The diagnostic routes 192.0.2.1 port 80 to the
 fixture. No public website or DNS server is required.
 
 ```sh
@@ -56,8 +95,8 @@ python3 -B test-snow-network.py "$out" "$disk" "$kernel" "$mkext"
 Stop the guest cleanly first. To compare offline and isolated Ethernet at
 1920×1080 with sharing enabled, supply the primary app, its matching boot
 files, a closed saved overlay and a new results directory. Set PT_OSK_FILE
-as above. The test deliberately exercises the two-processor configuration
-that the launcher disables with Ethernet.
+as above. The test exercises the two-processor configuration with and
+without Ethernet.
 
 ```sh
 python3 -B test-snow-smp.py "$app" "$disk" "$kernel" "$mkext" "$overlay" "$results" --pairs 3
@@ -82,8 +121,9 @@ viewer checks for window closure even on those refreshes. Older archives
 retain blocking refreshes. With profiling enabled, `deferred_scans` counts refresh
 attempts postponed while the GPU was busy. It includes desktop probes.
 
-To compare clock behavior, repeat the command with a fresh output directory
-and `--no-warp`. The harness checks that the guest clock made no idle jumps.
+The harness checks that the default dual-CPU run made no idle clock jumps.
+Use `--warp` with a fresh output directory to compare the old behavior.
+`--no-warp` explicitly requests the default.
 Build with `PT_XNU_PROFILE=1` to include disk service, SQLite commit and USB
 timing in results.jsonl. Disk times are cumulative host microseconds and
 include commits within write service. The maximum idle jump and USB frame
@@ -91,16 +131,34 @@ lateness are in guest microseconds. A USB backlog means at least one frame
 would remain overdue after servicing 32 frames. These counters measure
 overlapping work and should not be added to the Finder time.
 
-For the experimental storage comparison, repeat the paired test in a new
-directory with `--async-commit`. Only desktop checks with a saved overlay
-and the SMP platform can opt in. Snapshot save and restore are excluded.
-The worker commits one transaction at a time. The controller holds the
-command open and suppresses idle clock jumps until it observes the commit
-result. Normal app launches continue to use synchronous writes. Compare
-Finder time, USB backlogs and audio warnings alongside commit time.
+The primary viewer uses a background disk worker for saved sessions on
+the SMP platform. Set `PT_XNU_ASYNC_COMMIT=0` to compare synchronous
+commits. Headless tests opt in with `PT_XNU_ASYNC_COMMIT=1` or the paired
+test's `--async-commit` flag. Snapshot save and restore are excluded.
+The worker commits one transaction per write with full synchronization.
+The controller holds the command open and suppresses idle clock jumps
+until it observes the result. Interrupt mask changes and acknowledgments
+can proceed while the disk syncs. New commands, flushes and resets still
+wait for the outstanding write. Compare Finder time, USB backlogs and
+audio warnings alongside commit time.
 `max_service_wait_us` measures host time waiting for the platform lock.
 
-## Snow Leopard audio preview
+## Snow Leopard audio
+
+During speaker playback the single-CPU viewer follows the host clock
+at dispatch boundaries. CPU load can vary without making USB sound
+packets follow instruction throughput. The clock corrects in steps of at
+most half a USB frame and re-anchors after a long pause. Two processors
+already use a host-based clock. The regular playback path on both starts
+with 2,816 stereo frames (about 64 ms at 44.1 kHz). On one processor
+it can resume after a gap with 1,536 frames (about 35 ms) and adjusts
+guest timing by up to 4% to restore the reserve. Each new stream starts
+with the full buffer target. The original samples stay intact.
+
+The session log reports queue depth, dropped frames, underruns and
+silent frames during refill. For a diagnostic comparison, set
+`PT_XNU_AUDIO_CLOCK=0` when running the viewer binary to disable the
+single-CPU playback clock. Headless runs with no host output are unchanged.
 
 With the VM stopped, use **Machine → Adaptive Snow Leopard Audio
 (Experimental)** to try the stereo timing correction at the next boot.
@@ -128,10 +186,13 @@ and Dock also offer **Pause or Resume**.
 Choosing **Restart** from the guest Apple menu restarts the machine in the
 same window: the guest shuts down, writes the ACPI reset register and the
 viewer starts again from power-on with the same disk, session and settings.
-A temporary session keeps its changes across the restart. **Machine →
-Restart…** in the viewer, and **Restart** in the launcher, reset the
-machine at once like a reset button, after a warning; the guest gets no
-chance to save. Run a diagnostic check with `PT_XNU_CHECK_RESTART=1` to
+A temporary session keeps its changes across the restart. The viewer checks
+the original disk identity and the complete page count before restoring
+changes. A missing or duplicate page or a replacement disk stops the restart.
+**Machine → Restart…** in the viewer and **Restart** in the launcher ask
+the updated guest helper to restart. Without it, choose Restart in the
+guest power dialog. **Force Restart…** resets immediately after a warning
+and can lose unsaved work. Run a diagnostic check with `PT_XNU_CHECK_RESTART=1` to
 restart from the guest once and require the same check to pass again, or a
 profile build with `PT_XNU_TEST_RESET=<seconds>` for one host reset.
 Profile builds have two more timed hooks. `PT_XNU_TEST_MEDIA=<image>`
@@ -140,6 +201,13 @@ inserts that image 30 seconds after start, ejects it at 60 and stops at 75
 the first processor's host thread for that long about once a second, with
 `PT_XNU_TEST_STALL_LOCK=1` under the platform lock: with two processors
 and `PT_XNU_SMP_STALL_GUARD=0` this reproduces the guest's TLB flush panic.
+Three more drive the guest without a person, all in host seconds from the
+start: `PT_XNU_TEST_KEYS=<seconds>:<usage>,<usage>;…` presses USB keyboard
+usages together for 200 ms (`45:102;50:40` is the power key and then
+Return: a normal shutdown), `PT_XNU_TEST_TYPE=<seconds>:<script>` types a
+keyboard script (`jit/snow-type.h`), and `PT_XNU_TEST_STOP=<seconds>` ends
+the run. The profile build also takes `PT_SNOW_TOOLS`, so the automatic
+installation of the sharing helper can be tested without a window.
 
 The viewer’s **View** menu provides **Fit**, **Integer Scale** and
 **Stretch**. Integer Scale uses whole physical pixels on Retina displays
@@ -148,15 +216,50 @@ These choices change presentation only. Use Control-Command-F for full
 screen and Control-Command-S to save the guest framebuffer as PNG.
 **View → Sound** offers mute and 25%, 50%, 75% or 100% volume.
 **Move to Other Display** works in windowed mode.
+**View → Smooth Scaling (MetalFX)**, on by default, sharpens the picture
+with the Mac's spatial upscaler when Fit shows Snow Leopard larger than its
+resolution and not at a whole multiple (full screen on most displays, or a
+window you have enlarged). At exactly 2× and in the other two modes the
+guest's own pixels are shown. The session log says when it is in use.
 
 **Machine → Insert Disk Image…** gives the running machine a disk image
 without a restart. A CD or DVD master (.iso, .cdr, .toast) appears as a
-USB DVD drive, any other uncompressed image as a read-only USB disk. One
-image is in the machine at a time; inserting another replaces it.
-**Machine → Eject Disk Image** unplugs it. While Snow Leopard has the
-volume mounted the viewer asks first: eject it in Snow Leopard, or choose
-Remove Anyway. Compressed images must be converted first. The image is
-not part of a saved session and is gone after a restart.
+USB DVD drive, any other image as a read-only USB disk. A raw image is
+used as it is. Any other kind (a compressed or sparse .dmg, a
+.sparsebundle) is attached by the Mac's `hdiutil` without mounting and the
+guest reads the attached device; a .zip is first unpacked into a fresh
+read-only HFS+ image. This is the PowerPC machines' media code path
+(`media_change` in `src/firmware.c`), in `jit/snow-media.h`. One image is
+in the machine at a time. Snow Leopard can lock a mounted volume. Eject it
+in the guest Finder with Command-E before replacing it. A guest eject
+releases the host image once the last USB command completes.
+**Machine → Recent Disk Images** lists the last eight, shared with the
+launcher and the PowerPC machines. **Machine → Insert External Disk
+(Experimental)…** lists the external disks connected to the Mac and gives
+the chosen one to Snow Leopard read-only: the Mac unmounts it, may ask for
+an administrator's password to read it, and mounts it again on eject.
+**Machine → Eject Disk Image** unplugs the image or disk. For a locked
+volume, the viewer offers **Remove Anyway**. This can interrupt an active
+read. The viewer waits for image cleanup on shutdown and restart.
+Inserted images are temporary and disappear after a restart.
+
+**Machine → Force Quit Applications…** presses Command-Option-Escape in
+Snow Leopard, which the Mac otherwise keeps for itself.
+
+With **Shared (NAT)**, **Modern pages (WebKit)** uses the same host
+renderer as the PowerPC machines. Enter an `http://` URL in the guest.
+The Mac fetches the site over modern HTTPS and returns a simplified
+interactive copy to the guest over HTTP. **HTTPS gateway only** skips
+host rendering. **Direct connections** bypasses the gateway.
+`PT_WEB=0` sends port 80 straight out, and `PT_WEB_TRACE=1` logs each
+request. `https://` in the guest is still the guest's own old TLS.
+
+This Mac's camera appears in Snow Leopard as a USB Video Class camera
+(640×480 or 320×240), the device the PowerPC machines have
+(`src/usb_uvc.c`); Snow Leopard's own driver uses it. The camera is on
+only while a guest program has it open, and the Mac asks for permission
+the first time. `PT_CAMERA=0` leaves it out; `PT_CAMERA=2` shows a moving
+test pattern instead of the camera.
 
 For games, the viewer sends relative motion to the USB mouse while the
 mouse is captured. **View → Capture Mouse Automatically** (on by default)
@@ -166,10 +269,22 @@ returns. The cursor disappearing while you type does not capture. Use
 **View → Capture Mouse** (Control-Command-G) to capture by hand. Press
 Control-Option to release; after that the mouse stays free until the guest
 has shown its cursor again. Pausing or switching away also releases
-capture. Desktop pointing uses the absolute USB tablet by default.
+capture. Desktop pointing uses the absolute USB tablet by default. Clicks
+and scrolling in the black margins are ignored. A drag that starts inside
+the guest still releases when you let go outside the picture.
 
-1. With the guest stopped, select **Machine → Enable Snow Leopard Sharing Tools**.
-2. Start Snow Leopard and open **PTTOOLS** in Finder. Choose one option.
+1. With the guest stopped, select **Machine → Enable Snow Leopard Sharing Tools**
+   or tick **Sharing tools** in the machine's settings. A new machine has
+   it on.
+2. Start Snow Leopard and log in normally. Once Finder and the Dock
+   start, the viewer waits six guest seconds for an existing helper.
+   If absent, it opens PTTOOLS in Finder and runs **Login.command**.
+   During installation, key presses and clicks are reserved for the
+   installer. Wait for **Sharing ready**. You can close the finished
+   Terminal window. A saved session keeps the login agent across boots.
+   To repair or update an older helper, bring Finder to the front and
+   choose **Sharing → Install Sharing Tools in Snow Leopard…**, or open
+   **PTTOOLS** in Finder and choose one option.
    * **Login.command** installs the helper for the current guest user, starts
      it immediately and starts it at future logins. Use a saved session for
      this to persist. Run it again to upgrade the installed helper.
@@ -177,18 +292,28 @@ capture. Desktop pointing uses the absolute USB tablet by default.
      Control-C stops it. Stop it before switching to automatic sharing.
    * **Clear.command** unloads and removes the login helper. It leaves any
      files you have transferred on the Desktop.
-3. Wait for **Sharing ready**. In the viewer’s **Sharing** menu, send Mac
-   clipboard text or copy the guest clipboard to the Mac. Paste normally
-   in the destination app. Each action transfers plain UTF-8 text up to
-   1 MiB. Clipboard transfers always require a host action. Any guest
-   process can access data you send.
+3. Wait for **Sharing ready**. Copied text then follows you, as on the
+   PowerPC machines: the Mac's clipboard goes to Snow Leopard when its
+   window becomes the active one, and Snow Leopard's comes back when you
+   switch away. A newer Mac copy or focus change takes precedence over a
+   late guest reply. An unchanged guest clipboard leaves files and images
+   copied on the Mac in place. **Sharing → Share Clipboard Automatically**
+   turns sync off. The two manual clipboard commands remain available. Plain
+   UTF-8 text up to 1 MiB. Any guest process can access data you send.
 4. Drop files and folders from Finder onto the viewer, or use **Send Files
    to the Machine…** from the viewer's **Sharing** menu or the launcher's
    **Machine** menu. Choose files in the viewer's sheet. A single item
    keeps its name on the guest Desktop. Multiple selections arrive in a
-   new Ptolemy Drop folder. The 128 MiB total includes names and record
-   headers. The maximum is 4,096 entries including the top folder, with
-   32 levels below the root. Hidden children are skipped. Duplicate
+   new Ptolemy Drop folder. If selected items have the same name, the
+   viewer numbers the extra copies, preserving any names already selected.
+   With current tools and a saved session, keep the total under 16 GiB
+   including names and record headers. DVD images can be copied as files.
+   Allow free space on the Mac for a temporary snapshot and on the guest
+   for the copy. The helper streams 64 KiB at a time and publishes the
+   completed item on the Desktop. Temporary drops and older helpers are
+   limited to under 2 GiB. Temporary sessions have 2.5 GiB for all changed
+   disk pages combined. The maximum is 4,096 entries including the top folder, with
+   32 levels below the root. Hidden children are skipped. Existing guest
    destinations, hidden selections, names with colons, symbolic links and
    .app bundles are unsupported. Only the data fork and name transfer.
    A dropped disk image arrives as a file and does not mount.
@@ -197,16 +322,19 @@ capture. Desktop pointing uses the absolute USB tablet by default.
    Enter the guest path, for example `~/Desktop/Notes.txt`, then choose
    a destination folder on the Mac. Files are copied as data forks.
    Folders arrive as ZIP archives, including their contents. Keep the file
-   or resulting archive under 128 MiB. Existing files are never replaced.
+   or resulting archive under 2 GiB including framing. Existing files are never replaced.
 
-With the current helper running, choose **Machine → Shut Down…** to
-ask Snow Leopard to quit applications and power off. Save documents when
-prompted. A paused guest resumes to handle the request. If you cancel
-logout after starting the helper in Terminal, run **Start.command** again.
-If the helper is absent or outdated, use the guest Apple menu to shut down.
-The viewer close button still offers forced power-off or discarding the
-temporary session. Prefer one processor while testing shutdown. A dual
-processor test hit an intermittent guest TLB timeout during logout.
+Choose **Machine → Shut Down…** to shut Snow Leopard down normally. With
+the helper running it asks Snow Leopard to quit applications and power
+off. Without it the viewer presses the keyboard's power key, as on a Mac
+of that time, and Snow Leopard shows its own Restart, Sleep, Cancel, Shut
+Down dialog: confirm it there. Save documents when prompted. A paused
+guest resumes to handle the request. If you cancel logout after starting
+the helper in Terminal, run **Start.command** again.
+Closing the viewer or quitting requests a normal shutdown and waits for
+Snow Leopard. A temporary session discards its changes when it stops.
+Use **Machine → Force Power Off…** only if the guest cannot shut down.
+It can interrupt disk writes.
 
 The login helper uses the guest's ~/Library/LaunchAgents/org.ptolemy.SnowSharing.plist
 and ~/Library/Application Support/Ptolemy/SnowSharing. Disabling sharing
@@ -216,7 +344,30 @@ run Clear.command in the guest before disabling sharing.
 PTTOOLS is a disposable in-memory SATA volume for the helper. Transfers
 use a separate, bounded register channel. They do not mount additional
 volumes or require networking. The helper requests a guest idle-sleep
-assertion for its lifetime. Manual sleep and resume remain unsupported.
+assertion for its lifetime.
+
+Sleep is suspend to RAM. Before resetting the disk controller the emulator
+waits for any pending save to finish. If that save fails, the session stops
+with a disk error (exit 75). A newly installed Snow Leopard sleeps after ten
+idle minutes, helper or not, so the machine declares S3. When XNU asks
+for it the disk, USB and display interrupt state go as in a power loss
+and the guest wakes at once: a sleeping guest would look like a stopped
+one, its last picture still in the window. `PT_XNU_SLEEP_WAIT=1` holds it
+asleep until a key or a mouse button is down, as a Mac. To wake it
+the boot processor restarts in real mode at the waking vector XNU
+left in the FACS, as firmware starts it, and XNU sets its drivers up
+again; it parks the second processor before sleeping and restarts it
+itself. The display controller keeps its programming: the driver does
+not write the enable again. A vertical-blank interrupt now stays asserted
+only until the driver reads the status register, since on waking the
+driver unmasks it before it can service it. Checked with one and with two
+processors, on idle sleep and on `pmset sleepnow`, twice in a session,
+with the keyboard, pointer and screen working afterwards. On a retail
+10.6.0 install, both CPU configurations completed 15 HTTP requests to the
+isolated fixture before `pmset sleepnow` and another 15 after wake.
+On the two-processor retail install, **Apple menu → Sleep** also woke
+successfully. The pointer reopened the menu and Command-N opened a new
+Finder window after wake.
 Temporary sessions lose transferred files on shutdown.
 
 Run `sh test-jit.sh` for transfer protocol checks. For a primary diagnostic
@@ -224,7 +375,9 @@ build and an installed standalone disk, the following test uses a volatile
 session, opens Start.command via LaunchServices, checks a Unicode clipboard
 round trip, creates a Desktop file and folder, checks duplicate refusal,
 and exports the file and a ZIP of the folder. Set
-`PT_XNU_CHECK_LARGE_DROP=1` to also transfer a 40 MiB file. Supply
+`PT_XNU_CHECK_LARGE_DROP=1` to send and verify a 320 MiB file plus a short
+final chunk, or `PT_XNU_CHECK_DISPLAY=1` with a 1600×900 panel to verify
+the actual scanout at 1280×720 and back at 1600×900. Supply
 the same PT_OSK_FILE used for desktop checks. Set
 `PT_XNU_CHECK_SHUTDOWN=1` to require the machine to reach ACPI S5 after
 the sharing tests. The check refuses saved
@@ -233,6 +386,234 @@ overlays.
 ```sh
 "$out/ptolemy-xnu139" --check-sharing "$disk" "$kernel" "$mkext" "$out/guest-share"
 ```
+
+## Installing Snow Leopard from retail media
+
+A machine needs only a disk and your AppleSMC file. The viewer does what a
+Mac's firmware does: it reads `mach_kernel` and the driver cache
+(`/System/Library/Caches/com.apple.kext.caches/Startup/Extensions.mkext`)
+from the HFS+ volume of the machine's disk, through its saved changes, and
+starts that system. `jit/snow-hfs.h` is the reader: partition maps, the
+catalog and extents trees, read-only, on the host. A folder of separate
+boot files is still accepted (`--disk disk.qcow2 mach_kernel
+Extensions.mkext`, or **Boot files** in the settings) and then wins.
+
+To install:
+
+1. In the launcher choose **Machine → Open Snow Leopard…**, and in the
+   sheet **New…** beside **Disk**: name the disk and pick 20, 40, 80 or
+   160 GB. The file is an empty QCOW2 image of 256 KB; what Snow Leopard
+   writes goes to the saved changes beside it, so the session is set to
+   keep changes.
+2. Beside **Installer** choose your Snow Leopard installer image (.dmg,
+   .iso, .cdr or .toast). A compressed .dmg is attached by `hdiutil`
+   without mounting and is never written to.
+3. **Start**. A disk without a system starts from the installer image: its
+   kernel and driver cache are loaded, the image is in a USB drive from
+   power-on, and the kernel is told to take its root from that volume
+   (`root-matching` in the boot tables). In the installer choose
+   **Utilities → Disk Utility…**, erase the disk as Mac OS Extended
+   (Journaled) with a GUID partition table, quit Disk Utility and install.
+   The Installer's last step names the new system as the startup disk in
+   the firmware's variables. The primary viewer still starts the kernel
+   from the selected disk or installer.
+4. When the installer restarts the machine, the disk has a system and
+   starts from it. A new installation has no driver cache of its own yet:
+   until Snow Leopard has made one, the installer image's cache is used
+   with the disk's kernel, so leave the image selected for the first
+   starts. **None** beside **Installer** takes the disc out afterwards.
+
+Without the launcher: `PT_SNOW_INSTALLER=<image> PT_XNU_OVERLAY=<changes>
+ptolemy-snow --disk blank.qcow2`. `PT_SNOW_INSTALLER_BOOT=1` starts from the
+image although the disk has a system (once: a restart from the guest starts
+the disk). The viewer exits with 69 when neither has a system and 66 when
+the image has no volume it can read.
+
+### Growing a Snow Leopard disk
+
+Shut the machine down, select it and use **Machine → Grow Snow Leopard Disk…**.
+Choose a larger size. The launcher creates a separate folder beside the
+original and switches the machine to the new disk only after validation.
+The old QCOW2 and its saved changes stay in place. To roll back, choose
+the old disk in Setup. Changes made after switching stay on the new disk.
+
+This supports standalone v3 QCOW2 disks with a standard GUID layout (EFI,
+then one unencrypted HFS+ volume). It merges the saved changes into the new
+base, expands HFS+ using macOS disk image tools and preserves the partition
+UUID and saved EFI variables. The nominal target is the volume size, so the
+virtual disk can be slightly larger. Allow space for a temporary image and a
+second copy of allocated data. An active or unclean SQLite journal, shrinking
+and nonstandard partition layouts are refused. For a test without changing
+launcher settings, run `Ptolemy.app/Contents/MacOS/Ptolemy --grow-snow-copy
+/path/to/stopped.qcow2 80`. It prints the new disk path on success.
+
+### QuickTime 7 hardware H.264 decoding
+
+For a primary build, set `PT_SNOW_SDK` to a local `MacOSX10.6.sdk` directory
+before running the build. The optional i386 component requires an i386-capable
+`ld-classic`. The SDK stays on the build machine. Without it the build omits
+the component. The host uses the shared VideoToolbox decoder.
+
+Enable **Machine → Enable Snow Leopard Sharing Tools**, start a saved
+session and run **Video.command** on the **PTTOOLS** volume inside Snow
+Leopard. Quit and reopen 32-bit QuickTime 7 applications. This installs
+`~/Library/QuickTime/Ptolemy Video.component` for that guest user only.
+Move that component out of the folder and reopen applications to uninstall.
+Applications using QuickTime X or a private codec do not use this path.
+
+To test, run `sh test-snow-video.sh` with the SDK set and ffmpeg/ffprobe
+available. Insert the resulting CHECK image into a disposable guest with
+PTTOOLS attached. Run `sh /Volumes/CHECK/run` in guest Terminal. The
+test selects the Ptolemy codec, checks 60 1080p frames and reports the
+default QuickTime codec choice separately. Confirm the host session log
+reports a hardware decoder.
+
+### Guest time and diagnostics
+
+The SMP clock follows host time when both processors are idle. The standard
+single-processor desktop counts instructions during active execution and
+paces idle waits against a rolling host deadline. It can fall behind during
+heavy work. While Snow Leopard waits in MWAIT, the runner returns to service
+USB at least once per millisecond of guest time. The shorter wait for an
+outstanding USB disk command still takes precedence.
+
+Large saved disks (over 64 MiB) use indexed SQLite queries directly.
+This skips the startup scan that builds a page presence filter. The base
+identity check, exclusive lock and commit policy remain in effect.
+
+For a dual-processor boot from an installed system, try
+`PT_XNU_BOOT_WARP=1` on the native runner. While both CPUs are idle
+and no disk commit is pending, the clock can advance to the next timer
+or device deadline. This ends at 16 seconds of guest time or earlier
+when device service detects SATA commands or USB register activity.
+The clock keeps the accumulated offset. The option defaults to off and
+does not apply to checks or sessions with an installer image.
+
+For diagnostics, `PT_XNU_SMP_WARP=1` or `PT_XNU_SINGLE_WARP=1` restores
+idle clock jumps on the corresponding platform. This can bring sleep and
+network deadlines forward by many seconds.
+
+Profile builds can be driven from outside for tests like this one:
+`PT_XNU_TEST_CONTROL=<directory>` takes one command at a time from
+`<directory>/cmd` (`shot <file>`, `click <x> <y>`, `down`/`up`/`move`,
+`keys`, `type`, `stop`, `where`) and echoes it to `<directory>/done`.
+`where` reports the boot processor's position, flags, interrupt levels and
+display interrupt state. Compare changes in `guest_ms` and `host_ms` between
+two samples to measure guest clock speed after startup. With the
+control directory set, `PT_SNOW_TEST_PORT=<port>` also applies: in
+isolated mode the guest's TCP to 192.0.2.1:80 reaches 127.0.0.1 at that
+port and nothing else leaves. `PT_NET_TRACE=1` lists the guest's TCP
+segments in both directions with host milliseconds.
+
+The primary build uses the boot partition's GPT UUID as the EFI system ID.
+Snow Leopard derives its hardware UUID from this ID when AppleEFINVRAM
+registers. Changing the processor count or display mode keeps that identity.
+An exact disk clone shares it until the partition UUID changes. Without a
+usable GPT identifier the old /options path remains and the hardware UUID
+can be unavailable.
+
+The x86-64 EFI runtime supports eight variables of up to 4 KiB each.
+On clean shutdown or restart it stores nonvolatile entries with the saved
+changes in the disk's SQLite file. Keep the two files together. A temporary
+session carries nonvolatile entries through Restart and discards them at
+power off. Volatile entries reset on every boot. An abrupt process exit
+can lose changes to NVRAM. This is a direct XNU boot with runtime variable
+services, without a general EFI boot manager or external EFI application loader.
+
+The primary RV530 advertises the VGA display class and a virtual PCIe
+x16 link so Graphics/Displays can list the card and attached panel.
+Each processor advertises a single ACPI C1 idle state.
+
+The USB controller reports halted bulk transfers at frame end. A short
+Ethernet packet can halt a receive before the final descriptor that would
+normally request the interrupt. Waiting for unrelated USB traffic to
+signal that completion caused long TCP stalls even at normal clock speed.
+`tests/ohci-quiet.c` checks both the halt and normal delayed completion.
+
+## Graphics suite
+
+`gfx-tests.h` lists 44 tests of Quartz Extreme, OpenGL and Core Image;
+`guest-gfx.m` runs them inside Snow Leopard and `--check-gfx` names each
+result on the host:
+
+    sh test-gfx.sh <build directory> <disk.qcow2> <mach_kernel> <Extensions.mkext> [pictures directory]
+
+Nothing is compared with stored pictures. Every OpenGL scene is drawn
+twice in the guest, by the accelerated renderer (the Radeon the machine
+presents) and by Apple's software renderer, and the two 64x64 results are
+compared pixel by pixel under the tolerance the list gives; every Core
+Image filter is drawn through an accelerated context and by Core Image's
+software renderer; the Quartz tests put windows and an OpenGL surface on
+screen and read the composited display back. A failed comparison sends
+both pictures to the host (`PT_XNU_GFX_PICTURES`, or the script's last
+argument). The same program runs on a real Snow Leopard Mac, where it
+compares that Mac's card with the software renderer.
+
+The suite passes 44 of 44 at the guest's own resolution, which is how
+`test-gfx.sh` runs it (`OPTICS_INTERNAL=1`). At the default internal
+resolution of x1.5 targets with depth are drawn larger and reduced when
+read back, so edges, lines and mipmap choices differ from the reference
+by design (35 of 44; `PT_GFX_INTERNAL=1.5` shows them). One of the nine
+is not that kind: CIBloom into a target with depth differs over half the
+picture at x1.5 and is not explained yet.
+
+What the suite found and what was done:
+
+- Apple's software renderer and Core Image compile their inner loops for
+  the processor CPUID describes. SSSE3, SSE4.1 and MMX were offered and
+  missing (only ROUNDxx and PALIGNR existed); the first of them stopped
+  the machine. `jit/x86-system.c` now has both sets on XMM registers
+  (`vector_sse4`), MMX on the x87 registers (`mmx_op`), and PSADBW, LDDQU
+  and MOVNTI. A newly installed system needs them too: its first start
+  runs PSHUFB and PSADBW in libSystem.
+- The Radeon X1000 driver compiles ARB fragment programs, GLSL and Core
+  Image kernels to R500 fragment programs. The device recognized a few
+  shapes (the window server's, Finder's, Halo's) and refused every draw
+  with another: all of ARB fragment programs, GLSL, float textures and
+  Core Image in the suite, 14 tests. `src/optics/r300_state.c` now hands
+  any straight-line program it does not recognize to the decoder as it
+  is, and `foundation/shader_decode.c` takes programs without a texture,
+  any coordinate swizzle, LODBIAS and TEXKILL. Flow control, predication,
+  several render targets and depth output are still refused.
+- Float textures are not filtered: the X1000 family cannot, and its
+  driver programs no filter. The software renderer filters them, so the
+  float texture test is unfiltered and the CIAffineTransform test allows
+  for it.
+
+## Snow Leopard machines in the launcher
+
+The launcher lists any number of Snow Leopard machines after the PowerPC
+ones. Each has a name, a disk, an optional installer image, its AppleSMC file, and its
+own session, network, display, processor, sharing and sound settings.
+**Machine → Open Snow Leopard…**, or a .qcow2 dropped on the window, adds a
+machine for a disk no machine has yet and selects the existing one
+otherwise. **Settings…** opens every setting of the selected machine in one
+sheet, with **Save** and **Start**; the **Machine** menu's Snow Leopard
+items change the same settings. **File → Duplicate** copies the disk and
+its saved changes beside the original (a clone where the volume supports
+it, a full copy elsewhere) and adds a machine for the copy. **Move to
+Trash…** removes a Snow Leopard machine from the list only: its disk and
+saved changes stay where they are. One Snow Leopard machine runs at a time.
+The list lives in the launcher's preferences (`SnowMachines`); the settings
+of a launcher from before the list become its first machine.
+
+Display sizes are 1024×768, 1280×800, 1440×900, 1600×900, 1680×1050 and
+1920×1080, or **Fit to Display**, which takes the largest that fits the
+screen under the title bar. The graphics card is the Radeon X1600, the
+card the guest's driver is for.
+
+**Memory** in a machine's settings is 1 GB (the default and the best
+tested), 2 GB or 4 GB, from the next start; `PT_XNU_RAM=2` or `4` does the
+same for the command-line tools. Physical addresses from 2 GiB to 4 GiB
+belong to the devices, as on a PC, so a 4 GB machine has its second half
+from 4 GiB up (`x86_is_ram` in `jit/x86-mmu.h`), and the boot memory map
+says so. The host block behind it is sparse, and the Mac only spends the
+memory Snow Leopard touches. The copy of the display still sits at the
+1 GiB mark and takes 8 MB from the larger sizes. A saved state belongs to
+the memory size it was made with. Checked on one processor: Snow Leopard
+reports 2147483648 and 4294967296 bytes, a 64-bit program fills 3 GB and a
+32-bit one 1.2 GB on the 4 GB machine, with network, sharing helper and
+shutdown as at 1 GB.
 
 ## Native 144 accelerated 1080p and saved sessions
 
@@ -262,7 +643,7 @@ with the disk stopped. In **Machine → Snow Leopard Resolution**, leave
 **Fit to Display** enabled or select a resolution before starting Snow Leopard.
 Automatic selection follows the PowerPC window profile up to 1600×900.
 1920×1080 is experimental. The viewer scales the image when you resize the
-window. The guest resolution stays fixed until the next boot.
+window. This older build keeps the guest resolution fixed until the next boot.
 
 This build uses the independent ARM64 translator and Metal. It discards
 guest writes on close. See [graphics validation](NATIVE-OPTICS.md).
@@ -366,7 +747,7 @@ uses no SMC file. The normal build samples the host clock at startup.
 
 Use an existing owner-only regular file for the local SMC data, outside the
 project. No value is bundled. The guest's RAM and disk writes are temporary.
-The disk backend rejects backing chains and keeps a bounded 256 MiB write
+The disk backend rejects backing chains and keeps a bounded 2.5 GiB write
 layer in memory. Do not install software expecting it to survive closing
 the window.
 

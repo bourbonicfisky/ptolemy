@@ -21,6 +21,9 @@ struct X86Bus {
 #endif
 #ifdef PT_NATIVE_PROBE
     unsigned gpu_stage;
+    // The graphics suite's results (gfx-tests.h): bit 31 marks one as told.
+    uint32_t gfx[64], gfx_summary;
+    uint32_t *gfx_pictures; // when wanted: 64 tests, two pictures of 64x64 each
 #endif
     uint32_t levels;
     X86RTC rtc;
@@ -51,6 +54,13 @@ typedef struct {
     bool reset_request; // the guest asked for a platform reset
     uint64_t monitored_line;
     unsigned idle_waits;
+    unsigned idle_quantum; // single-CPU idle cap in ticks, zero for unpaced runs
+    // One processor on the deterministic clock: true while a device waits
+    // for the host (a disc read). Idle guest time then follows host time
+    // instead of jumping to the next timer, so the guest's own timeouts
+    // measure the device, not the jump.
+    bool (*idle_hold)(void *);
+    void *idle_hold_ctx;
     bool monitor_armed;
     uint32_t io_select, io_id, routes[48];
     uint64_t hpet_count, hpet_epoch, hpet_match[3];
@@ -68,6 +78,7 @@ typedef struct {
     X86SMP *smp;
     uint8_t apic_id;
     bool real_mode;
+    bool sleep_request; // SLP_EN for a state other than S5; the machine's owner resumes the CPU
     uint64_t cs_base;
     uint32_t icr_lo, icr_hi;
     uint32_t lapic_isr[8];
@@ -106,6 +117,7 @@ extern _Thread_local uint64_t x86_f7_u32[2][8];
 // Native block guards. Use only within a serialized, event-free interval.
 // A data miss must retry at the original RIP, including for MMIO and faults.
 extern uint64_t x86_idle_skipped_ticks;
+extern unsigned x86_sleep_requests;
 unsigned x86_block_budget(const X86System *, unsigned limit);
 // On success the returned path belongs to the per-thread fetch cache.
 // Consume it before the next instruction fetch. Data-only hits cannot evict it.
@@ -134,7 +146,7 @@ static inline void x86_x87_sync(X86System *s)
 bool x86_block_segment(X86System *, X86Memory *, uint64_t source, unsigned which, bool memory);
 bool x86_block_iret(X86System *, X86Memory *);
 bool x86_block_fx(X86System *, X86Memory *, uint64_t va, unsigned field, X86Step *failure);
-void x86_block_cpuid(X86System *);
+void x86_block_cpuid(X86System *, X86Memory *);
 bool x86_block_monitor(X86System *, X86Memory *, unsigned m, bool addr32);
 bool x86_block_table(X86System *, X86Memory *, uint64_t, unsigned operation, bool memory);
 bool x86_block_far_return(X86System *, X86Memory *);

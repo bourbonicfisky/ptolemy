@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Apple Silicon Hypervisor.framework (HVF) Stage-2 + EL1 4 KiB shadow MMU
-// execution engine for 32-bit compatibility user mode (!wide && user).
+// execution engine for 32-bit compat and 64-bit user mode (user && paging).
 // Included by x86-dbt.c when PT_X86_HVF is defined.
 #pragma once
 #ifdef PT_X86_HVF
@@ -12,7 +12,7 @@ enum {
     HVF_SLOTS         = 32,
     HVF_SETS          = 65536,
     HVF_WAYS          = 4,
-    HVF_L3_POOL_PAGES = 4096,               // 16 MiB of 4 KiB L3 tables (8 GiB coverage)
+    HVF_PT_POOL_PAGES = 8192,               // 32 MiB of 4 KiB L1/L2/L3 tables
     HVF_ARENA_WORDS   = 32 << 20,           // 128 MiB HVF code arena (100% within ±32M B range)
     HVF_L1JC_STRIDE   = 135168u,            // 33 * 4 KiB (>= sizeof(FastL1JC))
     HVF_L2JC_STRIDE   = 561152u,            // 137 * 4 KiB (>= sizeof(FastL2JC))
@@ -21,15 +21,17 @@ enum {
     HVF_O_TLBI        = 0x0001000u,         // 4 KiB TLBI stubs (vmalle1is, vae1is, aside1is)
     HVF_O_SYS         = 0x0002000u,         // 4 KiB X86System shadow
     HVF_O_SLICE       = 0x0003000u,         // 4 KiB Slice shadow
-    HVF_O_PT_ROOTS    = 0x0004000u,         // 32 * 5 * 4 KiB = 640 KiB (L1 + 4x L2 per slot)
-    HVF_O_L1JC        = 0x00B0000u,         // 32 * HVF_L1JC_STRIDE = 0x420000
-    HVF_O_L2JC        = 0x04D0000u,         // 32 * HVF_L2JC_STRIDE = 0x1120000
-    HVF_O_L3_POOL     = 0x1600000u,         // 4096 * 4 KiB = 16 MiB (0x1000000)
-    HVF_O_CODE        = 0x2600000u,         // 128 MiB ARM64 code arena (0x8000000)
+    HVF_O_TTBR1       = 0x0004000u,         // 4 KiB shared TTBR1_EL1 L1 table (T1SZ=28, engine at l1[8])
+    HVF_O_PT_ROOTS    = 0x0005000u,         // 32 * 4 KiB = 128 KiB (48-bit L0 root per slot)
+    HVF_O_L1JC        = 0x0030000u,         // 32 * HVF_L1JC_STRIDE = 0x420000
+    HVF_O_L2JC        = 0x0450000u,         // 32 * HVF_L2JC_STRIDE = 0x1120000
+    HVF_O_PT_POOL     = 0x1570000u,         // 8192 * 4 KiB = 32 MiB (0x2000000)
+    HVF_O_CODE        = 0x3570000u,         // 128 MiB ARM64 code arena (0x8000000)
     HVF_ENG_SIZE      = HVF_O_CODE + (HVF_ARENA_WORDS * 4u)
 };
 
-#define HVF_ENG_VA (UINT64_C(8) << 30)      // 8 GiB VA/IPA (above 0..4 GiB guest VA + 4..5 GiB alias)
+#define HVF_ENG_IPA_BASE (UINT64_C(8) << 30)                // 8 GiB IPA base for engine mappings
+#define HVF_ENG_VA       UINT64_C(0xfffffff200000000)       // TTBR1_EL1 (T1SZ=28, l1[8], 1 GiB global block)
 
 _Static_assert(sizeof(X86System) <= 4096, "X86System exceeds HVF_O_SYS page");
 // The upper half of the Slice page holds the SMP clock base for inline
@@ -38,9 +40,9 @@ enum { HVF_SLICE_CLOCK = 2048 };
 _Static_assert(sizeof(Slice) <= HVF_SLICE_CLOCK, "Slice overlaps the HVF clock base");
 _Static_assert(sizeof(FastL1JC) <= HVF_L1JC_STRIDE, "FastL1JC exceeds HVF_L1JC_STRIDE");
 _Static_assert(sizeof(FastL2JC) <= HVF_L2JC_STRIDE, "FastL2JC exceeds HVF_L2JC_STRIDE");
-_Static_assert(HVF_O_PT_ROOTS + HVF_SLOTS * 5u * 4096u <= HVF_O_L1JC, "HVF PT roots overlap L1JC");
+_Static_assert(HVF_O_PT_ROOTS + HVF_SLOTS * 4096u <= HVF_O_L1JC, "HVF PT roots overlap L1JC");
 _Static_assert(HVF_O_L1JC + HVF_SLOTS * HVF_L1JC_STRIDE <= HVF_O_L2JC, "HVF L1JC overlaps L2JC");
-_Static_assert(HVF_O_L2JC + HVF_SLOTS * HVF_L2JC_STRIDE <= HVF_O_L3_POOL, "HVF L2JC overlaps L3 pool");
+_Static_assert(HVF_O_L2JC + HVF_SLOTS * HVF_L2JC_STRIDE <= HVF_O_PT_POOL, "HVF L2JC overlaps PT pool");
 _Static_assert((HVF_ENG_SIZE & 16383u) == 0, "HVF_ENG_SIZE must be 16 KiB aligned");
 _Static_assert(HVF_ENG_SIZE <= (1u << 30), "HVF engine exceeds single 1 GiB L1 block");
 
@@ -61,15 +63,15 @@ typedef struct {
 } HVFBlock;
 
 typedef struct {
+    uint64_t pc;
     uint32_t start_word, end_word;
-    uint32_t pc;
     uint8_t count;
     uint8_t offsets[MAX_INS];
     uint16_t arm_off[MAX_INS + 1];
 } HVFAllocEntry;
 
 typedef struct {
-    bool valid, pt_dirty, code_dirty;
+    bool valid, wide, pt_dirty, code_dirty;
     bool jc_has_math;
     uint64_t cr3, cr0, cr4, efer, lru;
     uint32_t mxcsr_ctl, valid_tag;
@@ -87,6 +89,7 @@ typedef struct X86HVF {
     bool vm_ok, ram_mapped, as16, disabled;
     bool pt_dirty, code_dirty, arena_dirty;
     bool tso, tsc_inline, smp_ready;
+    uint64_t local_hits, peer_hits, disk_hits;
     unsigned index;      // engine number inside the process-wide VM
     uint64_t ipa;        // where this engine sits in guest-physical space
     unsigned asid_first, asid_next, asid_last;
@@ -95,6 +98,8 @@ typedef struct X86HVF {
     // invalidated by writing to such a page.
     uint32_t *pt_mark;
     size_t pt_mark_cap;
+    uint32_t ext_pfns[64];
+    uint32_t ext_pfn_wr;
     uint64_t stub_x0;    // x0 as the last stub left it
     uint64_t vt_distance; // mach_absolute_time() - CNTVCT_EL0 the vCPU offset was set from
     uint32_t ext_slots;
@@ -108,7 +113,7 @@ typedef struct X86HVF {
     uint64_t stats_refused[4];
     struct { uint32_t vpn, n; } refused_top[64];
     uint32_t stop_hist[65536];
-    unsigned l3_used;
+    unsigned pt_pool_used;
     uint32_t tramp[TRAMP_COUNT];
     uint32_t *code;
     uint32_t code_used, tramp_words;
@@ -124,14 +129,11 @@ typedef struct X86HVF {
     uint64_t stats_entries, stats_steps, stats_faults_filled, stats_faults_exit, stats_flushes;
 } X86HVF;
 
-static inline uint64_t *hvf_slot_l1(X86HVF *h, unsigned s)
-{
-    return (uint64_t *)(h->eng + HVF_O_PT_ROOTS + (size_t)s * 5u * 4096u);
-}
+#include "x86-hvf-cache.h"
 
-static inline uint64_t *hvf_slot_l2(X86HVF *h, unsigned s, unsigned g)
+static inline uint64_t *hvf_slot_l0(X86HVF *h, unsigned s)
 {
-    return (uint64_t *)(h->eng + HVF_O_PT_ROOTS + ((size_t)s * 5u + 1u + g) * 4096u);
+    return (uint64_t *)(h->eng + HVF_O_PT_ROOTS + (size_t)s * 4096u);
 }
 
 // The engine is at the same guest-virtual address on every vCPU. Its
@@ -179,12 +181,12 @@ static inline void hvf_tlbi_all(X86HVF *h)
     hvf_run_tlbi_stub(h, 0x00, 0);
 }
 
-static inline void hvf_tlbi_va(X86HVF *h, unsigned asid, uint32_t va)
+static inline void hvf_tlbi_va(X86HVF *h, unsigned asid, uint64_t va, bool wide)
 {
-    uint64_t op = ((uint64_t)asid << 48) | ((uint64_t)(va >> 12) & UINT64_C(0xfffffffffff));
+    uint64_t op = ((uint64_t)asid << 48) | ((va >> 12) & UINT64_C(0xfffffffffff));
     hvf_run_tlbi_stub(h, 0x40, op);
-    if (va < (1u << 30)) {
-        uint64_t alias = ((uint64_t)asid << 48) | ((((uint64_t)va + (UINT64_C(4) << 30)) >> 12) & UINT64_C(0xfffffffffff));
+    if (!wide && va < (UINT64_C(1) << 30)) {
+        uint64_t alias = ((uint64_t)asid << 48) | (((va + (UINT64_C(4) << 30)) >> 12) & UINT64_C(0xfffffffffff));
         hvf_run_tlbi_stub(h, 0x40, alias);
     }
 }
@@ -204,7 +206,7 @@ static inline unsigned hvf_alloc_asid(X86HVF *h)
 static inline void hvf_slot_clear_pt(X86HVF *h, HVFSlot *sl)
 {
     unsigned si = (unsigned)(sl - h->slots);
-    memset(hvf_slot_l2(h, si, 0), 0, 4u * 4096u);
+    memset(hvf_slot_l0(h, si), 0, 4096u);
     sl->asid = hvf_alloc_asid(h);
     sl->pt_dirty = false;
 }
@@ -228,11 +230,10 @@ static inline void hvf_slot_clear_code(X86HVF *h, HVFSlot *sl)
 
 static inline void hvf_flush_all_pt_now(X86HVF *h)
 {
-    for (unsigned i = 0; i < HVF_SLOTS; i++) {
-        memset(hvf_slot_l2(h, i, 0), 0, 4u * 4096u);
+    memset(hvf_slot_l0(h, 0), 0, (size_t)HVF_SLOTS * 4096u);
+    for (unsigned i = 0; i < HVF_SLOTS; i++)
         h->slots[i].pt_dirty = false;
-    }
-    h->l3_used = 0;
+    h->pt_pool_used = 0;
     hvf_tlbi_all(h);
     for (unsigned i = 0; i < HVF_SLOTS; i++) {
         if (h->slots[i].valid) h->slots[i].asid = hvf_alloc_asid(h);
@@ -302,6 +303,7 @@ static void hvf_init_trampolines(X86HVF *h)
     transfer(&e, false, 0, 20, offsetof(Slice, exit_block), 8);
     transfer(&e, false, 12, 20, offsetof(Slice, remaining), 8);
     word(&e, 0xd51b443fu); // msr fpsr,xzr
+    word(&e, 0xd2800012u); // movz x18,#0 (fl_op=0)
     word(&e, 0xa9405a75u); // ldp x21,x22,[x19,#0]
     word(&e, 0xa9416277u); // ldp x23,x24,[x19,#16]
     word(&e, 0xa9426a79u); // ldp x25,x26,[x19,#32]
@@ -339,19 +341,23 @@ static void hvf_init_trampolines(X86HVF *h)
     word(&e, 0xa903727bu); // stp x27,x28,[x19,#48]
     word(&e, 0x91000269u | ((uint32_t)offsetof(X86System, xmm) << 10));
     emit_xmm_sync(&e, true, 9);
+    word(&e, 0xa9053a8du); // stp x13,x14,[x20,#80] (fl_a, fl_b)
+    word(&e, 0xa9064a9du); // stp x29,x18,[x20,#96] (fl_res, fl_op)
     transfer(&e, true, 12, 20, offsetof(Slice, remaining), 8);
     transfer(&e, true, 0, 20, offsetof(Slice, exit_reason), 4);
     word(&e, 0xd4200000u); // brk #0 (clean exit to host!)
 
-    // TRAMP_FLAGS: identical pure ARM64 lazy flag materializer!
+    // TRAMP_FLAGS: pure ARM64 register-resident lazy flag materializer!
+    // Inputs in registers: x13=fl_a, x14=fl_b, x29=fl_res, x18=fl_op.
     h->tramp[TRAMP_FLAGS] = e.len;
-    transfer(&e, false, 17, 20, offsetof(Slice, fl_op), 8);
-    transfer(&e, true, 31, 20, offsetof(Slice, fl_op), 8);
+    word(&e, 0x2a1203f1u); // mov w17,w18
+    word(&e, 0xd2800012u); // movz x18,#0 (fl_op=0)
     transfer(&e, false, 9, 19, offsetof(X86System, frame.rflags), 8);
     word(&e, 0x71003a3fu); // cmp w17,#14
     unsigned br_not_sub32 = e.len;
     word(&e, 0x54000001u); // b.ne not_sub32
-    word(&e, 0xa9452e8au); // ldp x10,x11,[x20,#80]
+    mov(&e, 10, 13);
+    mov(&e, 11, 14);
     word(&e, 0xd2800011u | ((CF | PF | AF | ZF | SF | OF) << 5));
     word(&e, 0x8a310129u); // bic x9,x9,x17
     word(&e, 0x6b0b0151u); // subs w17,w10,w11
@@ -378,7 +384,8 @@ static void hvf_init_trampolines(X86HVF *h)
     word(&e, 0x71002a3fu); // cmp w17,#10
     unsigned br_not_add32 = e.len;
     word(&e, 0x54000001u);
-    word(&e, 0xa9452e8au);
+    mov(&e, 10, 13);
+    mov(&e, 11, 14);
     word(&e, 0xd2800011u | ((CF | PF | AF | ZF | SF | OF) << 5));
     word(&e, 0x8a310129u);
     word(&e, 0x2b0b0151u); // adds w17,w10,w11
@@ -405,7 +412,7 @@ static void hvf_init_trampolines(X86HVF *h)
     word(&e, 0x71001a3fu); // cmp w17,#6
     unsigned br_not_log32 = e.len;
     word(&e, 0x54000001u);
-    transfer(&e, false, 17, 20, offsetof(Slice, fl_res), 4);
+    word(&e, 0x2a1d03f1u); // mov w17,w29
     word(&e, 0xd280000au | ((CF | PF | AF | ZF | SF | OF) << 5));
     word(&e, 0x8a2a0129u);
     word(&e, 0x7100023fu);
@@ -427,7 +434,7 @@ static void hvf_init_trampolines(X86HVF *h)
     word(&e, 0xd280000au | ((PF | AF | ZF | SF | OF) << 5));
     word(&e, 0xb2410129u);
     word(&e, 0x8a2a0129u);
-    transfer(&e, false, 10, 20, offsetof(Slice, fl_res), 8);
+    mov(&e, 10, 29);
     word(&e, 0x4a4a114bu);
     word(&e, 0x12000d6bu);
     word(&e, 0x5292cd2au);
@@ -442,7 +449,7 @@ static void hvf_init_trampolines(X86HVF *h)
     word(&e, 0x7100223fu);
     unsigned br_arith32 = e.len;
     word(&e, 0x54000002u);
-    transfer(&e, false, 10, 20, offsetof(Slice, fl_res), 4);
+    word(&e, 0x2a1d03eau); // mov w10,w29
     word(&e, 0x7100015fu);
     word(&e, 0x1a9f17eau);
     word(&e, 0xaa0a1929u);
@@ -451,7 +458,8 @@ static void hvf_init_trampolines(X86HVF *h)
     transfer(&e, true, 9, 19, offsetof(X86System, frame.rflags), 8);
     word(&e, 0xd65f03c0u);
     e.words[br_arith32] |= (e.len - br_arith32) << 5;
-    word(&e, 0xa9452e8au);
+    mov(&e, 10, 13);
+    mov(&e, 11, 14);
     word(&e, 0x721e023fu);
     unsigned br_sub32 = e.len;
     word(&e, 0x54000001u);
@@ -480,7 +488,7 @@ static void hvf_init_trampolines(X86HVF *h)
     word(&e, 0x7100223fu);
     unsigned br_arith = e.len;
     word(&e, 0x54000002u);
-    transfer(&e, false, 10, 20, offsetof(Slice, fl_res), 8);
+    mov(&e, 10, 29);
     word(&e, 0x9acb214au);
     word(&e, 0xf100015fu);
     word(&e, 0x1a9f17eau);
@@ -493,7 +501,8 @@ static void hvf_init_trampolines(X86HVF *h)
     word(&e, 0x721e023fu);
     unsigned br_sub = e.len;
     word(&e, 0x54000001u);
-    word(&e, 0xa945468au);
+    mov(&e, 10, 13);
+    mov(&e, 17, 14);
     word(&e, 0x9acb214au);
     word(&e, 0x9acb2231u);
     word(&e, 0xab11014au);
@@ -501,7 +510,8 @@ static void hvf_init_trampolines(X86HVF *h)
     unsigned br_fin = e.len;
     word(&e, 0x14000000u);
     e.words[br_sub] |= (e.len - br_sub) << 5;
-    word(&e, 0xa945468au);
+    mov(&e, 10, 13);
+    mov(&e, 17, 14);
     word(&e, 0x9acb214au);
     word(&e, 0x9acb2231u);
     word(&e, 0xeb11014au);
@@ -517,8 +527,9 @@ static void hvf_init_trampolines(X86HVF *h)
     word(&e, 0xaa0b1d29u);
     word(&e, 0x1a9f77eau);
     word(&e, 0xaa0a2d29u);
-    word(&e, 0xa9452e8au);
-    transfer(&e, false, 17, 20, offsetof(Slice, fl_res), 8);
+    mov(&e, 10, 13);
+    mov(&e, 11, 14);
+    mov(&e, 17, 29);
     word(&e, 0x4a0b014au);
     word(&e, 0x4a11014au);
     word(&e, 0x121c014au);
@@ -544,24 +555,92 @@ static void hvf_init_trampolines(X86HVF *h)
     word(&e, 0x1aca216bu);
     word(&e, 0x5280080au);
     word(&e, 0x4b0b014bu);
-    transfer(&e, false, 10, 20, offsetof(Slice, fl_res), 8);
+    mov(&e, 10, 29);
     word(&e, 0x9acb214au);
     word(&e, 0xf100015fu);
     word(&e, 0x1a9f17eau);
     word(&e, 0xaa0a1929u);
     word(&e, 0x1a9f57f1u);
     word(&e, 0xaa111d29u);
-    word(&e, 0xa945468au);
+    mov(&e, 10, 13);
+    mov(&e, 17, 14);
     word(&e, 0x9ad12551u);
     word(&e, 0x92400231u);
     word(&e, 0xaa110129u);
-    transfer(&e, false, 17, 20, offsetof(Slice, fl_res), 8);
+    mov(&e, 17, 29);
     word(&e, 0xca11014au);
     word(&e, 0x9acb214au);
     word(&e, 0xd37ffd4au);
     word(&e, 0xaa0a2d29u);
     transfer(&e, true, 9, 19, offsetof(X86System, frame.rflags), 8);
     word(&e, 0xd65f03c0u);
+
+    // TRAMP_CF: materialize ONLY CF from register-resident lazy flags into
+    // [x19, #rflags] bit 0, preserving x13/x14/x29/x18 so subsequent memory
+    // faults in INC/DEC [mem] still flush exact prior flags.
+    h->tramp[TRAMP_CF] = e.len;
+    word(&e, 0x53027e51u); // lsr w17,w18,#2 (cls)
+    word(&e, 0x5100122au); // sub w10,w17,#4
+    word(&e, 0x7100055fu); // cmp w10,#1
+    unsigned cf_ret = e.len;
+    word(&e, 0x54000009u); // b.ls ret_done (INC/DEC: CF already in rflags)
+    word(&e, 0x7100063fu); // cmp w17,#1
+    unsigned cf_zero = e.len;
+    word(&e, 0x54000000u); // b.eq zero (LOGIC: CF=0)
+    word(&e, 0x7100223fu); // cmp w17,#8
+    unsigned cf_shift = e.len;
+    word(&e, 0x54000000u); // b.eq shift
+    word(&e, 0x1200064au); // and w10,w18,#3 (wc)
+    word(&e, 0x7100095fu); // cmp w10,#2
+    unsigned cf_gen = e.len;
+    word(&e, 0x54000001u); // b.ne gen (non-32-bit)
+    word(&e, 0x71000a3fu); // cmp w17,#2
+    unsigned cf_sub32 = e.len;
+    word(&e, 0x54000001u); // b.ne sub32
+    word(&e, 0x2b0e01bfu); // adds wzr,w13,w14
+    word(&e, 0x1a9f37eau); // cset w10,cs
+    unsigned cf_st1 = e.len;
+    word(&e, 0x14000000u); // b store
+    e.words[cf_sub32] |= (e.len - cf_sub32) << 5;
+    word(&e, 0x6b0e01bfu); // subs wzr,w13,w14
+    word(&e, 0x1a9f27eau); // cset w10,cc
+    unsigned cf_st2 = e.len;
+    word(&e, 0x14000000u); // b store
+    e.words[cf_gen] |= (e.len - cf_gen) << 5;
+    word(&e, 0x5280010bu); // movz w11,#8
+    word(&e, 0x1aca216bu); // lslv w11,w11,w10
+    word(&e, 0x5280080au); // movz w10,#64
+    word(&e, 0x4b0b014bu); // sub w11,w10,w11
+    word(&e, 0x9acb21aau); // lslv x10,x13,x11
+    word(&e, 0x9acb21cbu); // lslv x11,x14,x11
+    word(&e, 0x71000a3fu); // cmp w17,#2
+    unsigned cf_subg = e.len;
+    word(&e, 0x54000001u); // b.ne subg
+    word(&e, 0xab0b015fu); // adds xzr,x10,x11
+    word(&e, 0x1a9f37eau); // cset w10,cs
+    unsigned cf_st3 = e.len;
+    word(&e, 0x14000000u); // b store
+    e.words[cf_subg] |= (e.len - cf_subg) << 5;
+    word(&e, 0xeb0b015fu); // subs xzr,x10,x11
+    word(&e, 0x1a9f27eau); // cset w10,cc
+    unsigned cf_st4 = e.len;
+    word(&e, 0x14000000u); // b store
+    e.words[cf_zero] |= (e.len - cf_zero) << 5;
+    word(&e, 0xd280000au); // movz x10,#0
+    unsigned cf_st5 = e.len;
+    word(&e, 0x14000000u); // b store
+    e.words[cf_shift] |= (e.len - cf_shift) << 5;
+    word(&e, 0x9ace25aau); // lsrv x10,x13,x14
+    e.words[cf_st1] |= (e.len - cf_st1) & 0x3ffffffu;
+    e.words[cf_st2] |= (e.len - cf_st2) & 0x3ffffffu;
+    e.words[cf_st3] |= (e.len - cf_st3) & 0x3ffffffu;
+    e.words[cf_st4] |= (e.len - cf_st4) & 0x3ffffffu;
+    e.words[cf_st5] |= (e.len - cf_st5) & 0x3ffffffu;
+    transfer(&e, false, 9, 19, offsetof(X86System, frame.rflags), 8);
+    word(&e, 0xb3400149u); // bfi x9,x10,#0,#1
+    transfer(&e, true, 9, 19, offsetof(X86System, frame.rflags), 8);
+    e.words[cf_ret] |= (e.len - cf_ret) << 5;
+    word(&e, 0xd65f03c0u); // ret
 
     // TRAMP_FAIL: x1=j, x2=b->pc, x3=b, x4=offsets[j], w16=count
     h->tramp[TRAMP_FAIL] = e.len;
@@ -581,6 +660,51 @@ static void hvf_init_trampolines(X86HVF *h)
     word(&e, 0xd2800020u); // movz x0,#1
     word(&e, 0x14000000u | (((int32_t)h->tramp[TRAMP_EXIT] - (int32_t)e.len) & 0x3ffffffu));
 
+    // TRAMP_X87_LD80: convert 80-bit s->st[w10] to IEEE binary64 in d2.
+    // Input: w10 = slot 0..7, x19 = X86System*. Output: d2 = double, w10 = 1(ok)/0(fail).
+    // Preserves ALL registers except x1, x2, x10, d2 and NZCV.
+    h->tramp[TRAMP_X87_LD80] = e.len;
+    word(&e, 0x91000261u | ((uint32_t)offsetof(X86System, st) << 10)); // add x1,x19,#st
+    word(&e, 0x8b0a0942u); // add x2,x10,x10,lsl #2 (5*slot)
+    word(&e, 0x8b020421u); // add x1,x1,x2,lsl #1 (&st[slot])
+    word(&e, 0xf9400022u); // ldr x2,[x1] (64-bit mantissa)
+    word(&e, 0x7940102au); // ldrh w10,[x1,#8] (exp_sign)
+    word(&e, 0x12003941u); // and w1,w10,#0x7fff (exp)
+    word(&e, 0x530f7d4au); // lsr w10,w10,#15
+    word(&e, 0xd341014au); // lsl x10,x10,#63 (sign<<63)
+    unsigned ld80_nz = e.len;
+    word(&e, 0x35000001u); // cbnz w1,ld80_nz
+    unsigned ld80_f0 = e.len;
+    word(&e, 0xb5000002u); // cbnz x2,ld80_fail (subnormal)
+    word(&e, 0x9e670142u); // fmov d2,x10
+    word(&e, 0x5280002au); // movz w10,#1
+    word(&e, 0xd65f03c0u); // ret
+    e.words[ld80_nz] |= ((e.len - ld80_nz) & 0x7ffffu) << 5;
+    unsigned ld80_f1 = e.len;
+    word(&e, 0xb6f80002u); // tbz x2,#63,ld80_fail (unnormal)
+    word(&e, 0x51400c21u); // sub w1,w1,#3,lsl #12 (-12288)
+    word(&e, 0x51300021u); // sub w1,w1,#0xc00 (-3072 -> total -15360)
+    word(&e, 0x51000421u); // sub w1,w1,#1 (e - 1)
+    word(&e, 0x711ff03fu); // cmp w1,#2044 (require 1 <= e <= 2045)
+    unsigned ld80_f2 = e.len;
+    word(&e, 0x54000008u); // b.hi ld80_fail
+    word(&e, 0x8b01d14au); // add x10,x10,x1,lsl #52
+    word(&e, 0xd34bfc41u); // lsr x1,x2,#11 (53-bit mantissa)
+    word(&e, 0x92402842u); // and x2,x2,#0x7ff (low 11 bits)
+    word(&e, 0x36000041u); // tbz w1,#0,+8 (skip add if lsb==0)
+    word(&e, 0x91000442u); // add x2,x2,#1
+    word(&e, 0xf110005fu); // cmp x2,#0x400
+    word(&e, 0x9a819421u); // cinc x1,x1,hi (csinc x1,x1,x1,ls)
+    word(&e, 0x8b01014au); // add x10,x10,x1
+    word(&e, 0x9e670142u); // fmov d2,x10
+    word(&e, 0x5280002au); // movz w10,#1
+    word(&e, 0xd65f03c0u); // ret
+    e.words[ld80_f0] |= ((e.len - ld80_f0) & 0x7ffffu) << 5;
+    e.words[ld80_f1] |= ((e.len - ld80_f1) & 0x3fffu) << 5;
+    e.words[ld80_f2] |= ((e.len - ld80_f2) & 0x7ffffu) << 5;
+    word(&e, 0x5280000au); // movz w10,#0
+    word(&e, 0xd65f03c0u); // ret
+
     memcpy(h->code, e.words, 4u * e.len);
     sys_icache_invalidate(h->code, 4u * e.len);
     h->tramp_words = e.len;
@@ -593,6 +717,7 @@ static void hvf_vm_release(unsigned index)
     os_unfair_lock_lock(&hvf_vm.lock);
     hvf_vm.used &= ~(1u << index);
     if (hvf_vm.refs && !--hvf_vm.refs) {
+        hc_stop();
         hv_vm_destroy();
         hvf_vm.ram = NULL;
         hvf_vm.size = 0;
@@ -679,7 +804,7 @@ static X86HVF *x86_hvf_ensure(X86HVF **hp, X86Memory *mem)
             hvf_flush_all_pt_now(h);
             hvf_flush_arena_now(h);
         }
-        if (((uintptr_t)mem->ram & 16383u) || (mem->size & 16383u) || mem->size > (UINT64_C(4) << 30))
+        if (((uintptr_t)mem->ram & 16383u) || (mem->size & 16383u) || mem->size > (UINT64_C(6) << 30))
             return NULL;
         if (hv_vm_map(mem->ram, 0, mem->size, HV_MEMORY_READ | HV_MEMORY_WRITE) != HV_SUCCESS) {
             h->disabled = true;
@@ -695,7 +820,7 @@ static X86HVF *x86_hvf_ensure(X86HVF **hp, X86Memory *mem)
     *hp = h;
     const char *env = getenv("PT_XNU_HVF");
     if (env && atoi(env) == 0) { h->disabled = true; return NULL; }
-    if (((uintptr_t)mem->ram & 16383u) || (mem->size & 16383u) || mem->size > (UINT64_C(4) << 30)) {
+    if (((uintptr_t)mem->ram & 16383u) || (mem->size & 16383u) || mem->size > (UINT64_C(6) << 30)) {
         h->disabled = true;
         return NULL;
     }
@@ -711,10 +836,10 @@ static X86HVF *x86_hvf_ensure(X86HVF **hp, X86Memory *mem)
     }
     hvf_vm.refs++;
     hvf_vm.used |= 1u << index;
-    if (first) { hvf_vm.ram = mem->ram; hvf_vm.size = mem->size; }
+    if (first) { hc_start(); hvf_vm.ram = mem->ram; hvf_vm.size = mem->size; }
     os_unfair_lock_unlock(&hvf_vm.lock);
     h->index = index;
-    h->ipa = HVF_ENG_VA + ((uint64_t)index << 30);
+    h->ipa = HVF_ENG_IPA_BASE + ((uint64_t)index << 30);
     h->eng = mmap(NULL, HVF_ENG_SIZE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     h->block_data = calloc((size_t)HVF_SETS * HVF_WAYS, sizeof(HVFBlockData));
     h->alloc_cap = 65536;
@@ -754,13 +879,13 @@ static X86HVF *x86_hvf_ensure(X86HVF **hp, X86Memory *mem)
         h->slots[i].l2 = (FastL2JC *)(h->eng + HVF_O_L2JC + (size_t)i * HVF_L2JC_STRIDE);
         l1_jc_init(h->slots[i].l1);
         l2_jc_init(h->slots[i].l2);
-        uint64_t *l1 = hvf_slot_l1(h, i);
-        for (unsigned g = 0; g < 4; g++)
-            l1[g] = hvf_eng_ipa(h, hvf_slot_l2(h, i, g)) | 3u;
-        l1[4] = l1[0]; // 4..5 GiB alias for 32-bit wrap
-        // Engine 1 GiB global block at VA 8 GiB: UXN=1, PXN=0, AF=1, SH=IS, Attr0=Normal WB, nG=0
-        l1[8] = h->ipa | (UINT64_C(1) << 54) | (1u << 10) | (3u << 8) | 1u;
+        memset(hvf_slot_l0(h, i), 0, 4096u);
     }
+    // Shared TTBR1_EL1 L1 table (T1SZ=28, 36-bit high VA): map 1 GiB engine block at l1[8] = HVF_ENG_VA.
+    // UXN=1, PXN=0, nG=0 (global), AF=1, SH=IS, Attr0=Normal WB, L1 block.
+    uint64_t *t1 = (uint64_t *)(h->eng + HVF_O_TTBR1);
+    memset(t1, 0, 4096u);
+    t1[8] = h->ipa | (UINT64_C(1) << 54) | (1u << 10) | (3u << 8) | 1u;
     // EL1 exception vectors: brk #(16+v) (Data Abort EL1h = v=4 -> brk #20)
     uint32_t *vec = (uint32_t *)(h->eng + HVF_O_VEC);
     for (unsigned v = 0; v < 16; v++)
@@ -791,12 +916,17 @@ static X86HVF *x86_hvf_ensure(X86HVF **hp, X86Memory *mem)
 
     hv_vcpu_set_trap_debug_exceptions(h->vcpu, true);
     hv_vcpu_set_sys_reg(h->vcpu, HV_SYS_REG_MAIR_EL1, 0xffu);
-    // 4 KiB granule (TG0=0), 36-bit VA (T0SZ=28), Inner/Outer WBWA, IS, EPD1=1, IPS=40-bit (2), 16-bit ASID
+    // TTBR0: 4 KiB granule (TG0=0), 48-bit VA (T0SZ=16, 4-level L0..L3), Inner/Outer WBWA, IS.
+    // TTBR1: 4 KiB granule (TG1=2), 36-bit VA (T1SZ=28, 3-level L1..L3), Inner/Outer WBWA, IS, A1=0 (TTBR0 ASID).
+    // IPS=40-bit (2), 16-bit ASID (when supported).
     hv_vcpu_set_sys_reg(h->vcpu, HV_SYS_REG_TCR_EL1,
-                        28u | (1u << 8) | (1u << 10) | (3u << 12) | (1u << 23) | (UINT64_C(2) << 32) |
+                        16u | (1u << 8) | (1u << 10) | (3u << 12) |
+                        (28u << 16) | (1u << 24) | (1u << 26) | (3u << 28) |
+                        (UINT64_C(2) << 30) | (UINT64_C(2) << 32) |
                         ((uint64_t)h->as16 << 36));
     hv_vcpu_set_sys_reg(h->vcpu, HV_SYS_REG_TTBR0_EL1,
-                        hvf_eng_ipa(h, hvf_slot_l1(h, 0)) | ((uint64_t)(h->asid_first - 1u) << 48));
+                        hvf_eng_ipa(h, hvf_slot_l0(h, 0)) | ((uint64_t)(h->asid_first - 1u) << 48));
+    hv_vcpu_set_sys_reg(h->vcpu, HV_SYS_REG_TTBR1_EL1, hvf_eng_ipa(h, t1));
     hv_vcpu_set_sys_reg(h->vcpu, HV_SYS_REG_VBAR_EL1, HVF_ENG_VA + HVF_O_VEC);
     hv_vcpu_set_sys_reg(h->vcpu, HV_SYS_REG_CPACR_EL1, 3u << 20); // Enable FP/NEON at EL1
     hv_vcpu_set_reg(h->vcpu, HV_REG_FPCR, 0);
@@ -815,6 +945,8 @@ static void x86_hvf_destroy(X86HVF *h)
 {
     if (!h) return;
     if (h->vm_ok) {
+        if (hc.trace) fprintf(stderr,"HVF cache engine%u local=%llu peer=%llu disk=%llu\n",
+                              h->index,h->local_hits,h->peer_hits,h->disk_hits);
         hv_vcpu_destroy(h->vcpu);
         hv_vm_unmap(h->ipa, HVF_ENG_SIZE);
         hvf_vm_release(h->index);
@@ -829,18 +961,66 @@ static void x86_hvf_destroy(X86HVF *h)
 static inline bool hvf_is_x87_trans(uint64_t imm)
 {
     unsigned op = (unsigned)(imm >> 8), m = (unsigned)(imm & 255);
-    return op == 0xd9 && (m == 0xf0 || m == 0xf1 || m == 0xf3 || m == 0xf9 || m >= 0xfc);
+    return op == 0xd9 && ((m >= 0xe9 && m <= 0xed) || m == 0xf0 || m == 0xf1 || m == 0xf3 || m == 0xf9 || m >= 0xfc);
+}
+
+static bool hvf_ext_to_double(const uint8_t in[10], double *out)
+{
+    uint16_t exponent;
+    uint64_t mantissa;
+    memcpy(&mantissa, in, 8);
+    memcpy(&exponent, in + 8, 2);
+    uint64_t bits = ((uint64_t)exponent & 32768u) << 48;
+    exponent &= 32767u;
+    if (!exponent && !mantissa) { memcpy(out, &bits, 8); return true; }
+    if (!(mantissa >> 63)) return false;
+    if (exponent == 32767u) return false;
+    int e = (int)exponent - 16383 + 1023;
+    if (e >= 2047) return false;
+    if (e < -52) { memcpy(out, &bits, 8); return true; }
+    unsigned shift = e > 0 ? 11u : (unsigned)(12 - e);
+    __uint128_t m = mantissa;
+    uint64_t rounded = (uint64_t)((m + (((__uint128_t)1 << (shift - 1)) - 1) + ((m >> shift) & 1u)) >> shift);
+    bits |= (e > 0 ? (uint64_t)(e - 1) << 52 : 0) + rounded;
+    memcpy(out, &bits, 8);
+    return isfinite(*out);
+}
+
+static inline bool hvf_x87_read_fp64(const X86System *s, unsigned idx, double *out)
+{
+    if (!(s->ftw & (1u << idx))) return false;
+    if (s->st_fp64_mask & (1u << idx)) {
+        *out = s->st_fp64[idx];
+        return isfinite(*out);
+    }
+    return hvf_ext_to_double(s->st[idx], out);
 }
 
 static bool hvf_exec_x87_trans(X86System *s, unsigned imm)
 {
-    if (!s->fpu_initialized || (s->cr0 & 12) || (s->fcw & 0x3f) != 0x3f) return false;
+    if (!s->fpu_initialized || (s->cr0 & 12)) return false;
     unsigned m = imm & 255u;
+    if (m >= 0xe9 && m <= 0xed) {
+        if (s->fcw & 0xc00u) return false;
+        unsigned top = ((s->fsw >> 11) + 7u) & 7u;
+        if (s->ftw & (1u << top)) return false;
+        static const uint64_t mantissa[5] = {
+            0xd49a784bcd1b8afeull, 0xb8aa3b295c17f0bcull,
+            0xc90fdaa22168c235ull, 0x9a209a84fbcff799ull,
+            0xb17217f7d1cf79acull
+        };
+        static const uint16_t exp[5] = { 16384, 16383, 16384, 16381, 16382 };
+        memcpy(s->st[top], &mantissa[m - 0xe9], 8);
+        memcpy(s->st[top] + 8, &exp[m - 0xe9], 2);
+        s->ftw |= (uint8_t)(1u << top);
+        s->st_fp64_mask &= (uint8_t)~(1u << top);
+        s->fsw = (uint16_t)((s->fsw & ~0x3800u) | (top << 11));
+        return true;
+    }
+    if ((s->fcw & 0x3f) != 0x3f) return false;
     unsigned top = (s->fsw >> 11) & 7u, next = (top + 1u) & 7u;
-    uint8_t mask = s->ftw & s->st_fp64_mask;
-    if (!(mask & (1u << top))) return false;
-    double value = s->st_fp64[top];
-    if (!isfinite(value)) return false;
+    double value;
+    if (!hvf_x87_read_fp64(s, top, &value)) return false;
     bool pop = (m == 0xf1 || m == 0xf9 || m == 0xf3);
     if (m == 0xfc) {
         switch ((s->fcw >> 10) & 3u) {
@@ -856,9 +1036,8 @@ static bool hvf_exec_x87_trans(X86System *s, unsigned imm)
     } else if (m == 0xf0) {
         value = expm1(value * 0x1.62e42fefa39efp-1);
     } else {
-        if (!(mask & (1u << next))) return false;
-        double y = s->st_fp64[next];
-        if (!isfinite(y)) return false;
+        double y;
+        if (!hvf_x87_read_fp64(s, next, &y)) return false;
         if (m == 0xfd) {
             if (!(y >= -32768.0 && y <= 32767.0)) return false;
             value = ldexp(value, (int)y);
@@ -892,12 +1071,12 @@ static inline bool hvf_can_emit_ins(const Ins *i, bool fast_x87)
         k == CLTS || k == SEG_LOAD || k == TABLE_LOAD ||
         k == SYSCALL64 || k == SYSRET64 ||
         k == SYSENTER32 || k == SYSEXIT32 || k == IRET64 || k == FAR_RETURN ||
-        k == DIV_WIDE || k == CMP_PAIR || k == POPFLAGS)
+        (k == DIV_WIDE && i->width != 8) || k == CMP_PAIR || k == POPFLAGS)
         return false;
     if (k == BIT && i->store) return false;
-    if ((k == MUL_PAIR || k == IMUL_PAIR) && i->width < 4) return false;
-    if (k == PUSH_MEMORY && i->width != 4) return false;
-    if (k == INDIRECT && i->call && i->width != 4) return false;
+    if (k == CLEAR_FLAG && i->imm == 512) return false;
+    if (k == PUSH_MEMORY && i->width != 4 && i->width != 8) return false;
+    if (k == INDIRECT && i->call && i->width != 4 && i->width != 8) return false;
     if (k == X87_OP && i->imm != 0xdfe0 && i->imm != 0x9b && !is_x87_cw(i) &&
         !(fast_x87 && (i->imm == 0xd9fa || i->imm == 0xd9f8 || hvf_is_x87_trans(i->imm))))
         return false;
@@ -948,25 +1127,50 @@ static inline void hvf_record_pending(X86HVF *h, uint32_t vtag, uint64_t target_
     row[patch_word & (LINK_WAYS - 1)] = (PendingLink){ .target_pc = target_pc, .patch_word = patch_word, .valid_tag = vtag };
 }
 
-// Returns 0=new leaf, 1=replaced existing leaf (needs TLBI), 2=flushed L3 pool (TTBR0 changed).
-static int hvf_map_page(X86HVF *h, HVFSlot *sl, uint32_t va, uint64_t pa, bool writable)
+static inline uint64_t *hvf_pool_alloc(X86HVF *h)
+{
+    uint64_t *p = (uint64_t *)(h->eng + HVF_O_PT_POOL + (size_t)(h->pt_pool_used++) * 4096u);
+    memset(p, 0, 4096u);
+    return p;
+}
+
+// Returns 0=new leaf, 1=replaced existing leaf (needs TLBI), 2=flushed PT pool (TTBR0 changed).
+static int hvf_map_page(X86HVF *h, HVFSlot *sl, uint64_t va, uint64_t pa, bool writable)
 {
     unsigned si = (unsigned)(sl - h->slots);
-    unsigned g = va >> 30;
-    unsigned l2_idx = (va >> 21) & 511u;
-    unsigned l3_idx = (va >> 12) & 511u;
-    uint64_t *l2 = hvf_slot_l2(h, si, g);
+    int status = 0;
+    if (h->pt_pool_used + 3u > HVF_PT_POOL_PAGES) {
+        hvf_flush_all_pt_now(h);
+        status = 2;
+    }
+    unsigned l0_idx = (unsigned)((va >> 39) & 511u);
+    unsigned l1_idx = (unsigned)((va >> 30) & 511u);
+    unsigned l2_idx = (unsigned)((va >> 21) & 511u);
+    unsigned l3_idx = (unsigned)((va >> 12) & 511u);
+    uint64_t *l0 = hvf_slot_l0(h, si);
+    uint64_t d0 = l0[l0_idx];
+    uint64_t *l1;
+    if (!(d0 & 1u)) {
+        l1 = hvf_pool_alloc(h);
+        l0[l0_idx] = hvf_eng_ipa(h, l1) | 3u;
+    } else {
+        l1 = (uint64_t *)(h->eng + ((d0 & UINT64_C(0xfffffffff000)) - h->ipa));
+    }
+    uint64_t d1 = l1[l1_idx];
+    uint64_t *l2;
+    if (!(d1 & 1u)) {
+        l2 = hvf_pool_alloc(h);
+        uint64_t entry = hvf_eng_ipa(h, l2) | 3u;
+        l1[l1_idx] = entry;
+        if (!sl->wide && l0_idx == 0 && l1_idx == 0)
+            l1[4] = entry; // 4..5 GiB alias for 32-bit wrap
+    } else {
+        l2 = (uint64_t *)(h->eng + ((d1 & UINT64_C(0xfffffffff000)) - h->ipa));
+    }
     uint64_t d2 = l2[l2_idx];
     uint64_t *l3;
-    int status = 0;
     if (!(d2 & 1u)) {
-        if (h->l3_used >= HVF_L3_POOL_PAGES) {
-            hvf_flush_all_pt_now(h);
-            d2 = l2[l2_idx];
-            status = 2;
-        }
-        l3 = (uint64_t *)(h->eng + HVF_O_L3_POOL + (size_t)(h->l3_used++) * 4096u);
-        memset(l3, 0, 4096);
+        l3 = hvf_pool_alloc(h);
         l2[l2_idx] = hvf_eng_ipa(h, l3) | 3u;
     } else {
         l3 = (uint64_t *)(h->eng + ((d2 & UINT64_C(0xfffffffff000)) - h->ipa));

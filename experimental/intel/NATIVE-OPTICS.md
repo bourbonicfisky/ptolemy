@@ -1444,6 +1444,253 @@ startup behavior. The host callback schedule affects observed latency.
   Include these when comparing runs. Fewer drops alone cannot establish
   that the source material was reproduced faithfully.
 
+### Checking hypervisor dispatch budgets
+
+Run `python3 -B jit/profile-map.py --hvf-budgets "$halo_log"` on one
+complete profiled HVF log. Each CSV row covers a virtual CPU over the
+entire session, including boot. `calls_under_32` counts dispatch limits
+of 1–31 instructions. A budget stop means the next block would have
+exceeded the remaining instruction limit. `empty_calls` counts the
+subset that executed no guest instructions, and `empty_pct` uses all
+recorded calls on that CPU as its denominator. These are dispatcher
+counts. They do not measure host time spent in the hypervisor or the
+frame rate. Compare them with the elapsed host time from halo-ready
+to halo-done and the guest's Timedemo.txt from the same run.
+
+If a block is too long, the translator can now finish its straight-line
+prefix with cached single instructions in the same dispatch. The initial
+HVF attempt can still count as empty. The short-budget test in
+`jit/test-x86-dbt.c` checks that a 13-instruction slice of a 24-instruction
+sequence stops at exactly the requested PC and tick.
+
+Run `sh test-xnu.sh --bench --require-full` to time two related CPU changes.
+`mul8` exercises the byte multiply used in 32-bit workloads. The normal
+translator and HVF now emit byte and word products directly. `xyzSMP`
+copies three doubles with SMP memory ordering enabled on one worker.
+Adjacent scalar SSE moves can share a page lookup while retaining separate
+ordered accesses. Misalignment, a page crossing or a missing translation
+takes the per-instruction path. These timings isolate the generated code.
+Check actual multicore throughput separately in a guest.
+
+### Geekbench 2 scores
+
+The Mac OS X x86 (32-bit) Geekbench 2.4.3 trial submits results and
+system information to the public Geekbench Browser. Only run it online
+with permission. The legacy uploader uses plain HTTP. On a disposable
+Snow Leopard copy use `PT_SNOW_NET=nat PT_WEB=0` for direct networking.
+Choose Later, check Intel (32-bit) and run the benchmark. Keep the
+processor count, memory and startup settings fixed between builds.
+
+Snow Leopard Safari can fail to open the secure result page even after
+a successful submission. If the address contains `/geekbench2/claim/`
+followed by a number, open `https://browser.geekbench.com/geekbench2/NUMBER`
+in a modern browser using just that number. Keep the claim key private.
+Check the model, upload time, core count and benchmark version. Record
+the overall score and all four section scores. Geekbench 2 reports
+single-core and multi-core throughput for individual CPU workloads.
+It has no separate single-core and multi-core overall scores.
+
+### Offline Geekbench 3 timing
+
+Use the headless profiling build (`PT_XNU_PRIMARY=1 PT_XNU_PROFILE=1`)
+on an isolated test copy. Set `PT_SNOW_NET=isolated`, leave
+`PT_SNOW_TEST_PORT` unset and set `PT_XNU_TEST_CONTROL` to a fresh
+directory. Redirect the runner's standard output and standard error to
+`log` inside that directory. Allow enough time for boot and the test
+before any automatic stop.
+
+In the 1920×1080 Snow Leopard guest, open the English Geekbench 3 trial,
+choose Later and leave the default centered window on Intel (32-bit).
+Give the script exclusive use of the control directory. It checks the
+window, clicks Run Benchmarks and ends monitoring at “Uploading results”.
+The VM stays offline. Stop the test copy separately.
+
+```sh
+python3 geekbench.py record "$PT_XNU_TEST_CONTROL" > run.csv
+python3 geekbench.py report "$PT_XNU_TEST_CONTROL/log" > replay.csv
+python3 geekbench.py compare --pair old1/log new1/log --pair old2/log new2/log > paired.csv
+```
+
+Use a fresh copy of the same save for each run, keep CPU count, RAM,
+display, profiling and boot settings fixed, and alternate the order of
+the two builds. The total runs from the click through the last workload.
+Individual durations follow visible label changes, sampled about every
+50 ms on the host clock. Low and high times bracket those observations.
+UI delays and scheduling can still affect them. Both instruction counts
+include guest OS activity. The trial supplies no offline Geekbench score.
+
+The `compare` command reports median paired changes in elapsed time. Negative values
+mean less time. Faster and slower count pairs with disjoint sampling
+ranges. Overlap means the sampling interval alone could explain the gap.
+Repeat pairs to evaluate run-to-run variation. A partial or unrecognized
+sequence fails validation. After a UI or language change, verify the
+label images before updating the fingerprints in `geekbench.py`.
+
+### Packed floating-point arithmetic
+
+The same benchmark command also runs `dotPS` and `dotPD`. Each iteration
+loads four vectors, computes two products and their sum lane by lane,
+then stores one vector. The loops use four single-precision lanes or two
+double-precision lanes. They check the output and time a hot working set
+on one worker. They do not measure a full matrix multiply or RAM bandwidth.
+
+The ARM64 translator now checks both source vectors together before
+executing packed SSE arithmetic directly on the guest registers. It
+collects the high halves of the lanes, shifts out the signs and tests the
+largest exponent for infinity or NaN. Division checks the full operands
+for zero divided by zero, including signed zeros. All checks precede the
+arithmetic so that retrying one exceptional lane leaves the destination
+and guest exception flags intact. The differential tests cover finite
+overflow and exceptional values in every lane at both precisions.
+
+Some 32-bit loops compare the loop counter before the last SSE add,
+then branch on the comparison. The ARM64 translator keeps the comparison
+in NZCV across register-only scalar arithmetic and packed add, subtract
+and multiply when a later instruction needs it. Scalar NaN checks use
+a scratch lane and CBZ. Packed checks add the exponent bias in a wider
+register and test the carry bit with TBNZ. Neither check overwrites NZCV,
+so the loop branch can use the comparison directly. Packed division and
+memory operands retain their existing checks.
+
+Run `sh test-xnu.sh --bench --require-full` to time this ordering in
+`sumPS32` and `sumSS32`. These are hot register loops using the software
+dispatcher. The 32-bit hypervisor test separately checks the branch back
+to the loop and the exit after five iterations.
+
+### 32-bit user code under Hypervisor.framework
+
+With `PT_XNU_HVF_GROUP=1`, the hypervisor can populate neighboring
+translations in a 64 KiB region using the page-table path already tracked
+for a successful demand access. It checks the three common ancestors
+once, verifies that the path still matches, then reads the 16 leaf
+entries. Changed paths and large pages use the original walker. Speculative
+reads skip special cache attributes and never update accessed or dirty
+bits. Clean pages stay read-only until their first write. The per-page
+checks for code, page tables and peer monitors still apply.
+
+Grouping defaults to off. In a profiled build, compare the `HVF cpuN
+prefill` lines with the option disabled and enabled on the same workload.
+`groups` counts batches, `neighbor_walks` counts individual lookups, and
+`neighbors` counts speculative mapping attempts. Counters cover the entire
+session and do not measure elapsed time.
+
+Guest physical memory can change roles. A page that held a page table
+for one process can later hold writable data for another. Individual
+translation banks can disappear while the local page-table mark remains,
+causing a hypervisor exit on every store. After 1,024 user write exits
+on pages marked locally as page tables only, the translator requests
+a full local cache flush at a dispatch boundary. This count spans pages
+and resets when the local role generation changes. Rebuilding the caches
+also rebuilds protection for live tables. The original faulting access
+still takes the checked path, and peer and monitor checks remain in effect.
+
+The compatibility suite in `jit/test-x86-dbt.c` switches between two
+address spaces that use the same physical page for different purposes.
+It checks the number of exits, remaps a data page through the alias,
+and checks that writes to an active table still exit after a flush.
+
+The HVF translator also uses direct ARM64 scalar loads and stores for
+MOVSS, MOVSD and scalar arithmetic operands. Two-processor HVF execution
+requires hardware TSO. The software translator retains its ordered
+transfers. To exercise both changes in the CPU tests, run
+`PT_XNU_SMP_HVF=1 PT_XNU_HVF_GROUP=1 sh test-xnu.sh --require-full`.
+
+### Moving unaligned accesses out of the main instruction stream
+
+Set `PT_XNU_COLD_UNALIGNED=1` to try this independently of the other
+translator experiments. The default is off. For ordered 2-, 4-, 8- and
+16-byte transfers, the aligned case falls through to the next operation.
+The unaligned case branches to the end of the block, performs the same
+load followed by a barrier or store preceded by a barrier, then returns
+to the next operation. The alignment test and both paths preserve flags.
+Recovery blocks keep the inline sequence.
+
+Compare `sh test-xnu.sh --bench --require-full` with the variable set to
+`0` and `1`. The `alignedSMP` loop copies a 64-bit word and a 128-bit
+vector. The `oddSMP` loop shifts both addresses by one byte. The
+`distanceSMP` loop computes weighted squared distances from 64 points
+to a fixed point, mixing indexed loads, scalar SSE2 arithmetic and stores.
+It checks every result after timing. These loops run on one worker with
+SMP ordering enabled.
+
+### Integer memory access on the software translator
+
+Set `PT_XNU_INTEGER_RUNS=1` to try this optimization. It defaults to off.
+The short loops improved, but a two-processor Cinebench R11.5 comparison
+scored 1.43 before and 1.41 with the change.
+
+`fieldsSMP` repeats a Cinebench R11.5 instruction sequence that reads
+three consecutive 32-bit fields through R13 into R11D, R9D and ESI.
+`copySMP` adds three matching stores. Both run on one worker with SMP
+ordering enabled. Run them with `sh test-xnu.sh --bench --require-full`.
+
+The translator shares the address and page check across compatible
+integer and scalar SSE moves in the same direction. Shared memory still
+uses one ordered access per operand. The run ends if a load overwrites
+the base or index. For R8–R15, a temporary register holds the value
+between guest memory and the CPU state. A 32-bit load clears the high
+half directly. Partial register writes still take the individual path.
+Misaligned ordered runs, page crossings and translation misses replay
+the individual instructions so faults retain the original guest PC.
+
+### Address calculations
+
+Set `PT_XNU_DIRECT_LEA=1` to try this in either translator. It defaults
+to off. The isolated arithmetic loop improved, but neither two-core
+Geekbench 2 comparison showed a higher overall score.
+
+For 32-bit and 64-bit LEA, the translator can write directly to the
+destination when the base, optional index and destination already live
+in ARM registers. A shifted ADD reads both inputs before applying any
+displacement, so either input can also hold the result. W-register
+arithmetic handles 32-bit destinations and 32-bit address wrapping.
+These instructions leave the preceding comparison flags intact.
+
+Run `sh test-xnu.sh --bench --require-full` with the option off and on
+to compare `lea32`. This loop
+chains a scaled index, an indexed sum with a displacement and a base
+minus a constant. It measures address arithmetic without memory traffic.
+
+### Keeping high registers in ARM registers
+
+Set `PT_XNU_PIN_GPRS=1` on the runner to try this independently of
+`PT_XNU_INTEGER_RUNS`. The default is off. The 64-bit software translator
+can keep two frequently referenced R8–R15 values in x16 and x17 during
+straight-line integer operations. Each run ends before a memory access,
+helper, control transfer or branch target. A 32-bit write clears the
+upper half before another instruction can read the register.
+
+The synthetic `regsSMP` loop combines a move, indexed LEA, addition,
+another move and a 32-bit XOR. Compare medians with the same binary
+and the option disabled and enabled. This measures register reuse in
+one worker and cannot predict a full application's speedup.
+
+### Scalar SSE arithmetic
+
+Set `PT_XNU_SCALAR_CHAINS=1` to try this optimization. It defaults to off.
+The targeted loops got faster, but a two-processor Cinebench R11.5 run
+scored 1.41 against 1.43 with the previous translator.
+
+With this option the software translator keeps up to eight dependent scalar operations in
+ARM64 scratch registers. Each add, subtract, multiply or divide still
+rounds separately. An initial scalar precision conversion can feed the
+chain. Later operations must use the same result width and read the
+immediately preceding result. Memory operands, jump targets and independent
+operations end the chain.
+
+Every supported operation propagates a NaN input, so only the final result
+needs a NaN check. On success, a lane insert writes each destination's
+last result and preserves its upper bits. On failure the ordinary individual
+translations replay from the original register state and stop at the first
+unordered result. Existing MXCSR and host rounding guards still apply.
+
+Run `PT_XNU_SCALAR_CHAINS=1 sh test-xnu.sh --bench --require-full`
+and repeat without the variable to compare `math64` (a scalar
+multiply and add) and `square64` (convert, square and accumulate). Both
+use a single worker with SMP enabled. The times include the loop branch.
+Use `jit/test-x86-dbt.c` to compare guest state with the interpreter,
+including partial retirement on NaNs.
+
 ### Measuring an extended Halo demo segment
 
 Use the native primary diagnostic built with PT_XNU_PROFILE=1. Start from
@@ -1487,3 +1734,29 @@ Use `end_guest_seconds` to align runs at similar points in guest time.
 The last `cumulative_guest_speed` reports guest seconds per host second
 over the full window, including pauses. A zero-tick row has a blank
 `frames_per_guest_second` because that rate is undefined.
+
+## Experimental HVF translation reuse
+
+Set `PT_XNU_HVF_CACHE=1` to keep small, unlinked 32-bit user translations
+in a bounded per-VM table shared by the HVF engines. Set it to `2` to
+also load and save the table across launches. The default is off.
+Use `PT_XNU_HVF_CACHE_TRACE=1` to print load/save status and the origin
+of hits per engine at shutdown. An engine number is its allocation order.
+A disk hit counts each reuse of a loaded entry, including repeats.
+Existing compiled counters count publications, which include cache hits.
+
+On lookup the current guest PC, guest bytes, x87 mode, SMP and inline TSC
+settings must match. Each CPU publishes its own copy with local branch and
+trampoline addresses. Normal page tracking and invalidation still apply.
+Blocks near page boundaries, blocks containing private failure pointers,
+REP special cases and oversized translations use the original compiler.
+Compact branches require a local target. Cache misses are safe to compile.
+
+Disk mode stores guest instruction bytes and ARM64 code in
+`org.ptolemy.hvf-v1` under the host account's Darwin cache directory
+(`getconf DARWIN_USER_CACHE_DIR`). Treat this data as private. The file
+is authenticated with a random local key and bound to the executable UUID
+and format version. The host account is trusted and can access both files.
+A different executable, missing key or damaged cache yields a cold start.
+The last engine saves by atomic replacement. To clear the cache, quit the
+VM and remove that cache directory. No VM disk changes are required.

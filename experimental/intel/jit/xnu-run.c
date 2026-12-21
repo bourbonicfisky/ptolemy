@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #define _DARWIN_C_SOURCE
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <pthread/qos.h>
@@ -11,15 +12,18 @@
 #include "xnu-image.h"
 #include "x86-dbt.h"
 #include "xnu-observe.h"
+#include "snow-idle.h"
 #ifdef PT_SNOW_MEDIA
 #include "snow-media.h"
 // The running machine's media slot, for the viewer's threads.
 static pthread_mutex_t xnu_media_lock=PTHREAD_MUTEX_INITIALIZER;
 static SnowMedia *xnu_media;
-int pt_xnu_media_insert(const char *path,bool optical)
+// May run hdiutil or ask for a password: the lock only keeps the machine
+// from being torn down meanwhile.
+int pt_xnu_media_insert(const char *path)
 {
     pthread_mutex_lock(&xnu_media_lock);
-    int e=xnu_media ? snow_media_insert(xnu_media,path,optical) : ENXIO;
+    int e=xnu_media ? snow_media_insert_any(xnu_media,path) : ENXIO;
     pthread_mutex_unlock(&xnu_media_lock);
     return e;
 }
@@ -38,6 +42,49 @@ int pt_xnu_media_state(void)
     return state;
 }
 #endif
+#ifdef PT_SNOW_MEDIA
+#include "snow-hfs.h"
+#include "x86-ahci.h"
+#include <stdio.h>
+#include <sys/disk.h>
+#include <sys/ioctl.h>
+// The boot files a Mac's firmware would load, read on the host from the
+// machine's own disk (through its saved changes) or from an installer image.
+static bool xnu_hfs_disk(void *ctx,uint64_t offset,void *buf,size_t n)
+{
+    return snow_disk_read(ctx,offset,buf,n);
+}
+static bool xnu_hfs_fd(void *ctx,uint64_t offset,void *buf,size_t n)
+{
+    // A raw device reads whole sectors: 2048 bytes for a disc.
+    uint64_t first=offset&~UINT64_C(4095), end=(offset+n+4095)&~UINT64_C(4095);
+    uint8_t *block=malloc(end-first);
+    ssize_t got=block ? pread(*(int *)ctx,block,end-first,(off_t)first) : -1;
+    bool ok=got>=0 && (uint64_t)got>=offset-first+n;
+    if (ok) memcpy(buf,block+(offset-first),n);
+    free(block);
+    return ok;
+}
+// CPU owner. The drive is in the middle of a command.
+static bool xnu_media_busy(void *ctx)
+{
+    SnowMedia *m=ctx;
+    return m->plugged && !pt_usb_msc_quiescent(&m->msc);
+}
+static uint8_t *xnu_hfs_boot_file(SnowHfs *h,const char *const *paths,size_t *n,const char *volume)
+{
+    for (;*paths;paths++) {
+        int status;
+        uint8_t *data=snow_hfs_file(h,*paths,64u<<20,n,&status);
+        if (data) return data;
+        if (status!=SNOW_HFS_MISSING)
+            fprintf(stderr,"%s on the %s cannot be read%s\n",*paths,volume,
+                    status==SNOW_HFS_COMPRESSED ? ": it is stored compressed" : "");
+    }
+    *n=0;
+    return NULL;
+}
+#endif
 // Set by the viewer's Restart command (or the timed test below): the run
 // ends with status 78 at the next instruction boundary.
 static _Atomic bool xnu_host_reset;
@@ -48,6 +95,23 @@ void pt_xnu_pause(bool pause) { snow_pause_set(pause); }
 void pt_xnu_reset(void) { atomic_store(&xnu_host_reset,true); snow_pause_set(false); }
 #endif
 #include "xnu-usb.h"
+#include "snow-type.h"
+#include "xnu-pointer.h"
+// Only reserve the guest keyboard after a positive Finder login signal.
+// Login-window input must neither be blocked nor cancel installation.
+static SnowType xnu_type;
+static _Atomic bool xnu_desktop_up, xnu_tools_pending;
+bool pt_xnu_desktop(void) { return atomic_load_explicit(&xnu_desktop_up,memory_order_relaxed); }
+bool pt_xnu_typing(void)
+{
+    return atomic_load(&xnu_tools_pending) || atomic_load(&xnu_type.request)!=NULL;
+}
+int pt_xnu_install_tools(void)
+{
+    if (!pt_xnu_desktop()) return EAGAIN;
+    if (pt_xnu_typing()) return EBUSY;
+    return snow_type_start(&xnu_type,SNOW_TOOLS_SCRIPT) ? 0 : EBUSY;
+}
 #include "xnu-snapshot.h"
 #include <inttypes.h>
 #include <stdio.h>
@@ -308,16 +372,18 @@ static uint64_t xnu_t0_ns;
 // then, sample where each vCPU executes at its slice boundaries for three
 // seconds and print the busiest locations with the guest process running
 // there. Offsets are those of xnu-1456.1.25 x86_64.
-static _Atomic int xnu_finder_seen, xnu_hang_state;
-static uint64_t xnu_hang_after_ns, xnu_hang_start_ns;
+static _Atomic int xnu_finder_seen;
+static uint64_t xnu_hang_after_ns;
+// The start time also identifies the sampling round. Each CPU clears
+// only its own samples and publishes completion for that exact round.
+static _Atomic uint64_t xnu_hang_start_ns, xnu_hang_done[2];
 typedef struct { uint64_t rip; uint32_t pid, n; char name[17]; uint8_t mode; } HangSlot;
-typedef struct { HangSlot slot[1024]; uint64_t samples, idle0, kext_rip, kext_g[16]; unsigned tick; bool dumped; } HangTrace;
+typedef struct { HangSlot slot[1024]; uint64_t start_ns, samples, idle0, kext_rip, kext_g[16]; unsigned tick; bool dumped; } HangTrace;
 static HangTrace xnu_hang[2];
-static void *xnu_hang_card;
 
 #ifdef PT_XNU_OPTICS
+static void *xnu_hang_card;
 void pt_radeon_stats(PtRadeon *, FILE *);
-#endif
 // Who reads the GPU's registers during a hang: the vCPU of this thread.
 static _Thread_local const X86System *xnu_probe_s;
 static _Thread_local X86Memory *xnu_probe_mem;
@@ -326,8 +392,9 @@ static void xnu_hang_gpu_read(uint32_t a, uint32_t v)
 {
     const X86System *s = xnu_probe_s;
     X86Memory *mem = xnu_probe_mem;
+    if (!s || !mem) return;
     unsigned n = atomic_fetch_add(&xnu_probe_n, 1);
-    if (!s || !mem || (n >= 40 && n % 5000)) return;
+    if (n >= 40 && n % 5000) return;
     bool user = (s->segment[1] & 3) == 3;
     uint64_t base = user ? s->kernel_gs_base : s->gs_base, thread = 0, task = 0, proc = 0, rbp = s->frame.gpr[5];
     char name[17] = {0};
@@ -348,6 +415,7 @@ static void xnu_hang_gpu_read(uint32_t a, uint32_t v)
     }
     printf("%s\n", line);
 }
+#endif
 
 static void xnu_hang_gpu(const char *when)
 {
@@ -497,22 +565,27 @@ static void scene_finish(void)
 static void xnu_hang_sample(unsigned cpu, X86Memory *mem, const X86System *s)
 {
     HangTrace *t = &xnu_hang[cpu & 1];
-    if (!xnu_hang_after_ns || t->dumped) return;
-    int st = atomic_load_explicit(&xnu_hang_state, memory_order_relaxed);
-    if (!st) {
+    if (!xnu_hang_after_ns) return;
+    uint64_t start=atomic_load(&xnu_hang_start_ns);
+    if (start!=t->start_ns) {
+        memset(t,0,sizeof *t);
+        t->start_ns=start;
+    }
+    if (t->dumped) return;
+    if (!start) {
         if (++t->tick & 255) return;
         // PT_XNU_HANG_FORCE: dump a healthy desktop too, for comparison.
         if (atomic_load_explicit(&xnu_finder_seen, memory_order_relaxed) && !getenv("PT_XNU_HANG_FORCE")) { t->dumped = true; return; }
         uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         if (now - xnu_t0_ns < xnu_hang_after_ns) return;
-        int zero = 0;
-        if (atomic_compare_exchange_strong(&xnu_hang_state, &zero, 1)) xnu_hang_start_ns = now;
+        atomic_compare_exchange_strong(&xnu_hang_start_ns,&start,now);
         return;
     }
+#ifdef PT_XNU_OPTICS
     xnu_probe_s = s;
     xnu_probe_mem = mem;
+#endif
     if (!t->samples) {
-        xnu_gpu_read_probe = xnu_hang_gpu_read;
         t->idle0 = s->idle_waits;
         if (!cpu) xnu_hang_gpu("at start");
     }
@@ -531,7 +604,7 @@ static void xnu_hang_sample(unsigned cpu, X86Memory *mem, const X86System *s)
         e->n++;
         break;
     }
-    if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - xnu_hang_start_ns < 3000000000ull) return;
+    if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start < 3000000000ull) return;
     t->dumped = true;
     printf("HANG cpu%u: %" PRIu64 " slice samples in 3 s, idle waits %u, now %s pid=%u rip=%#" PRIx64 "\n",
            cpu, t->samples, (unsigned)(s->idle_waits - t->idle0), k.name, k.pid, k.rip);
@@ -566,10 +639,16 @@ static void xnu_hang_sample(unsigned cpu, X86Memory *mem, const X86System *s)
         xnu_hang_shot(mem);
     }
     fflush(stdout);
+    atomic_store(&xnu_hang_done[cpu],start);
 }
 
 static void xnu_hvf_report(const X86DBT *dbt, unsigned cpu)
 {
+#ifdef PT_XNU_PROFILE
+    X86DBTStats st=x86_dbt_stats(dbt);
+    printf("HVF cpu%u prefill groups=%" PRIu64 " neighbor_walks=%" PRIu64 " neighbors=%" PRIu64 "\n",
+           cpu, st.hvf_groups, st.hvf_neighbor_walks, st.hvf_neighbors);
+#endif
     uint64_t v[11], top[16], totals[11] = {0};
     unsigned n = x86_dbt_hvf_stops(dbt, top, 16, totals);
     if (totals[0] || totals[1] || totals[2]) {
@@ -636,6 +715,7 @@ static void xnu_milestone(const char *name, const X86System *s, uint64_t steps)
            " idle_skipped_guest_ms=%" PRIu64 " idle_waits=%u",
            name,(now-xnu_t0_ns)/1000000u,steps,s->ticks/2000000u,
            x86_idle_skipped_ticks/2000000u,s->idle_waits);
+    if (x86_sleep_requests) printf(" sleeps=%u",x86_sleep_requests);
     if (s->smp) {
         printf(" warps=%" PRIu64 " warped_guest_ms=%" PRIu64,s->smp->warps,s->smp->warped_ticks/2000000u);
         for (unsigned c=0;c<s->smp->ncpu;c++) {
@@ -675,6 +755,8 @@ static inline void smp_service_devices(X86SMP *smp, SnowBoard *board)
         return;
     }
     __atomic_store_n(&smp->last_service_ticks, now, __ATOMIC_RELAXED);
+    if (board->sata.commands || board->accesses)
+        x86_smp_finish_boot_warp(smp);
 #ifdef PT_XNU_PROFILE
     if (pt_ohci_needs_clock(&board->ohci) && now>board->next_frame) {
         uint64_t late=now-board->next_frame;
@@ -700,6 +782,10 @@ static void report_panic(X86Memory *mem, X86System *s)
             reason[k]<32 || reason[k]>126) { reason[k]=0; break; }
     fprintf(stderr,"Guest panic format: %s cpu=%u caller=%#" PRIx64 " ticks=%" PRIu64 "\n",
             reason,s->apic_id,caller,s->ticks);
+    // The first arguments of the panic call and the last fault address:
+    // for a kernel trap these are the address and the trap number.
+    fprintf(stderr,"Guest panic arguments: %#" PRIx64 " %#" PRIx64 " %#" PRIx64 " cr2=%#" PRIx64 "\n",
+            s->frame.gpr[6],s->frame.gpr[2],s->frame.gpr[1],s->cr2);
     uint64_t bp=s->frame.gpr[5],pair[2];
     for (unsigned i=0;i<8 && bp>=XNU_BASE && !(bp&7);i++) {
         if (!x86_peek(mem,bp,pair,sizeof pair,false) || pair[1]<XNU_BASE) break;
@@ -725,6 +811,61 @@ static void audio_checkpoint(SnowAudio *a,const char *phase)
            phase,clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1000,a->samples,a->audible,
            pt_pcm_queued(p),atomic_load(&p->frames),atomic_load(&p->callbacks),
            atomic_load(&p->dropped),atomic_load(&p->underruns),atomic_load(&p->missing_frames));
+}
+#endif
+
+#if defined(PT_XNU_PROFILE) && defined(PT_XNU_PRIMARY)
+// Track a small status label in a headless test. Timestamp on the host
+// and retain the previous successful sample to bound each transition.
+typedef struct {
+    unsigned x,y,w,h,samples;
+    uint64_t next,previous,max_gap,scan_ns;
+    uint8_t pixels[256*24];
+} LabelWatch;
+
+static bool label_read(const LabelWatch *p,SnowGPU *g,uint8_t *pixels)
+{
+    uint32_t width,height,pitch,offset;
+    if (!g->card || !snow_refresh_ready(g) || !snow_surface(g,&width,&height,&pitch,&offset) ||
+        p->w>width || p->h>height || p->x>width-p->w || p->y>height-p->h) return false;
+    if (g->async_cp) pt_optics_drain_at(g->card,g->guest_ns);
+    for (unsigned y=0;y<p->h;y++) {
+        uint8_t row[256*4];
+        uint32_t addr=offset+4*((p->y+y)*pitch+p->x);
+        if (pt_radeon_vram(g->card,addr,row,p->w*4,0)) return false;
+        for (unsigned x=0;x<p->w;x++) pixels[y*p->w+x]=row[4*x+1];
+    }
+    return true;
+}
+
+static void label_sample(LabelWatch *p,SnowGPU *g,X86System *s,uint64_t steps,uint64_t at)
+{
+    p->next=at+50000000;
+    uint8_t pixels[sizeof p->pixels];
+    if (s->smp) os_unfair_lock_lock(&s->smp->platform_lock);
+    bool ok=label_read(p,g,pixels);
+    if (s->smp) os_unfair_lock_unlock(&s->smp->platform_lock);
+    uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-xnu_t0_ns;
+    p->scan_ns+=now-at;
+    if (!ok) return;
+    if (p->samples && now-p->previous>p->max_gap) p->max_gap=now-p->previous;
+    unsigned n=p->w*p->h;
+    if (!p->samples || memcmp(p->pixels,pixels,n)) {
+        uint64_t peer=s->smp && s->smp->ncpu>1 ?
+            __atomic_load_n(&s->smp->vcpu[1].steps,__ATOMIC_RELAXED) : 0;
+        static const char hex[]="0123456789abcdef";
+        char text[2*sizeof pixels+1];
+        for (unsigned j=0;j<n;j++) {
+            text[2*j]=hex[pixels[j]>>4];
+            text[2*j+1]=hex[pixels[j]&15];
+        }
+        text[2*n]=0;
+        printf("label %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %u %u %s\n",
+               now,p->previous,steps,peer,p->w,p->h,text);
+        memcpy(p->pixels,pixels,n);
+    }
+    p->previous=at;
+    p->samples++;
 }
 #endif
 
@@ -766,17 +907,32 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
 #ifdef PT_XNU_WINDOW
     if (!desktop && !check) limit=UINT64_MAX;
 #endif
+    bool asleep=false;
+    uint32_t wake_vector=0;
 #ifdef PT_XNU_PROFILE
 #ifdef PT_SNOW_MEDIA
     const char *test_media=getenv("PT_XNU_TEST_MEDIA");
     int test_media_stage=0;
     if (test_media) limit=UINT64_MAX;
 #endif
-#ifdef PT_XNU_PROFILE
     uint64_t test_stall_ns=getenv("PT_XNU_TEST_STALL_MS") ? strtoull(getenv("PT_XNU_TEST_STALL_MS"),NULL,10)*1000000u : 0;
     // Start once the second processor is up and the desktop is loading.
     uint64_t test_stall_next=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)+UINT64_C(8000000000);
+    const char *test_type=board ? getenv("PT_XNU_TEST_TYPE") : NULL;
+    uint64_t test_stop_ns=getenv("PT_XNU_TEST_STOP") ? strtoull(getenv("PT_XNU_TEST_STOP"),NULL,10)*UINT64_C(1000000000) : 0;
+    if (test_stop_ns) limit=UINT64_MAX;
+    const char *test_control=board ? getenv("PT_XNU_TEST_CONTROL") : NULL;
+#ifdef PT_XNU_PRIMARY
+    LabelWatch label={0};
 #endif
+    uint64_t control_next=0, control_release=0;
+    int control_x=0, control_y=0;
+    uint8_t control_held=0;
+    char control_keys[64]={0};
+    if (test_control) limit=UINT64_MAX;
+    const char *test_keys=board ? getenv("PT_XNU_TEST_KEYS") : NULL;
+    int test_keys_stage=0;
+    if (test_keys) limit=UINT64_MAX;
     uint64_t test_reset_ns=getenv("PT_XNU_TEST_RESET") && !getenv("PT_XNU_RESTARTS") ?
         strtoull(getenv("PT_XNU_TEST_RESET"),NULL,10)*1000000000ull : 0;
 #endif
@@ -823,15 +979,28 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
     }
 #endif
 #if defined(PT_XNU_WINDOW) && defined(PT_XNU_PRIMARY)
-    uint64_t next_present=0;
+    uint64_t next_present=0, last_panel_ticks=0;
 #endif
     unsigned colorful=0;
 #ifdef PT_NATIVE_PROBE
     uint64_t last_probe_ticks=0;
     uint64_t launch_fail_ns=0;
 #endif
-    uint64_t last_desk_ticks=0;
+    uint64_t last_desk_ticks=0, last_input_ticks=0;
+    SnowIdleClock pace={0};
+#ifdef PT_XNU_AUDIO
+    SnowPlaybackClock playback={0};
+    const char *sync_audio=getenv("PT_XNU_AUDIO_CLOCK");
+    SnowAudio *speaker=board && !s->smp && !(sync_audio && !strcmp(sync_audio,"0"))
+        ? &((SnowBoard *)board)->audio : NULL;
+    if (speaker && !speaker->host) speaker=NULL;
+#endif
+    const char *warp=getenv("PT_XNU_SINGLE_WARP");
+    s->idle_quantum=board && !s->smp && !(warp && atoi(warp)) ? 2000000u : 0;
     for (uint64_t i = 0; i < limit; ++i) {
+        // At low instruction rates check the viewer and keyboard by time.
+        bool input_due=board && s->ticks-last_input_ticks>=10000000ull;
+        if (input_due) last_input_ticks=s->ticks;
         if (s->smp) {
             x86_smp_beat(s->smp,0,true);
 #ifdef PT_XNU_PROFILE
@@ -854,12 +1023,13 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
         }
 #ifdef PT_XNU_WINDOW
         snow_pause_point(s->smp);
-        if (board && !(i & 0xfffff)) {
 #ifdef PT_XNU_PRIMARY
-            // Keep expensive GPU readback below the panel refresh rate.
+        // Poll on a 1 ms guest interval even when CPU 0 is mostly idle.
+        if (board && (!(i & 0xfffff) || s->ticks-last_panel_ticks>=2000000ull)) {
+            last_panel_ticks=s->ticks;
             uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             if (now>=next_present && !pt_xnu_frame_pending()) {
-                next_present=now+16666667;
+                next_present=snow_next_present(next_present,now);
                 SnowGPU *g=&((SnowBoard *)board)->gpu;
                 if (s->smp) os_unfair_lock_lock(&s->smp->platform_lock);
                 bool refresh=!s->smp || snow_refresh_ready(g);
@@ -869,11 +1039,43 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
                 // A zero width still checks window closure without queuing pixels.
                 if (!pt_xnu_present(mem->ram+X86_VIDEO_BASE,i,refresh ? g->scan_width : 0,g->scan_height)) return 5;
             }
+        }
 #else
+        if (board && (!(i & 0xfffff) || input_due)) {
             if (!pt_xnu_present(mem->ram+X86_VIDEO_BASE,i,XNU_FB_WIDTH,XNU_FB_HEIGHT)) return 5;
-#endif
         }
 #endif
+#endif
+        if (board && (!(i&0xfff) || input_due)) {
+            if (snow_type_tick(&xnu_type,((SnowBoard *)board)->hid,s->ticks)) puts("Keyboard script finished");
+#ifdef PT_SNOW_BRIDGE
+            // Allow the login agent to report itself before offering installation.
+            static int tools_auto=-1;
+            static uint64_t tools_since;
+            static bool tools_online;
+            if (tools_auto<0) tools_auto=getenv("PT_SNOW_TOOLS") && getenv("PT_SNOW_TOOLS_AUTO");
+            if (!tools_online && sb_status()) {
+                tools_online=true;
+                atomic_store(&xnu_tools_pending,false);
+                tools_auto=0;
+                puts("Sharing helper online");
+            }
+            if (tools_auto>0) {
+                if (!pt_xnu_desktop()) {
+                    if (tools_since) atomic_store(&xnu_tools_pending,false);
+                    tools_since=0;
+                } else if (!tools_since) {
+                    tools_since=s->ticks ? s->ticks : 1;
+                    atomic_store(&xnu_tools_pending,true);
+                } else if (s->ticks-tools_since>=UINT64_C(12000000000)) {
+                    tools_auto=0;
+                    printf("Sharing helper absent: installing from PTTOOLS %s\n",
+                           snow_type_start(&xnu_type,SNOW_TOOLS_SCRIPT) ? "started" : "skipped");
+                    atomic_store(&xnu_tools_pending,false);
+                }
+            }
+#endif
+        }
         if (s->smp && board) {
             smp_service_devices(s->smp, (SnowBoard *)board);
         } else if (board && s->ticks>=((SnowBoard *)board)->next_frame) {
@@ -955,9 +1157,8 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
             // gets the three-second sample, thread list and screenshot
             // before the run ends.
             if (done==2 && s->smp && probe.halo && xnu_hang_after_ns && !launch_fail_ns) {
-                memset(xnu_hang,0,sizeof xnu_hang);
-                xnu_hang_start_ns=launch_fail_ns=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-                atomic_store(&xnu_hang_state,1);
+                launch_fail_ns=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                atomic_store(&xnu_hang_start_ns,launch_fail_ns);
                 puts("HANG launch failure, sampling both CPUs");
             } else if (done) return done==1 ? 0 : 6;
         }
@@ -1001,7 +1202,7 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
             uint64_t at=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-xnu_t0_ns;
             if (test_media_stage==0 && at>=UINT64_C(30000000000)) {
                 int kind=pt_block_media(test_media);
-                printf("Test media insert kind=%d result=%d\n",kind,snow_media_insert(xnu_media,test_media,kind==PT_MEDIA_OPTICAL));
+                printf("Test media insert kind=%d result=%d\n",kind,snow_media_insert_any(xnu_media,test_media));
                 test_media_stage=1;
             } else if (test_media_stage==1 && at>=UINT64_C(60000000000)) {
                 int e=snow_media_eject(xnu_media,false);
@@ -1014,6 +1215,150 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
             }
         }
 #endif
+        // PT_XNU_TEST_TYPE=<host seconds>:<script>: type a keyboard script (snow-type.h).
+        if (test_type && !(i&0xffff) && clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-xnu_t0_ns>=strtoull(test_type,NULL,10)*UINT64_C(1000000000)) {
+            const char *script=strchr(test_type,':');
+            printf("Test script %s\n",script && snow_type_start(&xnu_type,script+1) ? "started" : "refused");
+            test_type=NULL;
+        }
+        // PT_XNU_TEST_STOP=<host seconds>: end the run as a closed window would.
+        if (test_stop_ns && !(i&0xffff) && clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-xnu_t0_ns>=test_stop_ns) {
+            puts("Test stop");
+            return 0;
+        }
+        // PT_XNU_TEST_CONTROL=<directory>: drive the guest from outside, one
+        // command at a time. Write a line to <directory>/cmd (rename it into
+        // place); it is removed when done and echoed to <directory>/done.
+        //   shot <file>      the screen as a PPM
+        //   watch x y w h    log changes in a label (primary, max 256x24)
+        //   unwatch          end sampling and report the sampling cost
+        //   click <x> <y>    press and release the button at a guest pixel
+        //   down|up|move <x> <y>
+        //   keys <usage>,…   press together and release
+        //   type <script>    a keyboard script (snow-type.h)
+        //   stop
+        if (test_control && (!(i&0xffff) || input_due)) {
+            uint64_t at=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-xnu_t0_ns;
+            SnowBoard *b=(SnowBoard *)board;
+            PtHid *tablet=b->hid+PT_HID_TABLET;
+#ifdef PT_XNU_PRIMARY
+            if (label.w && at>=label.next)
+                label_sample(&label,&b->gpu,s,i,at);
+#endif
+            if (control_release && at>=control_release) {
+                control_release=0;
+                if (control_keys[0]) {
+                    for (char *k=control_keys; k && *k; k=strchr(k,',') ? strchr(k,',')+1 : NULL)
+                        pt_hid_key(b->hid,(unsigned)strtoul(k,NULL,10),0);
+                    control_keys[0]=0;
+                } else pt_hid_pointer(tablet,0,control_x,control_y,0);
+            }
+            if (!control_release && at>=control_next) {
+                control_next=at+UINT64_C(200000000);
+                char path[PATH_MAX], line[1024]={0};
+                snprintf(path,sizeof path,"%s/cmd",test_control);
+                FILE *f=fopen(path,"r");
+                if (f) {
+                    if (!fgets(line,sizeof line,f)) line[0]=0;
+                    fclose(f);
+                    unlink(path);
+                    line[strcspn(line,"\n")]=0;
+                    unsigned w=XNU_FB_WIDTH, h=XNU_FB_HEIGHT, pitch=XNU_FB_WIDTH*4;
+#ifdef PT_XNU_OPTICS
+                    SnowGPU *cg=&b->gpu;
+                    // Under the platform lock, as every other use of the
+                    // card: unlocked, this raced the second processor's GPU
+                    // work and stopped the command processor.
+                    if (s->smp) os_unfair_lock_lock(&s->smp->platform_lock);
+                    if (cg->card && snow_scan(cg,mem->ram+X86_VIDEO_BASE)) { w=cg->scan_width; h=cg->scan_height; pitch=w*4; } // the copy is tightly packed
+                    if (s->smp) os_unfair_lock_unlock(&s->smp->platform_lock);
+#endif
+                    double x=0, y=0;
+                    bool point=sscanf(line,"%*s %lf %lf",&x,&y)==2;
+                    control_x=xnu_tablet_axis(x/w); control_y=xnu_tablet_axis(y/h);
+                    if (!strncmp(line,"shot ",5)) {
+                        FILE *out=fopen(line+5,"wb");
+                        if (out) {
+                            fprintf(out,"P6 %u %u 255\n",w,h);
+                            for (unsigned row=0;row<h;row++) {
+                                const uint8_t *px=mem->ram+X86_VIDEO_BASE+(size_t)row*pitch;
+                                for (unsigned col=0;col<w;col++) { fputc(px[4*col+2],out); fputc(px[4*col+1],out); fputc(px[4*col],out); }
+                            }
+                            fclose(out);
+                        }
+#ifdef PT_XNU_PRIMARY
+                    } else if (!strncmp(line,"watch ",6)) {
+                        unsigned lx,ly,lw,lh;
+                        if (sscanf(line+6,"%u %u %u %u",&lx,&ly,&lw,&lh)==4 &&
+                            lw && lh && lw<=256 && lh<=24 && lw<=w && lh<=h && lx<=w-lw && ly<=h-lh)
+                            label=(LabelWatch){.x=lx,.y=ly,.w=lw,.h=lh};
+                        else puts("label refused");
+                    } else if (!strcmp(line,"unwatch")) {
+                        printf("label-end %u %" PRIu64 " %" PRIu64 "\n",label.samples,label.max_gap,label.scan_ns);
+                        label.w=0;
+#endif
+                    } else if (point && !strncmp(line,"click ",6)) {
+#ifdef PT_XNU_PRIMARY
+                        if (label.w) printf("label-click %" PRIu64 "\n",clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-xnu_t0_ns);
+#endif
+                        pt_hid_pointer(tablet,0,control_x,control_y,0);
+                        pt_hid_pointer(tablet,1,control_x,control_y,0);
+                        control_release=at+UINT64_C(150000000);
+                    } else if (point && !strncmp(line,"down ",5)) pt_hid_pointer(tablet,1,control_x,control_y,0);
+                    else if (point && !strncmp(line,"up ",3)) pt_hid_pointer(tablet,0,control_x,control_y,0);
+                    else if (point && !strncmp(line,"move ",5)) pt_hid_pointer(tablet,control_held,control_x,control_y,0);
+                    else if (!strncmp(line,"keys ",5)) {
+                        snprintf(control_keys,sizeof control_keys,"%s",line+5);
+                        for (char *k=control_keys; k && *k; k=strchr(k,',') ? strchr(k,',')+1 : NULL)
+                            pt_hid_key(b->hid,(unsigned)strtoul(k,NULL,10),1);
+                        control_release=at+UINT64_C(200000000);
+                    } else if (!strncmp(line,"type ",5)) {
+                        char *script=strdup(line+5); // kept: the typer reads it later
+                        for (char *c=script; c && *c; c++) if (*c=='\\' && c[1]=='n') { *c='\n'; memmove(c+1,c+2,strlen(c+2)+1); }
+                        if (!script || !snow_type_start(&xnu_type,script)) strcat(line," (refused)");
+                    } else if (!strcmp(line,"where")) {
+                        // Where the boot CPU is, for a guest that stopped answering.
+                        int at=snprintf(line,sizeof line,"where rip=%#" PRIx64 " cs=%#x rflags=%#" PRIx64 " steps=%" PRIu64
+                                 " sleeps=%u levels=%#x rax=%#" PRIx64 " rcx=%#" PRIx64 " rdx=%#" PRIx64,
+                                 s->frame.rip,s->segment[1],s->frame.rflags,i,x86_sleep_requests,s->bus ? __atomic_load_n(&s->bus->levels,__ATOMIC_ACQUIRE) : 0,
+                                 s->frame.gpr[0],s->frame.gpr[1],s->frame.gpr[2]);
+#ifdef PT_XNU_OPTICS
+                        at+=snprintf(line+at,sizeof line-(size_t)at," gpu asserted=%d blank=%d mask=%d",
+                                     b->gpu.asserted,b->gpu.blank,b->gpu.mask);
+                        if (s->smp) at+=snprintf(line+at,sizeof line-(size_t)at," route17=%#x",s->smp->routes[34]);
+#endif
+                        for (int k=0;k<16 && at>0 && (size_t)at<sizeof line-4;k++) {
+                            uint8_t byte=0;
+                            if (!x86_peek(mem,s->frame.rip+(uint64_t)(int64_t)k,&byte,1,false)) break;
+                            at+=snprintf(line+at,sizeof line-(size_t)at," %02x",byte);
+                        }
+                        if (at>0 && (size_t)at<sizeof line)
+                            snprintf(line+at,sizeof line-(size_t)at," guest_ms=%" PRIu64 " host_ms=%" PRIu64,
+                                     s->ticks/2000000u,(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-xnu_t0_ns)/1000000u);
+                    } else if (!strcmp(line,"stop")) {
+                        puts("Test stop");
+                        return 0;
+                    }
+                    if (!strncmp(line,"down ",5)) control_held=1;
+                    if (!strncmp(line,"up ",3)) control_held=0;
+                    snprintf(path,sizeof path,"%s/done",test_control);
+                    if ((f=fopen(path,"a"))) { fprintf(f,"%s\n",line); fclose(f); }
+                }
+            }
+        }
+        // PT_XNU_TEST_KEYS=<host seconds>:<usage>,<usage>…[;…]: press the
+        // USB keyboard usages together, hold them 200 ms, and release.
+        if (test_keys && !(i&0xffff)) {
+            uint64_t at=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-xnu_t0_ns;
+            uint64_t start=strtoull(test_keys,NULL,10)*UINT64_C(1000000000);
+            if (at>=start+(test_keys_stage ? UINT64_C(200000000) : 0)) {
+                const char *end=strchr(test_keys,';');
+                for (const char *k=strchr(test_keys,':'); k && *k && (!end || k<end); k=strchr(k+1,','))
+                    pt_hid_key(((SnowBoard *)board)->hid,(unsigned)strtoul(k+1,NULL,10),!test_keys_stage);
+                printf("Test keys %s\n",test_keys_stage ? "released" : "pressed");
+                if (test_keys_stage++) { test_keys=end ? end+1 : NULL; test_keys_stage=0; }
+            }
+        }
         if (test_reset_ns && !(i&0xffff) && clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-xnu_t0_ns>=test_reset_ns) {
             test_reset_ns=0;
             atomic_store(&xnu_host_reset,true);
@@ -1022,12 +1367,64 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
 #ifdef PT_NATIVE_PROBE
         if (launch_fail_ns) {
             uint64_t waited=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-launch_fail_ns;
-            if ((xnu_hang[0].dumped && (xnu_hang[1].dumped || waited>4000000000ull)) || waited>6000000000ull) {
-                if (!xnu_hang[0].dumped) { xnu_hang_threads(mem); xnu_hang_shot(mem); }
+            bool primary_done=atomic_load(&xnu_hang_done[0])==launch_fail_ns;
+            if ((primary_done && (atomic_load(&xnu_hang_done[1])==launch_fail_ns || waited>4000000000ull)) || waited>6000000000ull) {
+                if (!primary_done) { xnu_hang_threads(mem); xnu_hang_shot(mem); }
                 return 6;
             }
         }
 #endif
+        if (asleep) {
+            // PT_XNU_SLEEP_WAIT=1 keeps the guest asleep until a key or a
+            // mouse button, as a Mac. Otherwise it wakes at once: the
+            // viewer would go on showing the last picture of a machine
+            // that answers nothing.
+            static int hold=-1;
+            if (hold<0) { const char *e=getenv("PT_XNU_SLEEP_WAIT"); hold=e && atoi(e)!=0; }
+            bool wake=!board || !hold;
+            if (board && hold) {
+                SnowBoard *b=(SnowBoard *)board;
+                for (unsigned k=0;k<3 && !wake;k++) {
+                    pthread_mutex_lock(&b->hid[k].lock);
+                    wake=b->hid[k].buttons!=0;
+                    for (unsigned u=0;u<256 && !wake;u++) wake=b->hid[k].down[u]!=0;
+                    pthread_mutex_unlock(&b->hid[k].lock);
+                }
+            }
+            if (atomic_load_explicit(&xnu_host_reset,memory_order_relaxed)) {
+                puts("Restart requested from the host");
+                return 78;
+            }
+            if (!wake) {
+                // Nothing runs. Come round again soon, on a count the
+                // host's own requests above are looked at for.
+                struct timespec nap={0,5000000};
+                nanosleep(&nap,NULL);
+                i|=0xffff;
+                *steps=i+1;
+                continue;
+            }
+            // The boot CPU restarts in real mode at the waking vector XNU
+            // stored in the FACS, as firmware starts it, and XNU restores
+            // itself and wakes its drivers. The other CPU was parked by
+            // XNU and comes back through INIT and SIPI.
+            asleep=false;
+            printf("Guest woke (waking vector %#x)\n",wake_vector);
+            memset(&s->frame,0,sizeof s->frame);
+            s->frame.rip=wake_vector&15;
+            s->frame.rflags=2;
+            s->cr0=0x60000010u;
+            s->cr2=s->cr4=s->efer=0;
+            memset(s->segment,0,sizeof s->segment);
+            s->segment[1]=(uint16_t)(wake_vector>>4);
+            s->cs_base=(uint64_t)(wake_vector>>4)<<4;
+            s->gdt=s->idt=0;
+            s->gdt_limit=s->idt_limit=0xffff;
+            s->real_mode=true;
+            s->code64=false;
+            mem->cr3=0;
+            if (dbt) x86_dbt_flush(dbt);
+        }
         if (dbt) {
             // Preserve the viewer, USB and process sampling boundaries.
             uint64_t budget=0x100000-(i&0xfffff);
@@ -1090,8 +1487,66 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
         }
         s->profile_opcode=NULL;
 #endif
+#ifdef PT_XNU_AUDIO
+        if (speaker && speaker->alt) {
+            // Poll at dispatch boundaries, not on every short DBT exit.
+            if (s->ticks-playback.ticks>=100000 || waits!=s->idle_waits) {
+                uint64_t delay=snow_playback_delay(&playback,speaker,&s->ticks,
+                                                   clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+                if (delay) {
+                    struct timespec nap={0,(long)delay};
+                    nanosleep(&nap,NULL);
+                }
+            }
+        } else
+#endif
+        if (s->idle_quantum && waits!=s->idle_waits) {
+            uint64_t delay=snow_idle_delay(&pace,s->ticks,clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+            if (delay) {
+                struct timespec nap={0,(long)delay};
+                nanosleep(&nap,NULL);
+            }
+        }
         if (native) i+=native-1;
         *steps=i+1;
+        if (!result.status && s->sleep_request) {
+            s->sleep_request=false;
+            // Suspend to RAM. Memory stays; the controllers lose power, so
+            // no level they held is left for a driver that attaches again
+            // only late in the wake. The wake is at the head of this loop.
+            memcpy(&wake_vector,mem->ram+X86_FACS+12,4);
+            if (!wake_vector || wake_vector>=0x100000) {
+                fprintf(stderr,"Guest sleep request with no usable waking vector (%#x)\n",wake_vector);
+                return 74;
+            }
+#ifdef PT_XNU_PRIMARY
+            if (board) {
+                SnowBoard *b=(SnowBoard *)board;
+                if (s->smp) os_unfair_lock_lock(&s->smp->platform_lock);
+                if (!snow_ahci_power_loss(&b->sata)) {
+                    if (s->smp) os_unfair_lock_unlock(&s->smp->platform_lock);
+                    fputs("Cannot save a pending disk write before guest sleep.\n",stderr);
+                    return 75;
+                }
+                pt_ohci_write(&b->ohci,0x14,0xffffffffu); // HcInterruptDisable
+                pt_ohci_write(&b->ohci,0x08,1);           // HcCommandStatus: controller reset
+#ifdef PT_XNU_OPTICS
+                uint32_t none=0, all=UINT32_MAX;
+                pt_radeon_mmio(b->gpu.card,0x40,(uint8_t *)&none,4,1); // GEN_INT_CNTL
+                pt_radeon_mmio(b->gpu.card,0x44,(uint8_t *)&all,4,1);  // GEN_INT_STATUS: acknowledge
+                // The display controller stays programmed: the driver does
+                // not write its enable again after this kind of sleep.
+                b->gpu.mask=0;
+                b->gpu.blank=0;
+                snow_gpu_irq(&b->gpu,0);
+#endif
+                if (s->smp) os_unfair_lock_unlock(&s->smp->platform_lock);
+            }
+#endif
+            asleep=true;
+            puts("Guest asleep");
+            fflush(stdout);
+        }
         if (!result.status && (s->reset_request || (s->smp && __atomic_load_n(&s->smp->reset,__ATOMIC_ACQUIRE))
             || atomic_load_explicit(&xnu_host_reset,memory_order_relaxed))) {
             bool guest=s->reset_request || (s->smp && __atomic_load_n(&s->smp->reset,__ATOMIC_ACQUIRE));
@@ -1151,6 +1606,7 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
             last_desk_ticks=s->ticks;
             bool running=xnu_desktop_processes(mem,symbols[ALLPROC].address,
                 symbols[PROC_NAME].address,symbols[PROC_PID].address);
+            atomic_store_explicit(&xnu_desktop_up,running,memory_order_relaxed);
             if (desktop) {
 #ifdef PT_XNU_PRIMARY
                 SnowGPU *gpu=&((SnowBoard *)board)->gpu;
@@ -1229,6 +1685,13 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
 #ifdef PT_XNU_AUDIO
             printf("Speaker address=%u config=%u stream=%u packets=%u nonzero=%u\n",
                 b->audio.address,b->audio.config,b->audio.alt,b->audio.packets,b->audio.audible);
+            if (b->audio.host && !atomic_load(&b->audio.pcm.stopped)) {
+                PtPcm *pcm=&b->audio.pcm;
+                printf("Playback queued=%u dropped=%" PRIu64 " underruns=%" PRIu64
+                       " missing=%" PRIu64 " priming=%" PRIu64 "\n",pt_pcm_queued(pcm),
+                       atomic_load(&pcm->dropped),atomic_load(&pcm->underruns),
+                       atomic_load(&pcm->missing_frames),atomic_load(&pcm->priming_frames));
+            }
 #endif
             printf("USB probes=%u command=%#x BAR=%#x accesses=%u configured keyboard=%u mouse=%u tablet=%u\n",
                    b->probes,b->pci[1],b->pci[4],b->accesses,b->hid[0].configuration,b->hid[1].configuration,b->hid[2].configuration);
@@ -1314,12 +1777,6 @@ static void smp_dma_written(void *opaque, uint64_t pa, size_t n)
     DMACtx *ctx = opaque;
     if (ctx->dbt) x86_dbt_ram_written(ctx->dbt, pa, n);
     if (ctx->smp) x86_smp_notify_dma(ctx->smp, pa, n);
-}
-
-static int usb_ram_before(void *opaque, uint32_t at, size_t n, int write)
-{
-    if (write) smp_dma_written(opaque, at, n);
-    return 0;
 }
 
 typedef struct {
@@ -1483,18 +1940,20 @@ int main(int argc, char **argv)
     }
 #endif
 #ifdef PT_SNOW_BRIDGE
-    if (argc==6 && !strcmp(argv[1],"--check-sharing")) {
+    if ((argc==6 || argc==4) && !strcmp(argv[1],"--check-sharing")) {
         if (getenv("PT_XNU_OVERLAY")) return 1; // disposable session only
         sb_enable();
-        check_sharing=true;
+        check_sharing=!getenv("PT_XNU_RESTARTS");
         desktop=true;
         probe_path=argv[--argc];
         xnu_probe_media=true;
-        if (!sb_begin(SB_SEND,sample,sizeof sample-1)) return 1;
+        if (!check_sharing) probe_path=NULL; // After a test restart, require Finder on the same disk.
+        else if (!sb_begin(SB_SEND,sample,sizeof sample-1)) return 1;
     }
 #endif
-    if (argc==6 && (!strcmp(argv[1],"--check-gpu") || !strcmp(argv[1],"--check-audio"))) {
+    if (argc==6 && (!strcmp(argv[1],"--check-gpu") || !strcmp(argv[1],"--check-audio") || !strcmp(argv[1],"--check-gfx"))) {
         xnu_check_audio=!strcmp(argv[1],"--check-audio");
+        xnu_check_gfx=!strcmp(argv[1],"--check-gfx");
         desktop=true;
         probe_path=argv[--argc];
         xnu_probe_media=true;
@@ -1504,19 +1963,35 @@ int main(int argc, char **argv)
     const char *tools=getenv("PT_SNOW_TOOLS");
     xnu_probe_media=tools!=NULL;
     if (tools) sb_enable();
+#elif defined(PT_SNOW_BRIDGE) && defined(PT_XNU_PROFILE)
+    const char *tools=probe_path ? NULL : getenv("PT_SNOW_TOOLS");
+    if (tools) { xnu_probe_media=true; sb_enable(); }
 #endif
     bool disk = desktop || root || (argc > 1 && !strcmp(argv[1], "--disk"));
     int first = disk ? 3 : 1 + check;
-    if (((check || disk) && argc != first + 2) || argc < first + 1 || argc > first + 2) {
-        fprintf(stderr, "Usage: %s [--check | --check-root disk.qcow2 | --check-desktop disk.qcow2 | --disk disk.qcow2] mach_kernel [Extensions.mkext]\n", argv[0]);
+    // A disk named without boot files starts from its own system, or from
+    // the installer image in PT_SNOW_INSTALLER, as a Mac would.
+    bool own = false;
+#ifdef PT_SNOW_MEDIA
+    own = disk && argc == first;
+#endif
+    if (!own && (((check || disk) && argc != first + 2) || argc < first + 1 || argc > first + 2)) {
+        fprintf(stderr, "Usage: %s [--check | --check-root disk.qcow2 | --check-desktop disk.qcow2 | --disk disk.qcow2] [mach_kernel [Extensions.mkext]]\n", argv[0]);
         return 1;
     }
     setvbuf(stdout, NULL, _IOLBF, 0);
     size_t n = 0, bytes = 0;
-    bool archive = argc == first + 2;
-    uint8_t *image = read_image(argv[first], &n);
-    uint8_t *drivers = archive ? read_image(argv[first+1], &bytes) : NULL;
-    size_t size = disk ? XNU_DESKTOP_RAM : XNU_RAM;
+    bool archive = own || argc == first + 2;
+    uint8_t *image = own ? NULL : read_image(argv[first], &n);
+    uint8_t *drivers = archive && !own ? read_image(argv[first+1], &bytes) : NULL;
+    // PT_XNU_RAM=1, 2 or 4: the desktop machine's memory in GiB.
+    const char *ram_env = getenv("PT_XNU_RAM");
+    unsigned ram_gb = ram_env && *ram_env ? (unsigned)atoi(ram_env) : 1;
+    if (ram_gb != 1 && ram_gb != 2 && ram_gb != 4) {
+        fprintf(stderr, "PT_XNU_RAM must be 1, 2 or 4\n");
+        return 1;
+    }
+    size_t size = disk ? xnu_ram_bytes(ram_gb) : XNU_RAM;
     void *ram_map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     X86Memory mem = { .size = size, .ram = ram_map == MAP_FAILED ? NULL : (uint8_t *)ram_map };
     const char *smp_env = getenv("PT_XNU_SMP");
@@ -1526,6 +2001,9 @@ int main(int argc, char **argv)
     xnu_smp_ncpus = ncpu;
     xnu_t0_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (getenv("PT_XNU_HANG_TRACE")) xnu_hang_after_ns = strtoull(getenv("PT_XNU_HANG_TRACE"), NULL, 10) * 1000000000ull;
+#ifdef PT_XNU_OPTICS
+    if (xnu_hang_after_ns) xnu_gpu_read_probe=xnu_hang_gpu_read;
+#endif
     // vCPU threads are latency sensitive. Keep them off efficiency cores.
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     SnowBoard machine = {0};
@@ -1540,30 +2018,119 @@ int main(int argc, char **argv)
     } else if (overlay && !snow_save_changes(board,overlay)) {
         fputs("Cannot open saved changes. Check base image, permissions and lock.\n",stderr);
         failure=73;
-    } else if (disk && snow_root_guid(board,guid)) {
-        root_guid=guid;
     }
     // A restarted temporary session receives its disk changes from the
     // previous process image (see the end of this function).
     const char *carry=getenv("PT_XNU_RESTART_FD");
     if (carry) {
-        int fd=atoi(carry);
+        char *end;
+        long number=strtol(carry,&end,10);
+        int fd=!*end && number>STDERR_FILENO && number<=INT_MAX ? (int)number : -1;
         unsetenv("PT_XNU_RESTART_FD");
-        if (!failure && disk && !overlay && fd>2 && !snow_changes_import(board,fd)) {
-            fputs("Cannot restore this session's changes after restart.\n",stderr);
-            failure=75;
-        } else if (!failure && disk && !overlay && fd>2) puts("Restart: temporary changes restored");
-        else if (fd>2) close(fd);
+        if (!failure && disk && !overlay) {
+            if (fd<0 || !snow_changes_import(board,fd)) {
+                fputs("Cannot restore this session's changes after restart.\n",stderr);
+                failure=75;
+            } else puts("Restart: temporary changes restored");
+        } else if (fd>=0) close(fd);
     }
+    // A temporary restart can change the partition map itself. Resolve
+    // the root only after import. Explicit boot files use the legacy
+    // disk layout; native boot uses the volume that supplied the kernel.
+    if (!failure && disk && !own && snow_root_guid(board,guid)) root_guid=guid;
+#ifdef PT_SNOW_MEDIA
+    const char *installer=own ? getenv("PT_SNOW_INSTALLER") : NULL;
+    if (installer && !*installer) installer=NULL;
+    bool from_installer=false;
+    SnowSource *installer_source=NULL;
+    char installer_raw[PATH_MAX+16];
+    char root_match[320];
+    if (own && !failure) {
+        static const char *const kernels[]={"/mach_kernel",NULL};
+        static const char *const caches[]={"/System/Library/Caches/com.apple.kext.caches/Startup/Extensions.mkext",
+                                           "/System/Library/Extensions.mkext",NULL};
+        SnowHfs volume, disc;
+        if (snow_hfs_open(&volume,xnu_hfs_disk,board,snow_disk_size(board))) {
+            image=xnu_hfs_boot_file(&volume,kernels,&n,"disk");
+            if (image) {
+                if (snow_hfs_root_guid(&volume,guid)) root_guid=guid;
+                drivers=xnu_hfs_boot_file(&volume,caches,&bytes,"disk");
+            }
+        }
+        bool installed=image!=NULL;
+        const char *force=getenv("PT_SNOW_INSTALLER_BOOT");
+        from_installer=installer && (!installed || (force && atoi(force)));
+        if (installer && (from_installer || !drivers)) {
+            int e=snow_media_raw(installer,installer_raw,sizeof installer_raw,&installer_source);
+            int fd=e ? -1 : open(installer_raw,O_RDONLY|O_CLOEXEC);
+            if (e==EBUSY) {
+                fputs("The installer is already attached. Eject it on the Mac first.\n",stderr);
+                failure=68;
+            }
+            struct stat st;
+            uint64_t length=0;
+            if (fd>=0 && !fstat(fd,&st)) {
+                uint32_t sector=0;
+                uint64_t sectors=0;
+                if (S_ISREG(st.st_mode)) length=(uint64_t)st.st_size;
+                else if (!ioctl(fd,DKIOCGETBLOCKSIZE,&sector) && !ioctl(fd,DKIOCGETBLOCKCOUNT,&sectors)) length=sector*sectors;
+            }
+            if (failure || !length || !snow_hfs_open(&disc,xnu_hfs_fd,&fd,length)) {
+                if (!failure) {
+                    fputs("The installer image has no Mac OS X volume this machine can start from\n",stderr);
+                    if (from_installer) failure=66;
+                }
+            } else if (from_installer) {
+                free(image); free(drivers);
+                image=xnu_hfs_boot_file(&disc,kernels,&n,"installer image");
+                drivers=image ? xnu_hfs_boot_file(&disc,caches,&bytes,"installer image") : NULL;
+                if (snow_hfs_root_guid(&disc,guid)) {
+                    root_guid=guid;
+                } else {
+                    // No identifier in an Apple partition map: the volume's
+                    // partition is the HFS one of exactly this size.
+                    snprintf(root_match,sizeof root_match,
+                        "<dict><key>IOProviderClass</key><string>IOMedia</string><key>IOPropertyMatch</key><dict>"
+                        "<key>Content</key><string>Apple_HFS</string><key>Size</key><integer>%llu</integer></dict></dict>",
+                        (unsigned long long)(disc.partition ? disc.partition_bytes : length));
+                    xnu_root_match=root_match;
+                    root_guid=NULL;
+                }
+            } else {
+                // A new installation has not made its own cache yet.
+                drivers=xnu_hfs_boot_file(&disc,caches,&bytes,"installer image");
+                if (drivers) puts("Boot files: driver cache from the installer image");
+            }
+            if (fd>=0) close(fd);
+        }
+        if (!failure && (!image || !drivers)) {
+            fputs(installer ? "Neither the disk nor the installer image has a Mac OS X system to start\n"
+                            : !image ? "The disk has no Mac OS X system to start: choose an installer image\n"
+                                     : "The disk's system has no driver cache yet: start it once with its installer image\n",stderr);
+            failure=69;
+        } else if (!failure) {
+            printf("Boot files: %s, kernel %zu bytes, driver cache %zu bytes\n",
+                   from_installer ? "installer image" : "disk",n,bytes);
+        }
+    }
+#endif
     X86System cpu={0};
     bool valid = !failure && (!archive || drivers) &&
         xnu_load_root(image,n,drivers,bytes,&mem,&cpu,symbols,root_guid);
+#ifdef PT_SNOW_EFI
+    if (valid && disk) snow_efi_restore(board,mem.ram+X86_EFI_VARS);
+#endif
     cpu.fast_x87 = !getenv("PT_XNU_EXACT_X87");
     X86SMP smp_state;
     bool smp_active = false;
     if (valid && (ncpu > 1 || smp_uni)) {
         smp_active = x86_smp_init(&smp_state, ncpu, size);
         if (smp_active) {
+            // Optional idle acceleration only during early device discovery.
+            const char *early=getenv("PT_XNU_BOOT_WARP");
+            if (!check && disk && ncpu>1 && early && !strcmp(early,"1") &&
+                !smp_state.warp && !getenv("PT_SNOW_INSTALLER"))
+                smp_state.boot_warp_until=UINT64_C(16)*2000000000;
             // PT_XNU_SMP_STALL_GUARD=0 leaves the guest clock running while a
             // processor's host thread is stuck (for comparison only).
             const char *guard=getenv("PT_XNU_SMP_STALL_GUARD");
@@ -1580,10 +2147,19 @@ int main(int argc, char **argv)
     free(image);
     free(drivers);
     if (!valid && !failure) fprintf(stderr, "Invalid or unsupported kernel or extension archive\n");
+#ifdef PT_SNOW_MEDIA
+    if (!valid && installer_source) snow_source_undo(installer_source);
+#endif
     if (!valid && board->disk) snow_detach(board);
     if (valid && disk) {
         const char *async_commit=getenv("PT_XNU_ASYNC_COMMIT");
-        if (desktop && smp_active && overlay && async_commit && !strcmp(async_commit,"1") &&
+        bool use_worker=async_commit && !strcmp(async_commit,"1");
+#if defined(PT_XNU_WINDOW) && defined(PT_XNU_PRIMARY)
+        // Saved viewer sessions can service the display and USB during
+        // fsync. Keep headless comparisons and snapshots reproducible.
+        if (!async_commit && !desktop) use_worker=true;
+#endif
+        if (!check && smp_active && overlay && use_worker &&
             !getenv("PT_XNU_SAVE_SNAPSHOT") && !getenv("PT_XNU_LOAD_SNAPSHOT") &&
             snow_async_enable(board,&smp_state)) puts("AHCI asynchronous saved writes enabled");
         snow_usb_init(&machine,&mem);
@@ -1591,6 +2167,18 @@ int main(int argc, char **argv)
         pthread_mutex_lock(&xnu_media_lock);
         xnu_media=&machine.media;
         pthread_mutex_unlock(&xnu_media_lock);
+        cpu.idle_hold=xnu_media_busy;
+        cpu.idle_hold_ctx=&machine.media;
+        if (installer) {
+            // In the drive from power-on, as a disc left in a Mac.
+            int e=installer_source ? snow_media_bind(&machine.media,installer_source,installer_raw) :
+                                     snow_media_insert_any(&machine.media,installer);
+            if (e) {
+                fprintf(stderr,"The installer image could not be inserted: %s\n",strerror(e));
+                // XNU cannot mount its root if the boot disc never arrived.
+                if (from_installer) { failure=e==EBUSY ? 68 : 66; valid=false; }
+            } else printf("Installer image inserted%s\n",from_installer ? ": starting from it" : "");
+        }
 #endif
 #ifdef PT_SNOW_NET
         const char *net_mode=getenv("PT_SNOW_NET");
@@ -1601,8 +2189,16 @@ int main(int argc, char **argv)
             failure=77;
             valid=false;
         }
+#if defined(PT_XNU_PROFILE) && defined(PT_XNU_PRIMARY)
+        if (valid && getenv("PT_XNU_TEST_CONTROL") && !getenv("PT_SNOW_TEST_PORT") &&
+            (!net_mode || machine.net.isolated))
+            printf("Test control offline cpus=%u\n",ncpu);
+#endif
 #ifdef PT_NATIVE_PROBE
-        if (valid && check_network && getenv("PT_SNOW_TEST_PORT")) {
+        // Also for a machine under PT_XNU_TEST_CONTROL: the guest's port 80
+        // then reaches a test's server on this Mac's loopback, which is how
+        // a test runs commands in a guest that has no helper.
+        if (valid && (check_network || getenv("PT_XNU_TEST_CONTROL")) && getenv("PT_SNOW_TEST_PORT")) {
             long port=strtol(getenv("PT_SNOW_TEST_PORT"),NULL,10);
             if (port<1024 || port>65535) return 1;
             pt_user_net_web(machine.net.backend,(uint16_t)port);
@@ -1636,7 +2232,9 @@ int main(int argc, char **argv)
         if (machine.audio.adaptive) puts("Adaptive stereo output enabled");
 #endif
         cpu.bus = &board->bus;
-#if defined(PT_SNOW_BRIDGE) && defined(PT_XNU_WINDOW)
+#if defined(PT_SNOW_BRIDGE) && (defined(PT_XNU_WINDOW) || defined(PT_XNU_PROFILE))
+        // The profiling build takes the tools volume too, so the automatic
+        // installation can be tested without a window.
         if (tools && !(board->probe_disk=probe_volume(tools,true))) {
             fputs("Cannot load Snow Leopard sharing tools.\n",stderr);
             valid=false;
@@ -1689,11 +2287,9 @@ int main(int argc, char **argv)
         valid=false;
     }
     DMACtx dma_ctx = { .dbt = dbt, .smp = smp_active ? &smp_state : NULL };
-    PtRamHooks usb_hooks={usb_ram_before,&dma_ctx};
     if (dbt) {
         x86_dbt_set_coherent(dbt,true);
         if (disk) {
-            machine.ohci.ram.hooks=&usb_hooks;
             board->ram_written=smp_dma_written;
             board->ram_written_ctx=&dma_ctx;
         }
@@ -1926,6 +2522,13 @@ int main(int argc, char **argv)
 #if defined(PT_NATIVE_PROBE) || defined(PT_SNOW_BRIDGE)
         free(board->probe_disk);
 #endif
+#ifdef PT_SNOW_EFI
+        if (valid && !failure && (status==0 || status==5 || status==78) &&
+            !snow_efi_capture(board,mem.ram+X86_EFI_VARS)) {
+            fputs("Invalid EFI variables. Keeping the previous firmware settings.\n",stderr);
+            failure=75;
+        }
+#endif
         if (status==78 && !failure && !overlay) {
             int fd=snow_changes_export(board);
             char number[16];
@@ -1945,6 +2548,9 @@ int main(int argc, char **argv)
         char number[16];
         snprintf(number,sizeof number,"%d",count ? atoi(count)+1 : 1);
         setenv("PT_XNU_RESTARTS",number,1);
+        // The installer was asked for once: after it restarts the machine,
+        // the disk's new system starts.
+        unsetenv("PT_SNOW_INSTALLER_BOOT");
         unsetenv("PT_XNU_LOAD_SNAPSHOT");
         fflush(NULL);
 #ifndef PT_XNU_WINDOW

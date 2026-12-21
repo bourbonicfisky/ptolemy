@@ -62,6 +62,7 @@ typedef struct X86SMP {
     // timer or device deadline instead of sleeping (as the one-CPU clock does).
     os_unfair_lock warp_lock;
     bool warp;
+    uint64_t boot_warp_until; // guest ticks, atomic, cleared once at device startup
     // Ticks a vCPU keeps polling for a wake before it sleeps, while another
     // vCPU is running (PT_XNU_SMP_SPIN_US).
     uint64_t spin_ticks;
@@ -114,7 +115,10 @@ static inline bool x86_smp_init(X86SMP *smp, unsigned ncpu, size_t ram_size)
     smp->warp_lock = OS_UNFAIR_LOCK_INIT;
     smp->stall_lock = OS_UNFAIR_LOCK_INIT;
     const char *warp_env = getenv("PT_XNU_SMP_WARP");
-    smp->warp = !warp_env || atoi(warp_env) != 0;
+    // Keep the platform clock on host time, including while every CPU is
+    // asleep. Advancing to each timer deadline makes idle guest time race
+    // live USB, network and power-management deadlines.
+    smp->warp = warp_env && atoi(warp_env) != 0;
     const char *spin_env = getenv("PT_XNU_SMP_SPIN_US");
     smp->spin_ticks = (spin_env ? strtoull(spin_env, NULL, 10) : 0) * 2000u;
     uint64_t cnt = 0, frq = 0;
@@ -393,6 +397,19 @@ static inline void x86_smp_notify_dma(X86SMP *smp, uint64_t pa, size_t len)
     }
 }
 
+static inline bool x86_smp_can_warp(const X86SMP *smp)
+{
+    return smp->warp || __atomic_load_n(&smp->boot_warp_until,__ATOMIC_ACQUIRE);
+}
+
+static inline void x86_smp_finish_boot_warp(X86SMP *smp)
+{
+    if (!__atomic_load_n(&smp->boot_warp_until,__ATOMIC_ACQUIRE)) return;
+    os_unfair_lock_lock(&smp->warp_lock);
+    __atomic_store_n(&smp->boot_warp_until,0,__ATOMIC_RELEASE);
+    os_unfair_lock_unlock(&smp->warp_lock);
+}
+
 // Called by a halted vCPU holding its wake mutex with a timer deadline.
 // Returns true when the wait is over without sleeping.
 static inline bool x86_smp_try_warp(X86SMP *smp, unsigned self, uint64_t deadline_ticks)
@@ -400,6 +417,17 @@ static inline bool x86_smp_try_warp(X86SMP *smp, unsigned self, uint64_t deadlin
     bool done = false;
     os_unfair_lock_lock(&smp->warp_lock);
     uint64_t target = deadline_ticks;
+    // Recheck under the lock. A device service may have ended the boot
+    // window since we published our deadline. Never jump past its end.
+    if (!smp->warp) {
+        uint64_t until=__atomic_load_n(&smp->boot_warp_until,__ATOMIC_RELAXED);
+        if (!until || x86_smp_now_ticks(smp)>=until) {
+            __atomic_store_n(&smp->boot_warp_until,0,__ATOMIC_RELEASE);
+            os_unfair_lock_unlock(&smp->warp_lock);
+            return false;
+        }
+        if (target>until) target=until;
+    }
     bool all_idle = true;
     for (unsigned c = 0; c < smp->ncpu && all_idle; c++) {
         if (c == self) continue;
@@ -454,10 +482,11 @@ static inline void x86_smp_end_wait(X86SMP *smp, X86SMPVCPU *v)
 {
     // A warp already reading halted must finish before we retire the
     // deadline or execute guest instructions. The warp never takes wake_mu.
-    if (smp->warp) os_unfair_lock_lock(&smp->warp_lock);
+    bool sync=x86_smp_can_warp(smp);
+    if (sync) os_unfair_lock_lock(&smp->warp_lock);
     __atomic_store_n(&v->halted, 0u, __ATOMIC_SEQ_CST);
     __atomic_store_n(&v->wait_deadline, 0, __ATOMIC_RELEASE);
-    if (smp->warp) os_unfair_lock_unlock(&smp->warp_lock);
+    if (sync) os_unfair_lock_unlock(&smp->warp_lock);
 }
 
 // Stall guard. The guest clock follows the host's, so a vCPU thread that is
@@ -625,7 +654,7 @@ static inline void x86_smp_wait(X86SMP *smp, unsigned self, uint64_t deadline_ti
                 __atomic_load_n(&v->nmi_pending, __ATOMIC_ACQUIRE) != 0 ||
                 (check_monitor && !__atomic_load_n(&v->monitor_armed, __ATOMIC_ACQUIRE));
     bool warped = false;
-    if (!woke && smp->warp && deadline_ticks) {
+    if (!woke && x86_smp_can_warp(smp) && deadline_ticks) {
         warped = woke = x86_smp_try_warp(smp, self, deadline_ticks);
     }
     if (!woke) {

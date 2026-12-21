@@ -3,6 +3,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "xnu-usb.h"
 #include <assert.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -10,6 +11,7 @@
 #include <sqlite3.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <time.h>
 
 static uint8_t ram[32768+1024*1024];
@@ -104,6 +106,48 @@ static void start(const char *path)
     reg(0x108,8192);
     reg(0x114,0xffffffff);
     reg(0x118,17);
+}
+
+static void check_dma_map(const char *path)
+{
+    X86Memory saved=mem;
+    mem.size=(size_t)6<<30;
+    mem.ram=mmap(NULL,mem.size,PROT_READ|PROT_WRITE,MAP_ANON|MAP_PRIVATE,-1,0);
+    assert(mem.ram!=MAP_FAILED);
+    start(path);
+    uint8_t *list=mem.ram+4096,*fis=mem.ram+12288;
+    put(list,0x10005);
+    put(list+8,12288);
+    put(fis,0x258027);
+    put(fis+12,1);
+    put(fis+140,511);
+    uint64_t reserved[]={X86_VIDEO_BASE-256,X86_VIDEO_BASE,X86_DEVICE_BASE-256,X86_DEVICE_BASE,
+                         X86_DEVICE_END-256,mem.size-256,UINT64_MAX-255};
+    for (unsigned i=0;i<sizeof reserved/sizeof *reserved;i++) {
+        memcpy(fis+128,&reserved[i],8);
+        reg(0x138,1);
+        assert(board.failures==i+1 && board.port[8]==0x451);
+    }
+    unsigned failed=board.failures;
+    uint64_t valid[]={X86_VIDEO_BASE-512,X86_VIDEO_BASE+X86_VIDEO_SIZE,X86_DEVICE_BASE-512,
+                      X86_DEVICE_END,mem.size-512};
+    for (unsigned i=0;i<sizeof valid/sizeof *valid;i++) {
+        memcpy(fis+128,&valid[i],8);
+        reg(0x138,1);
+        assert(board.failures==failed && mem.ram[valid[i]]==0x55);
+    }
+    assert(snow_detach(&board));
+    SnowBoard usb={0};
+    snow_usb_init(&usb,&mem);
+    PtRam r=usb.ohci.ram;
+    assert(pt_ram_use(r,X86_VIDEO_BASE-16,16,1,NULL));
+    assert(!pt_ram_use(r,X86_VIDEO_BASE-8,16,0,NULL));
+    assert(!pt_ram_use(r,X86_VIDEO_BASE,16,1,NULL));
+    assert(pt_ram_use(r,X86_DEVICE_BASE-16,16,1,NULL));
+    assert(!pt_ram_use(r,X86_DEVICE_BASE,16,1,NULL));
+    assert(!munmap(mem.ram,mem.size));
+    mem=saved;
+    puts("PASS SATA and USB DMA boundaries, reserved display, PCI window and high RAM");
 }
 
 static double now(void)
@@ -233,6 +277,7 @@ int main(int argc, char **argv)
     disk[4096+6]=32; disk[8192+6]=48;
     memset(disk+12288,0x55,4096);
     assert(write(fd,disk,sizeof(disk))==sizeof(disk));
+    if (!range && !bench) check_dma_map(path);
     start(path);
     if (bench || range) {
         if (range) bench_range();
@@ -260,6 +305,12 @@ int main(int argc, char **argv)
     issue(0x35,2,16384);
     const uint8_t expected[]={3,2,1,0,5,4,7,6,8,9,10,11,12,13,14,15};
     assert(snow_root_guid(&board,guid) && !memcmp(guid,expected,16));
+    int partition_changes=snow_changes_export(&board);
+    assert(partition_changes>=0 && snow_detach(&board));
+    start(path);
+    assert(!snow_root_guid(&board,guid));
+    assert(snow_changes_import(&board,partition_changes));
+    assert(snow_root_guid(&board,guid) && !memcmp(guid,expected,16));
     put(entry+40,16);
     issue(0x35,2,16384);
     assert(!snow_root_guid(&board,guid)); // extends past disk
@@ -286,16 +337,45 @@ int main(int argc, char **argv)
     issue(0x25,4,sizeof(ram)-2);
     assert(board.failures==2 && board.port[8]==0x451);
     // A guest restart carries a temporary session's changes to the next attach.
+    SnowEFIVars nv={0},readback;
+    nv.slots[0]=(SnowEFIVariable){.name={'a'},.attr=7,.size=2,.data={1,2,3}};
+    nv.slots[1]=(SnowEFIVariable){.name={'b'},.attr=6,.size=1,.data={4}};
+    assert(snow_efi_capture(&board,&nv));
     int carry=snow_changes_export(&board);
     assert(carry>=0);
+    char replacement[]="replacement.XXXXXX";
+    int copy=mkstemp(replacement);
+    assert(copy>=0 && write(copy,disk,sizeof disk)==sizeof disk && !close(copy));
+    SnowAHCI swapped;
+    assert(snow_attach(&swapped,replacement));
+    int wrong_disk=snow_changes_export(&board);
+    assert(wrong_disk>=0 && !snow_changes_import(&swapped,wrong_disk));
+    assert(snow_detach(&swapped) && !unlink(replacement));
+    // A lost final record looks like a valid EOF unless the header counts pages.
+    int truncated=snow_changes_export(&board);
+    struct stat st;
+    assert(truncated>=0 && !fstat(truncated,&st) && !ftruncate(truncated,st.st_size-4104));
+    memset(ram+16384,0xbb,512);
+    issue(0x35,10,16384);
+    int duplicate=snow_changes_export(&board);
+    assert(duplicate>=0 && !fstat(duplicate,&st));
+    uint64_t first_page;
+    assert(pread(duplicate,&first_page,8,st.st_size-2*4104)==8);
+    assert(pwrite(duplicate,&first_page,8,st.st_size-4104)==8);
     assert(snow_detach(&board));
     start(path);
+    assert(!snow_changes_import(&board,truncated));
+    assert(!snow_changes_import(&board,duplicate));
     assert(snow_changes_import(&board,carry));
+    snow_efi_restore(&board,&readback);
+    assert(readback.slots[0].data[1]==2 && !readback.slots[0].data[2] && !readback.slots[1].size);
     issue(0x25,4,16384);
     assert(ram[16384]==0xaa && ram[16895]==0xaa);
     issue(0x25,10,16384);
     assert(!ram[16384] && !board.failures);
     assert(!snow_changes_import(&board,open("/dev/null",O_RDONLY))); // only before the first command
+    issue(0x25,4,16384);
+    assert(ram[16384]==0xaa && ram[16895]==0xaa); // refusal must preserve the live disk
     assert(snow_detach(&board));
     start(path);
     char junk[]="carry.XXXXXX";
@@ -304,7 +384,7 @@ int main(int argc, char **argv)
     assert(!snow_changes_import(&board,bad));
     issue(0x25,4,16384);
     assert(ram[16384]==0x55 && !board.failures);
-    puts("PASS temporary changes carried across a restart, rejected when late or malformed");
+    puts("PASS restart restores temporary changes and rejects truncated, duplicate, late or mismatched pages");
     assert(snow_detach(&board));
     start(path);
     char overlay[]="changes.XXXXXX";
@@ -312,6 +392,11 @@ int main(int argc, char **argv)
     assert(changes>=0);
     close(changes);
     assert(snow_save_changes(&board,overlay));
+    snow_efi_restore(&board,&readback);
+    assert(!readback.slots[0].size); // temporary restart left no persistent state
+    assert(snow_efi_capture(&board,&nv));
+    nv.slots[0].size=4097;
+    assert(!snow_efi_capture(&board,&nv));
     SnowAHCI other;
     assert(snow_attach(&other,path));
     assert(!snow_save_changes(&other,overlay));
@@ -337,6 +422,21 @@ int main(int argc, char **argv)
     memset(ram+16384,0,512);
     issue(0x25,4,16384);
     assert(!board.failures && ram[16384]==0x72 && ram[16895]==0x72);
+    // Resize exports large, contiguous ranges. A saved page can sit next
+    // to a hole, and repeated reads must start with a fresh SQLite cursor.
+    uint8_t merged[8192];
+    for (unsigned pass=0;pass<2;pass++) {
+        memset(merged,0xff,sizeof merged);
+        assert(snow_disk_read(&board,0,merged,sizeof merged));
+        assert(merged[2048]==0x72 && merged[2559]==0x72 && merged[2560]==0x55);
+        assert(!merged[4096] && !merged[8191]);
+        assert(!snow_disk_read(&board,1,merged,sizeof merged));
+    }
+    puts("PASS resize export reads saved and sparse pages and refuses overrun");
+    snow_efi_restore(&board,&readback);
+    assert(readback.slots[0].size==2 && readback.slots[0].data[1]==2 && !readback.slots[1].size);
+    nv.slots[0].size=0;
+    assert(snow_efi_capture(&board,&nv));
     issue(0x25,5,16384);
     assert(!board.failures && ram[16384]==0x55);
     assert(snow_detach(&board));
@@ -365,6 +465,9 @@ int main(int argc, char **argv)
         assert(!stat(wal,&st) && st.st_size>32);
         start(path);
         assert(snow_save_changes(&board,overlay));
+        snow_efi_restore(&board,&readback);
+        assert(!readback.slots[0].size);
+        puts("PASS saved EFI variables, deletion, volatile filtering, invalid size and temporary restart");
         issue(0x25,4,16384);
         assert(!board.failures && ram[16384]==0x72 && ram[16895]==0x72);
         issue(0x25,5,16384);
@@ -512,18 +615,64 @@ int main(int argc, char **argv)
         assert(board.bus.mmio(&board.bus,&mem,0xf8000138,4,&ci,false) && ci==1);
         assert(clock.disk_wait && !board.written_sectors && !board.port[4]);
     }
+    // Change the mask and clear an older interrupt with the write blocked.
+    reg(0x114,0);
+    assert(!board.port[5] && clock.disk_wait);
+    board.port[4]=1;
+    board.is=1;
+    board.port[12]=2;
+    reg(0x110,1);
+    reg(0x130,2);
+    reg(8,1);
+    assert(!board.is && !board.port[4] && !board.port[12] && clock.disk_wait);
+    reg(0x114,1);
+    assert(!(board.bus.levels & (1u<<19)) && clock.disk_wait);
     dispatch_semaphore_signal(resume);
     snow_ahci_poll(&board,true);
     assert(!clock.disk_wait && board.written_sectors==1 && !board.port[14]);
+    assert(board.port[4]==1 && board.is==1 && (board.bus.levels & (1u<<19)));
     snow_test_commit_hook(&board,NULL);
     assert(!board.failures && snow_detach(&board));
     dispatch_release(entered);
     dispatch_release(resume);
-    puts("PASS device polls and command status reads during a blocked commit");
+    puts("PASS device polls, status reads and interrupt acknowledgments during a blocked commit");
+    start(path);
+    assert(snow_save_changes(&board,overlay));
+    assert(snow_async_enable(&board,&clock));
+    memset(ram+16384,0x56,512);
+    issue(0x35,4,16384);
+    assert(clock.disk_wait);
+    assert(snow_ahci_power_loss(&board));
+    assert(!clock.disk_wait && board.written_sectors==1 && !board.port[14] &&
+           !board.port[4] && !board.is && !(board.bus.levels & (1u<<19)));
+    // The waking driver can reuse the old command header and FIS immediately.
+    put(ram+4100,0x12345678);
+    memset(ram+8192+64,0xab,20);
+    snow_ahci_poll(&board,true);
+    assert(ram[4100]==0x78 && ram[8192+64]==0xab && !board.is);
+    assert(snow_detach(&board));
+    start(path);
+    assert(snow_save_changes(&board,overlay));
+    assert(snow_async_enable(&board,&clock));
+    snow_test_commit_hook(&board,veto);
+    memset(ram+16384,0x89,512);
+    issue(0x35,4,16384);
+    assert(clock.disk_wait && !snow_ahci_power_loss(&board));
+    assert(!clock.disk_wait && board.failures==1 && !board.is);
+    snow_test_commit_hook(&board,NULL);
+    assert(snow_detach(&board));
+    start(path);
+    assert(snow_save_changes(&board,overlay));
+    issue(0x25,4,16384);
+    for (unsigned i=0;i<512;i++) assert(ram[16384+i]==0x56);
+    assert(!board.failures && snow_detach(&board));
+    puts("PASS sleep drains pending DMA and reports failed commits before controller reset");
 #endif
     puts("PASS pending AHCI write, commit veto, ordered DMA and detach drain");
     // A short saved blob is corruption, never a hole in the overlay.
     assert(sqlite3_open(overlay,&db)==SQLITE_OK);
+    // Exercise indexed reads without a startup bitmap on a large save.
+    assert(sqlite3_exec(db,"CREATE TABLE padding(x); INSERT INTO padding VALUES(zeroblob(67108864))",NULL,NULL,NULL)==SQLITE_OK);
     assert(sqlite3_exec(db,"UPDATE pages SET data=zeroblob(4) WHERE id=1",
                         NULL,NULL,NULL)==SQLITE_OK && sqlite3_changes(db)==1);
     assert(sqlite3_close(db)==SQLITE_OK);
@@ -551,6 +700,26 @@ int main(int argc, char **argv)
     assert(pwrite(fd,disk+99,1,99)==1);
     assert(unlink(overlay)==0);
     puts("PASS saved AHCI pages, exclusive lock, base isolation and identity");
+    // The second cluster points past EOF. A failed two-page write must
+    // leave even the already-dirty sector on the first page unchanged.
+    uint8_t invalid=64;
+    assert(pwrite(fd,&invalid,1,8192+8+6)==1);
+    start(path);
+    memset(ram+16384,0x77,512);
+    issue(0x35,7,16384);
+    assert(!board.failures);
+    memset(ram+16384,0x88,1024);
+    put(ram+12300,2);
+    put(ram+12428,511);
+    put(ram+12432,16384+512);
+    put(ram+12444,511);
+    reg(0x138,1);
+    assert(board.failures==1 && board.written_sectors==1);
+    issue(0x25,7,16384);
+    assert(board.failures==1 && ram[16384]==0x77 && ram[16895]==0x77);
+    assert(snow_detach(&board));
+    assert(pwrite(fd,disk+8192+8+6,1,8192+8+6)==1);
+    puts("PASS failed multi-page temporary writes preserve the previous sectors");
     SnowBoard usb={0};
     assert(snow_attach(&usb.sata,path));
     snow_usb_init(&usb,&mem);

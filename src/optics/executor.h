@@ -82,6 +82,8 @@ uint32_t optics_frontend_register(const PtRadeon *, uint32_t offset); /* current
 int optics_frontend_r200(const PtRadeon *);
 int optics_frontend_vram_offset(const PtRadeon *, uint64_t gpu, uint64_t *offset);
 int optics_frontend_gpu_read(PtRadeon *, uint64_t gpu, void *, size_t);
+/* A texture cache hit requires all current mappings to be RAM and byte-identical. */
+int optics_frontend_ram_matches(PtRadeon *, uint64_t gpu, const uint8_t *, size_t);
 /* Trapped CPU aperture accesses so far, and their bytes (for the OPTICS_HITCH log). */
 void optics_frontend_cpu_vram(const PtRadeon *, uint64_t *accesses, uint64_t *bytes);
 int optics_frontend_gpu_write(PtRadeon *, uint64_t gpu, const void *, size_t);

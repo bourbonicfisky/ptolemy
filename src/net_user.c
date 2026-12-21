@@ -185,8 +185,22 @@ static unsigned emit(PtUserNet *h, Tcp *c, uint32_t seq, uint64_t now) {
     return segment(h, c, TACK | (n ? TPSH : 0) | (fin ? TFIN : 0), seq, n) ? n + fin : 0;
 }
 static void push(PtUserNet *h, Tcp *c, uint64_t now) {
-    for (unsigned n; c->state == 3 && c->nxt != c->top + (c->fin >> 1) && (n = emit(h, c, c->nxt, now));)
+    while (c->state == 3 && c->nxt != c->top + (c->fin >> 1)) {
+        /* The 65536-byte ring is one byte larger than the maximum guest
+         * window. Sending its leftover byte on every ACK before recv()
+         * refills the ring fragments a bulk stream. Wait for more room
+         * only while there are several full segments still in flight.
+         * Small windows, short responses and FIN must always progress. */
+        unsigned flight = c->nxt - c->una;
+        if (flight >= 2u * c->mss && !(c->fin & 2) &&
+            (c->wnd < flight + c->mss ||
+             (c->top - c->nxt < c->mss && c->top - c->una >= RING - c->mss)))
+            break;
+        unsigned n = emit(h, c, c->nxt, now);
+        if (!n)
+            break;
         c->nxt += n;
+    }
 }
 /* how: 0 graceful close, 1 abort the host side, 2 also reset the guest. */
 static void bye(PtUserNet *h, Tcp *c, int how) {

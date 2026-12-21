@@ -13,6 +13,7 @@ typedef struct {
     PtRadeon *card;
     uint32_t pci[64], mc[256], tx[256], mc_index, tx_index;
     size_t ram_size;
+    uint32_t vram_bytes;
     X86Bus *bus;
     void (*ram_written)(void *, uint64_t, size_t);
     void *ram_written_ctx;
@@ -21,6 +22,12 @@ typedef struct {
     bool asserted, async_cp;
 #ifdef PT_XNU_PRIMARY
     bool enabled, blank, mask;
+    uint8_t lut_index, lut_component;
+    // The interrupt handler has read this frame's vertical blank status. The
+    // line then drops until the next frame even if nothing acknowledges it:
+    // after sleep the X1000 driver unmasks the interrupt before it can
+    // service it, and a level nobody clears would be all one CPU does.
+    bool blank_seen;
     unsigned deferred_scans, scan_retries;
     bool cursor_shown; // the hardware cursor had a visible pixel at the last scan
 #ifdef PT_XNU_PROFILE
@@ -53,7 +60,7 @@ static inline int snow_page(void *opaque, const uint8_t *vram, size_t size,
     uint32_t entry;
     memcpy(&entry,vram+at,4);
     uint64_t pa=(uint64_t)(entry&~15u)<<8;
-    if ((!pa && !(entry&12)) || pa+4096>g->ram_size ||
+    if ((!pa && !(entry&12)) || !x86_dma_range(g->ram_size,pa,4096) ||
         ((r10&32) && !(entry&(write ? 4 : 8)))) return -1;
     *offset=pa;
     return 1;
@@ -64,7 +71,7 @@ static inline void snow_gpu_irq_sync(SnowGPU *g)
     os_unfair_lock_lock(&g->irq_lock);
     int high=g->asserted;
 #ifdef PT_XNU_PRIMARY
-    high|=g->blank && g->mask;
+    high|=g->blank && g->mask && !g->blank_seen;
 #endif
     uint32_t pci1=__atomic_load_n(&g->pci[1],__ATOMIC_RELAXED);
     if (high && !(pci1&1024)) __atomic_fetch_or(&g->bus->levels,1u<<17,__ATOMIC_RELEASE);
@@ -78,7 +85,7 @@ static inline void snow_gpu_irq(void *opaque, int high)
     os_unfair_lock_lock(&g->irq_lock);
     g->asserted=high!=0;
 #ifdef PT_XNU_PRIMARY
-    high|=g->blank && g->mask;
+    high|=g->blank && g->mask && !g->blank_seen;
 #endif
     uint32_t pci1=__atomic_load_n(&g->pci[1],__ATOMIC_RELAXED);
     if (high && !(pci1&1024)) __atomic_fetch_or(&g->bus->levels,1u<<17,__ATOMIC_RELEASE);
@@ -94,9 +101,18 @@ static inline void snow_gpu_ram_written(void *opaque, uint64_t pa, size_t len)
 
 static inline bool snow_gpu_open_ex(SnowGPU *g, X86Memory *mem, X86Bus *bus, bool async_cp)
 {
-    *g=(SnowGPU){.pci={0x71c51002,0x100002,0x03800000,[4]=0x80000008,
-        [6]=0xf8200000,[13]=0x80,[15]=0x111,[32]=0x10010},
-        .bus=bus,.ram_size=mem->size<X86_VIDEO_BASE ? mem->size : X86_VIDEO_BASE,
+    // System Profiler looks for a VGA-class primary display. Keep the
+    // secondary diagnostic adapter in the other-display subclass.
+#ifdef PT_XNU_PRIMARY
+    const uint32_t display_class=0x03000000;
+#else
+    const uint32_t display_class=0x03800000;
+#endif
+    // PCIe endpoint, Gen1 x16 in both link capabilities and link status.
+    const uint32_t link=1|(16<<4);
+    *g=(SnowGPU){.pci={0x71c51002,0x100002,display_class,[4]=0x80000008,
+        [6]=0xf8200000,[13]=0x80,[15]=0x111,[32]=0x10010,[35]=link,[36]=link<<16},
+        .bus=bus,.ram_size=mem->size>XNU_DESKTOP_RAM ? mem->size : mem->size<X86_VIDEO_BASE ? mem->size : X86_VIDEO_BASE,
         .irq_lock=OS_UNFAIR_LOCK_INIT,.async_cp=async_cp};
     if (!pt_optics_has_metal()) return false;
     g->card=async_cp
@@ -107,7 +123,9 @@ static inline bool snow_gpu_open_ex(SnowGPU *g, X86Memory *mem, X86Bus *bus, boo
     // The shared PPC frontend resets aperture zero to big-endian lanes.
     uint32_t surface=0;
     if (pt_radeon_mmio(g->card,0xb00,(uint8_t *)&surface,4,1)) return false;
-    g->mc[4]=0x83ff8000;
+    g->vram_bytes=pt_optics_vram_mb()<<20;
+    g->mc[4]=0x8000u | ((0x80000000u+g->vram_bytes-1)&0xffff0000u);
+    fprintf(stderr,"Optics VRAM %u MiB\n",g->vram_bytes>>20);
 #ifdef PT_XNU_PRIMARY
     g->enabled=true;
     const PtPanelMode *m=xnu_panel;
@@ -139,7 +157,7 @@ static inline bool snow_gpu_config(SnowGPU *g, unsigned a, unsigned n, uint64_t 
     uint32_t mask=UINT32_MAX>>(32-8*n);
     g->probes++;
     if (store) {
-        uint32_t bits=(i==1 ? 0x406 : i==4 ? 0xf8000000 : i==6 ? 0xffff0000 :
+        uint32_t bits=(i==1 ? 0x406 : i==4 ? ~(2*g->vram_bytes-1u) : i==6 ? 0xffff0000 :
                        i==3 ? 65535 : i==15 ? 255 : 0)&(mask<<shift);
         __atomic_store_n(&g->pci[i],(g->pci[i]&~bits)|((*v<<shift)&bits),__ATOMIC_RELEASE);
         snow_gpu_irq_sync(g);
@@ -157,7 +175,20 @@ static inline bool snow_gpu_access(SnowGPU *g, uint64_t pa, unsigned n, uint64_t
         unsigned a=pa-bar;
         g->registers++;
 #ifdef PT_XNU_PRIMARY
+        // AVIVO DC_LUT_RW_INDEX advances on a complete color entry.
+        // The 10.6.8 ATI driver polls it after programming each entry.
+        if (a==0x6488) {
+            if (store) {
+                g->lut_index=(uint8_t)*v;
+                g->lut_component=0;
+            } else *v=g->lut_index;
+            return true;
+        }
         if (store && n==4) {
+            if (a==0x6494 || ((a==0x648c || a==0x6490) && ++g->lut_component==3)) {
+                g->lut_index++;
+                g->lut_component=0;
+            }
             if (a==0x6080) g->enabled=*v&1;
             if (a==0x6540) g->mask=*v&1;
             if (a==0x6534 && (*v&16)) g->blank=false;
@@ -209,6 +240,7 @@ static inline bool snow_gpu_access(SnowGPU *g, uint64_t pa, unsigned n, uint64_t
         if (!store && g->blank) {
             if (a==0x7edc) *v|=16;
             if (a==0x6534 || a==0x44) *v|=1;
+            if (a==0x7edc && !g->blank_seen) { g->blank_seen=true; snow_gpu_irq_sync(g); }
         }
 #endif
         if (kick) {
@@ -217,7 +249,7 @@ static inline bool snow_gpu_access(SnowGPU *g, uint64_t pa, unsigned n, uint64_t
         }
         return true;
     }
-    if (fb && fb<0xf8000000 && pa-fb<(128u<<20)) {
+    if (fb && fb<0xf8000000 && pa-fb<2*g->vram_bytes) {
         g->pixels++;
         return !pt_radeon_vram(g->card,pa-fb,(uint8_t *)v,n,store);
     }
@@ -241,7 +273,7 @@ static inline void snow_cursor(SnowGPU *g,uint8_t *frame,uint32_t base)
     if (valid) {
         width=(size>>16)+1;
         height=(size&65535)+1;
-        valid=width<=64 && height<=64 && addr>=base && addr-base<=(64<<20)-16384 &&
+        valid=width<=64 && height<=64 && addr>=base && addr-base<=g->vram_bytes-16384 &&
             !pt_radeon_vram(g->card,addr-base,pixels,256*height,0);
     }
     // A hidden cursor is a disabled plane or an image with no opaque pixel.
@@ -292,7 +324,7 @@ static inline bool snow_refresh_ready(SnowGPU *g)
     return true;
 }
 
-static inline bool snow_scan(SnowGPU *g,uint8_t *frame)
+static inline bool snow_surface(SnowGPU *g,uint32_t *width,uint32_t *height,uint32_t *stride,uint32_t *offset)
 {
     uint32_t addr=0,pitch=0,format=0;
     if (pt_radeon_mmio(g->card,0x6110,(uint8_t *)&addr,4,0) ||
@@ -307,21 +339,31 @@ static inline bool snow_scan(SnowGPU *g,uint8_t *frame)
     if (!w || !h || w>4096 || h>4096 || (w&7) || (pitch&7) ||
         pitch<w || pitch>0x7ff*8 || addr<base || (format&~0x300000u)!=2 ||
         (uint64_t)w*h*4>X86_VIDEO_SIZE ||
-        (uint64_t)(addr-base)+(uint64_t)pitch*h*4>(64u<<20)) return false;
+        (uint64_t)(addr-base)+(uint64_t)pitch*h*4>g->vram_bytes) return false;
+    *width=w;
+    *height=h;
+    *stride=pitch;
+    *offset=addr-base;
+    return true;
+}
+
+static inline bool snow_scan(SnowGPU *g,uint8_t *frame)
+{
+    uint32_t w,h,pitch,offset;
+    if (!snow_surface(g,&w,&h,&pitch,&offset)) return false;
     if (g->scan_width!=w || g->scan_height!=h || g->scan_pitch!=pitch) {
         uint32_t horizontal=(w/8-1)<<16,vertical=(h-1)<<16,stride=pitch/8;
         if (pt_radeon_mmio(g->card,0x200,(uint8_t *)&horizontal,4,1) ||
             pt_radeon_mmio(g->card,0x208,(uint8_t *)&vertical,4,1) ||
             pt_radeon_mmio(g->card,0x22c,(uint8_t *)&stride,4,1)) return false;
     }
-    uint32_t offset=addr-base;
     if (pt_radeon_mmio(g->card,0x224,(uint8_t *)&offset,4,1)) return false;
     if (g->async_cp) pt_optics_drain_at(g->card,g->guest_ns);
     if (!pt_optics_scan(g->card,frame,w,h)) return false;
     g->scan_width=w;
     g->scan_height=h;
     g->scan_pitch=pitch;
-    snow_cursor(g,frame,base);
+    snow_cursor(g,frame,g->mc[4]<<16);
     return true;
 }
 #endif

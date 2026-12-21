@@ -197,7 +197,8 @@ static int nd_scsi_command(PtScsi *s, const uint8_t *c, unsigned n) {
             s->present = 1;
         break;
     case 0x1e:
-        s->locked = c[4] & 1;
+        /* The Snow Leopard viewer checks PREVENT while preparing a replacement. */
+        __atomic_store_n(&s->locked, c[4] & 1, __ATOMIC_RELAXED);
         break;
     case 0x25: {
         uint64_t capacity = nd_scsi_capacity(s);

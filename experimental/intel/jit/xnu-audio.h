@@ -28,6 +28,7 @@ static const uint8_t snow_audio_config[]={
 _Static_assert(sizeof snow_audio_config==100,"audio configuration length");
 
 enum {
+    SNOW_AUDIO_START=2816, SNOW_AUDIO_REFILL=1536,
     SNOW_AUDIO_SHIFT=208, SNOW_AUDIO_SEARCH=80, SNOW_AUDIO_OVERLAP=192,
     SNOW_AUDIO_JOIN=SNOW_AUDIO_SHIFT+SNOW_AUDIO_SEARCH,
     SNOW_AUDIO_BLOCK=2*SNOW_AUDIO_JOIN+SNOW_AUDIO_OVERLAP
@@ -45,6 +46,56 @@ typedef struct {
     uint8_t address, pending, config, alt, reply[128];
     unsigned length, pos;
 } SnowAudio;
+
+// The single-processor desktop normally counts instructions at 2 GHz.
+// While the speaker is active, pace the whole platform against the Mac,
+// so USB, guest DMA completions and the sound mixer agree on elapsed time.
+// Only the guest CPU thread touches this state. Never wait in CoreAudio.
+typedef struct {
+    uint64_t ticks, host_ns;
+    int64_t debt;
+    unsigned stream;
+} SnowPlaybackClock;
+
+static inline uint64_t snow_playback_delay(SnowPlaybackClock *c, SnowAudio *a,
+                                           uint64_t *ticks, uint64_t now_ns)
+{
+    // Re-anchor at each new stream or after a pause. A large idle jump
+    // must not turn into a long sleep or a burst of overdue interrupts.
+    unsigned stream=a->starts;
+    if (!c->host_ns || c->stream!=stream || now_ns-c->host_ns>100000000 ||
+        *ticks-c->ticks>20000000) {
+        *c=(SnowPlaybackClock){.ticks=*ticks,.host_ns=now_ns,.stream=stream};
+        return 0;
+    }
+    int64_t elapsed=2*(int64_t)(now_ns-c->host_ns);
+    // Rebuild the reserve gradually after a disk stall. Allow a callback's
+    // worth of variation before trimming, and leave adaptive splicing to
+    // its own controller. No samples are inserted or discarded here.
+    if (!a->adaptive && atomic_load_explicit(&a->pcm.primed,memory_order_relaxed)) {
+        unsigned level=pt_pcm_queued(&a->pcm);
+        // Once playing, resume sooner after a gap. Queue feedback will
+        // rebuild the remaining reserve without another silent wait.
+        if (atomic_load_explicit(&a->pcm.latency,memory_order_relaxed)!=SNOW_AUDIO_REFILL)
+            atomic_store_explicit(&a->pcm.latency,SNOW_AUDIO_REFILL,memory_order_relaxed);
+        if (level<2560) elapsed+=elapsed/25;
+        if (level>3200) elapsed-=elapsed/25;
+    }
+    int64_t debt=c->debt+elapsed-(int64_t)(*ticks-c->ticks);
+    if (debt>24000000) debt=24000000;
+    if (debt< -4000000) debt= -4000000;
+    // Advance at most half a USB frame per dispatch. The guest gets
+    // execution between successive timer ticks even during catch-up.
+    if (debt>0) {
+        int64_t advance=debt<1000000 ? debt : 1000000;
+        *ticks+=advance;
+        debt-=advance;
+    }
+    c->ticks=*ticks;
+    c->host_ns=now_ns;
+    c->debt=debt;
+    return debt< -1000000 ? (uint64_t)(-debt)/2 : 0;
+}
 
 // The single CPU guest clock counts translated instructions. Its 44.1 kHz
 // packets can arrive faster or slower than the Mac consumes them. Near a
@@ -158,6 +209,8 @@ static int snow_audio_setup(SnowAudio *a,const uint8_t *b)
                     unsigned latency=a->warm_restart && !pt_pcm_queued(&a->pcm)
                         ? 2*SNOW_AUDIO_BLOCK : 2048;
                     atomic_store_explicit(&a->pcm.latency,latency,memory_order_relaxed);
+                } else if (a->host) {
+                    atomic_store_explicit(&a->pcm.latency,SNOW_AUDIO_START,memory_order_relaxed);
                 }
             }
             if (!value && a->alt) {

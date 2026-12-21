@@ -133,7 +133,7 @@ static bool rv_alu(PtR2ShaderUS *u, const uint32_t *v, const uint8_t *rgb, const
     if ((v[0] & ~0x1ffb05u) || (v[0] & 2) || rd >= 30 || ad >= 30 ||
         rm >= 7 || am >= 7 || (out && !(v[0] & 1)) ||
         ((out & 7) && rd) || ((out & 8) && ad) ||
-        rop >= 11 || aop >= 12 || rgb[rop] == 255 || alpha[aop] == 255 ||
+        rop >= 13 || aop >= 12 || rgb[rop] == 255 || alpha[aop] == 255 ||
         (aop == 1 && (rop < 1 || rop > 3)))
         return false;
     unsigned r[] = {v[3], v[3] >> 13, v[5] >> 12};
@@ -192,7 +192,7 @@ static PtR2ShaderStatus decode_rv(PtR2ShaderIR *p, PtR2ShaderError *e,
                                   const uint8_t *rgb, const uint8_t *alpha) {
     const uint32_t *w = p->words;
     unsigned n = p->word_count;
-    if (n < 15 || n > 3 + 64 * 6 || (n - 3) % 6 || w[1] || w[2])
+    if (n < 9 || n > 3 + 64 * 6 || (n - 3) % 6 || w[1] || w[2])
         return fail(e, PT_R2_SHADER_LENGTH, w, n, 0, "RV530 program header/length");
     _Static_assert(64 * 3 <= PT_R2_SHADER_STEPS, "RV530 expansion exceeds IR");
     uint8_t pending[30] = {0};
@@ -217,25 +217,58 @@ static PtR2ShaderStatus decode_rv(PtR2ShaderIR *p, PtR2ShaderError *e,
         /* Packed XY, XYZ (cube or volume) and XYZW (projective).
          * Only overlapping components in a texture group are a hazard. */
         unsigned lanes = route == 4 ? 3 : route == 0x24 ? 7 : route == 0xe4 ? 15 : 0;
-        if (at + 6 == n || (v[0] & ~0x7c04u) != 3 || !mask || !lanes ||
-            (v[1] & ~0x0fc30000u) || (op != 1 && op != 3) || (op == 3 && lanes != 15) ||
-            (unscaled && (unit > 2 || lanes != 3 || swizzle != 0xe4 ||
-                          (mask != 15 && !((mask == 7 || mask == 8) && unit)))) ||
-            (n == 15 && op != 3 && (!unscaled || mask != 15 || unit)) ||
+        /* Any other source swizzle, and every lookup that reads Q (projected, biased) or kills unless its
+         * coordinate comes as it is: the coordinate is put together in T31 first. */
+        bool kill = op == 2, routed = !lanes || ((op == 3 || op == 4 || kill) && route != 0xe4);
+        if (routed)
+            for (unsigned k = lanes = 0; k < 4; k++)
+                lanes |= 1u << ((route >> (2 * k)) & 3);
+        /* Quartz uses XYZW for glyphs and, on 10.6.8, XYXW for
+         * projected window surfaces. Fold the latter swizzle into the
+         * scale step so T31 holds (X/width, Y/height, X, W). */
+        bool xyxw = unscaled && op == 3 && route == 0xc4;
+        bool projected = xyxw ? (mask == 7 || mask == 8 || mask == 15)
+                              : op == 3 && route == 0xe4 && (mask == 8 || mask == 15);
+        if (at + 6 == n || (v[0] & ~0x7c04u) != 3 || (!mask && !kill) ||
+            (v[1] & ~0x0fc30000u) || op < 1 || op > 4 ||
+            (unscaled && ((routed && !xyxw) || kill || unit > 2 || swizzle != 0xe4 ||
+                          (!projected && (lanes != 3 ||
+                           (mask != 15 && !((mask == 7 || mask == 8) && unit)))))) ||
             src >= 30 || dst >= 30 ||
             (pending[src] & lanes) || v[3] || v[4] || v[5])
             return fail(e, PT_R2_SHADER_UNSUPPORTED, w, n, at, "RV530 texture routing");
+        if (routed && !xyxw) {
+            PtR2ShaderStep *move = &p->step[p->step_count++];
+            rv_mul(move, at, src, 31, 15, ref(4, PT_R2_ONE, 0));
+            for (unsigned k = 0; k < 3; ++k)
+                move->u.us.rgb_arg[0].swizzle[k] = (route >> (2 * k)) & 3;
+            move->u.us.alpha_arg[0].swizzle[0] = route >> 6;
+        }
+        if (kill) {
+            /* TEXKILL: the fragment goes when a component of the coordinate is negative. Nothing is sampled. */
+            PtR2ShaderStep *step = &p->step[p->step_count++];
+            step->word = at;
+            step->kind = PT_R2_STEP_TEX;
+            step->u.tex.op = 2;
+            step->u.tex.src = routed ? 31 : src;
+            step->u.tex.dst = step->u.tex.unit = 0;
+            continue;
+        }
         pending[dst] |= mask;
         reads++;
         /* Normalized 2D reads already have UVs. Only pixel coordinates
          * need the reciprocal size constants reserved for units 0..2. */
-        if (unscaled)
-            rv_mul(&p->step[p->step_count++], at, src, 31, 3, ref(4, PT_R2_CONSTANT, 31 - unit));
+        if (unscaled) {
+            PtR2ShaderStep *scale = &p->step[p->step_count++];
+            rv_mul(scale, at, src, 31, projected ? 15 : 3, ref(4, PT_R2_CONSTANT, 31 - unit));
+            if (xyxw)
+                scale->u.us.rgb_arg[0].swizzle[2] = 0;
+        }
         PtR2ShaderStep *step = &p->step[p->step_count++];
         step->word = at;
         step->kind = PT_R2_STEP_TEX;
         step->u.tex.op = op;
-        step->u.tex.src = unscaled ? 31 : src;
+        step->u.tex.src = unscaled || routed ? 31 : src;
         bool merge = mask != 15 || swizzle != 0xe4;
         step->u.tex.dst = merge ? 30 : dst;
         step->u.tex.unit = unit;
@@ -249,8 +282,9 @@ static PtR2ShaderStatus decode_rv(PtR2ShaderIR *p, PtR2ShaderError *e,
                 move->u.us.alpha_arg[0].swizzle[0] = swizzle >> 6;
         }
     }
-    if (!p->outputs || !reads || (reads == 1 && ((w[3] & 3) != 3 || (n != 15 && ((w[4] >> 22) & 7) != 3))))
-        return fail(e, PT_R2_SHADER_UNSUPPORTED, w, n, 0, "RV530 incomplete multi-tap program");
+    (void)reads; /* a program may compute its colour without a texture */
+    if (!p->outputs)
+        return fail(e, PT_R2_SHADER_UNSUPPORTED, w, n, 0, "RV530 program without a colour output");
     return PT_R2_SHADER_OK;
 }
 /* Decodes the R300 pixel shader (US) words into IR: header, texture and ALU instructions, with every reserved or

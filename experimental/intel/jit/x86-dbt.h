@@ -7,6 +7,7 @@ typedef struct X86DBT X86DBT;
 typedef struct {
 #ifdef PT_XNU_PROFILE
     uint64_t compile_ns;
+    uint64_t hvf_groups, hvf_neighbor_walks, hvf_neighbors;
 #endif
     uint64_t events, exceptions, recovered;
     uint64_t compiled, invalidated, flushes, blocks, exits, instructions, user, compat;

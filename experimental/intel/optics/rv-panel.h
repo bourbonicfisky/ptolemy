@@ -15,11 +15,23 @@ static unsigned char panel[128] = {
 
 static void selectPanel(void) {
   const PtPanelMode *m = pt_panel(PT_WIDTH);
-  if (!m || m->height != PT_HEIGHT || m->width == 1024) return;
+  if (!m || m->height != PT_HEIGHT) return;
+#ifdef PT_XNU_PRIMARY
+  // EDID 1.3 standard timings. Keep the configured boot mode preferred,
+  // while allowing CoreGraphics to select a different desktop at runtime.
+  for (unsigned i=0;i<sizeof pt_panels/sizeof *pt_panels && i<8;i++) {
+    unsigned w=pt_panels[i].width,h=pt_panels[i].height;
+    panel[38+2*i]=w/8-31;
+    panel[39+2*i]=w*3==h*4 ? 0x40 : w*9==h*16 ? 0xc0 : 0;
+  }
+  panel[36]=8;
+#else
+  if (m->width==1024) return;
+  panel[36]=0;
+#endif
   unsigned hb = m->htotal - m->width, vb = m->vtotal - m->height;
   unsigned mm = 340 * m->height / m->width;
   panel[22] = (mm + 5) / 10;
-  panel[36] = 0;
   unsigned char *d = panel + 54;
   d[0] = m->khz / 10;
   d[1] = (m->khz / 10) >> 8;

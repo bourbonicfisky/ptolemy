@@ -9,8 +9,9 @@
 #include <string.h>
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 static struct {
-    unsigned kind,id,size,pos;
-    bool receiving;
+    unsigned kind,id;
+    uint64_t size,pos;
+    bool receiving,borrowed;
     int result;
     uint8_t *bytes;
 } job;
@@ -21,6 +22,29 @@ void sb_enable(void) { pthread_mutex_lock(&lock); enabled=true; pthread_mutex_un
 static unsigned serial;
 static uint64_t last_poll;
 static int helper;
+static bool updated,wide;
+bool sb_wide(void)
+{
+    pthread_mutex_lock(&lock);
+    bool value=wide;
+    pthread_mutex_unlock(&lock);
+    return value;
+}
+static unsigned modes;
+unsigned sb_modes(void)
+{
+    pthread_mutex_lock(&lock);
+    unsigned mask=modes;
+    pthread_mutex_unlock(&lock);
+    return mask;
+}
+bool sb_updated(void)
+{
+    pthread_mutex_lock(&lock);
+    bool value=updated;
+    pthread_mutex_unlock(&lock);
+    return value;
+}
 int sb_status(void)
 {
     pthread_mutex_lock(&lock);
@@ -35,14 +59,17 @@ unsigned sb_progress(void)
     pthread_mutex_unlock(&lock);
     return percent;
 }
-bool sb_begin(unsigned kind,const void *data,unsigned size)
+static bool begin(unsigned kind,const void *data,unsigned size,bool borrow)
 {
-    if (kind<SB_SEND || kind>SB_EXPORT || (kind==SB_EXPORT && (!size || size>SB_PATH_MAX)) || size>(kind>=SB_FILE ? SB_MAX : SB_TEXT_MAX) ||
-        (size && !data) || ((kind==SB_GET || kind==SB_SHUTDOWN) && size)) return false;
+    if (kind<SB_SEND || kind>SB_DISPLAY || (kind==SB_DISPLAY && size!=4) || (kind==SB_EXPORT && (!size || size>SB_PATH_MAX)) || size>(kind>=SB_FILE ? SB_MAX : SB_TEXT_MAX) ||
+        (size && !data) || ((kind==SB_GET || kind==SB_SHUTDOWN || kind==SB_RESTART) && size)) return false;
     pthread_mutex_lock(&lock);
     bool ok=false;
-    if (!job.kind && (kind==SB_GET || (job.bytes=malloc(size ? size : 1)))) {
-        if (size) memcpy(job.bytes,data,size);
+    if (!job.kind && (kind==SB_GET || borrow || (job.bytes=malloc(size ? size : 1)))) {
+        if (borrow) {
+            job.borrowed=true;
+            job.bytes=(uint8_t *)data;
+        } else if (size) memcpy(job.bytes,data,size);
         if (!++serial) ++serial;
         job.kind=kind; job.id=serial; job.size=size;
         ok=true;
@@ -50,17 +77,61 @@ bool sb_begin(unsigned kind,const void *data,unsigned size)
     pthread_mutex_unlock(&lock);
     return ok;
 }
+bool sb_begin(unsigned kind,const void *data,unsigned size)
+{
+    return begin(kind,data,size,false);
+}
+bool sb_tree(const void *data,uint64_t size)
+{
+    if (!data || !size || size>SB_TREE_MAX) return false;
+    if (size<=SB_MAX) return begin(SB_TREE,data,(unsigned)size,true);
+    pthread_mutex_lock(&lock);
+    bool ok=enabled && wide && !job.kind;
+    if (ok) {
+        if (!++serial) ++serial;
+        job.kind=SB_TREE64; job.id=serial; job.size=size;
+        job.borrowed=true; job.bytes=(uint8_t *)data;
+    }
+    pthread_mutex_unlock(&lock);
+    return ok;
+}
+// A short final chunk has exactly the remaining length. Advance only when
+// every guest mapping has been checked and the whole copy succeeded.
+SBRegs sb_bulk(SBRegs r,SBMove move,void *ctx)
+{
+    SBRegs out={0};
+    pthread_mutex_lock(&lock);
+    bool read=r.a==SB_MAGIC+SB_BULK_READ;
+    if (enabled && job.kind && !job.result && job.id==r.b && job.pos<job.size &&
+        (read || r.a==SB_MAGIC+SB_BULK_WRITE) && read!=job.receiving && move) {
+        uint64_t left=job.size-job.pos;
+        unsigned n=left>SB_CHUNK ? SB_CHUNK : (unsigned)left;
+        if (move(ctx,(uint64_t)r.d<<32|r.c,job.bytes+job.pos,n,read)) {
+            last_poll=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1000000000ull;
+            job.pos+=n;
+            out=(SBRegs){SB_MAGIC,job.id,n,job.kind};
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    return out;
+}
 static SBRegs exchange(SBRegs r)
 {
-    SBRegs out={SB_MAGIC,job.id,job.size,job.kind};
+    SBRegs out={SB_MAGIC,job.id,(uint32_t)job.size,job.kind};
+    if (job.kind==SB_TREE64) out.d|=(uint32_t)(job.size>>32)<<8;
+    if (r.a==SB_MAGIC+SB_CAPS) return (SBRegs){SB_MAGIC,0,SB_CHUNK,0};
     if (r.a==SB_MAGIC+SB_POLL) {
+        updated=(r.d&0xffff0000u)==SB_CHUNK;
+        wide=updated && r.b==SB_TREE64;
+        modes=updated ? r.d&65535 : 0;
         last_poll=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1000000000ull;
         helper=r.c==1 ? 2 : 1;
-        return job.result ? (SBRegs){SB_MAGIC,0,0,0} : out;
+        return job.result || (job.kind==SB_TREE64 && !wide) ? (SBRegs){SB_MAGIC,0,0,0} : out;
     }
     if (!job.kind || job.id!=r.b || job.result) return (SBRegs){0};
-    unsigned n=job.size-job.pos;
-    if (n>8) n=8;
+    if (job.kind==SB_TREE64 && r.a!=SB_MAGIC+SB_DONE && r.a!=SB_MAGIC+SB_FAIL)
+        return (SBRegs){0};
+    unsigned n=job.size-job.pos>8 ? 8 : (unsigned)(job.size-job.pos);
     uint32_t pair[2]={r.c,r.d};
     switch (r.a-SB_MAGIC) {
     case SB_READ:
@@ -107,7 +178,7 @@ SBRegs sb_call(SBRegs r)
 }
 static void clear_job(void)
 {
-    free(job.bytes);
+    if (!job.borrowed) free(job.bytes);
     memset(&job,0,sizeof job);
 }
 void sb_cancel(void)

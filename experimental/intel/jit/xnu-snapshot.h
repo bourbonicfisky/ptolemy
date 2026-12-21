@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "xnu-usb.h"
+#include "xnu-image.h"
 #include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -122,6 +123,9 @@ static inline bool snow_snapshot_save(const char *path, X86Memory *mem, X86Syste
     X86System cpu_copy = *cpu;
     cpu_copy.bus = NULL;
     cpu_copy.smc = NULL;
+    cpu_copy.idle_hold = NULL;
+    cpu_copy.idle_hold_ctx = NULL;
+    cpu_copy.idle_quantum = 0;
     cpu_copy.st_fp64_mask = 0;
     memset(cpu_copy.st_fp64, 0, sizeof cpu_copy.st_fp64);
 #ifdef PT_XNU_PROFILE
@@ -216,6 +220,7 @@ static inline bool snow_snapshot_save(const char *path, X86Memory *mem, X86Syste
     uint32_t ram_pages = (uint32_t)(mem->size / 4096), saved_pages = 0;
     for (uint32_t p = 0; ok && p < ram_pages; p++) {
         const uint8_t *src = mem->ram + (size_t)p * 4096;
+        if (!x86_is_ram(mem, (uint64_t)p * 4096)) continue; // never touch the pages under the device window
         if (!snow_snap_page_nonzero(src)) continue;
         ok = fwrite(&p, sizeof p, 1, f) == 1 && fwrite(src, 4096, 1, f) == 1;
         saved_pages++;
@@ -270,13 +275,14 @@ static inline bool snow_snapshot_load(const char *path, X86Memory *mem, X86Syste
         ok = pt_radeon_snapshot_load(machine->gpu.card, f) == 0;
 #endif
     if (ok) {
-        memset(mem->ram, 0, mem->size);
+        xnu_clear_ram(mem);
         uint32_t ram_pages = (uint32_t)(mem->size / 4096);
         for (;;) {
             uint32_t p = 0;
             if (fread(&p, sizeof p, 1, f) != 1) { ok = false; break; }
             if (p == UINT32_MAX) break;
-            if (p >= ram_pages || fread(mem->ram + (size_t)p * 4096, 4096, 1, f) != 1) {
+            if (p >= ram_pages || !x86_is_ram(mem, (uint64_t)p * 4096) ||
+                fread(mem->ram + (size_t)p * 4096, 4096, 1, f) != 1) {
                 ok = false; break;
             }
         }
@@ -295,6 +301,8 @@ static inline bool snow_snapshot_load(const char *path, X86Memory *mem, X86Syste
     X86Bus *live_bus = cpu->bus;
     X86SMC *live_smc = cpu->smc;
     bool live_fast_x87 = cpu->fast_x87;
+    bool (*live_hold)(void *) = cpu->idle_hold;
+    void *live_hold_ctx = cpu->idle_hold_ctx;
 #ifdef PT_XNU_PROFILE
     unsigned *live_prof = cpu->profile_opcode;
 #endif
@@ -302,6 +310,9 @@ static inline bool snow_snapshot_load(const char *path, X86Memory *mem, X86Syste
     cpu->bus = live_bus;
     cpu->smc = live_smc;
     cpu->fast_x87 = live_fast_x87;
+    cpu->idle_hold = live_hold;
+    cpu->idle_hold_ctx = live_hold_ctx;
+    cpu->idle_quantum = 0;
     cpu->st_fp64_mask = 0;
 #ifdef PT_XNU_PROFILE
     cpu->profile_opcode = live_prof;

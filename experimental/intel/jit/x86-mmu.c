@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "x86-mmu.h"
+#include "snow-efi-layout.h"
 #include <string.h>
 
 #ifdef __aarch64__
@@ -49,7 +50,7 @@ static PT_NO_SIMD X86Walk resolve(X86Memory *mem, uint64_t linear, X86Access acc
     path->count = 0;
     bool allowed = true, writable = true, execute = true;
     for (unsigned shift = 39; ; shift -= 9) {
-        if (table >= mem->size)
+        if (!x86_is_ram(mem, table))
             return fallback;
         unsigned index = (linear >> shift) & 511;
         uint8_t *slot = mem->ram + table + index * 8;
@@ -62,17 +63,21 @@ static PT_NO_SIMD X86Walk resolve(X86Memory *mem, uint64_t linear, X86Access acc
             (shift == 21 && (entry & LARGE) && (entry & 0x1fe000)))
             return fault(error | PF_PROTECTION | PF_RESERVED);
         // Leave special caching and 1 GiB pages to a more general path.
-        bool video = shift == 12 && access != X86_FETCH &&
-                     mem->size == X86_VIDEO_BASE + X86_VIDEO_SIZE &&
-                     (entry & ENTRY_ADDRESS) >= X86_VIDEO_BASE && (entry & ENTRY_ADDRESS) < mem->size;
+        bool allow_cache_bits = shift == 12 && access != X86_FETCH && x86_is_video(mem, entry & ENTRY_ADDRESS);
+#ifdef PT_SNOW_EFI
+        // Snow Leopard maps EFI runtime pages uncached. They
+        // are backed by RAM, including the executable service entries.
+        if (shift == 12 && !user && (entry & ENTRY_ADDRESS) >= X86_EFI_DATA &&
+            (entry & ENTRY_ADDRESS) < X86_EFI_END) allow_cache_bits=true;
+#endif
 #ifdef PT_XNU_PRIMARY
         // X1000 maps command buffers with write-combining/cache-disable
         // attributes. Synchronous DMA sees committed stores immediately.
-        if (shift==12 && access!=X86_FETCH && mem->size==X86_VIDEO_BASE+X86_VIDEO_SIZE &&
+        if (shift==12 && access!=X86_FETCH && x86_has_video(mem) &&
             (entry&ENTRY_ADDRESS)>=0x100000 &&
-            ((entry&ENTRY_ADDRESS)<X86_VIDEO_BASE || mapping==DEVICE)) video=true;
+            (x86_is_ram(mem,entry&ENTRY_ADDRESS) || mapping==DEVICE)) allow_cache_bits=true;
 #endif
-        if ((!video && (entry & (PWT | PCD)) && !(mapping != RAM && shift == 12)) || (shift == 30 && (entry & LARGE)))
+        if ((!allow_cache_bits && (entry & (PWT | PCD)) && !(mapping != RAM && shift == 12)) || (shift == 30 && (entry & LARGE)))
             return fallback;
         allowed &= !!(entry & USER);
         writable &= !!(entry & RW);
@@ -80,13 +85,13 @@ static PT_NO_SIMD X86Walk resolve(X86Memory *mem, uint64_t linear, X86Access acc
         table = entry & ENTRY_ADDRESS;
         if (shift > 12 && !(entry & LARGE))
             continue;
-        if (!video && (entry & (shift == 12 ? LARGE : LARGE_PAT))) // leaf PAT
+        if (!allow_cache_bits && (entry & (shift == 12 ? LARGE : LARGE_PAT))) // leaf PAT
             return fallback;
         if ((user && !allowed) || (access == X86_WRITE && !writable) ||
             (access == X86_FETCH && !execute))
             return fault(error | PF_PROTECTION);
         uint64_t pa = table | (linear & ((UINT64_C(1) << shift) - 1));
-        if ((mapping == DEVICE) != (pa >= mem->size) || (mapping == FIRMWARE && pa >= 0x100000))
+        if ((mapping == DEVICE) == x86_is_ram(mem, pa) || (mapping == FIRMWARE && pa >= 0x100000))
             return fallback;
 
         return (X86Walk){ .status = X86_MAPPED, .physical = pa, .page_shift = shift,
@@ -149,6 +154,43 @@ PT_NO_SIMD X86Walk x86_walk_ready(X86Memory *mem, uint64_t linear, X86Access acc
     return walk_ram(mem, linear, access, user, trace, false);
 }
 
+PT_NO_SIMD bool x86_ready_group(const X86Memory *mem, uint32_t linear,
+                               const X86Path *path, X86ReadyGroup *out)
+{
+    // The 16 pages share all three ancestors and the same tracked PT.
+    // Recheck the links and permissions once. A changed link or large
+    // mapping needs the normal walker and its independent path tracking.
+    out->ready=out->writable_dirty=0;
+    if (path->count!=4) return false;
+    const uint64_t required=PRESENT|USER|ACCESSED;
+    const uint64_t mask=required|PWT|PCD|LARGE|(ENTRY_ADDRESS&~PHYSICAL_MASK);
+    uint64_t table=mem->cr3;
+    bool writable=true;
+    for (unsigned j=0;j<3;j++) {
+        unsigned index=((uint64_t)linear>>(39-9*j))&511;
+        uint64_t offset=table+8*index;
+        if (offset!=path->slots[j] || !x86_is_ram(mem,table)) return false;
+        uint64_t entry=__atomic_load_n((const uint64_t *)(mem->ram+offset),__ATOMIC_ACQUIRE);
+        if ((entry&mask)!=required) return false;
+        writable &= !!(entry&RW);
+        table=entry&ENTRY_ADDRESS;
+    }
+    unsigned leaf=(linear>>12)&511;
+    if (table+8*leaf!=path->slots[3] || !x86_is_ram(mem,table)) return false;
+    const uint64_t *entries=(const uint64_t *)(mem->ram+table)+(leaf&~15u);
+    for (unsigned i=0;i<16;i++) {
+        uint64_t entry=__atomic_load_n(entries+i,__ATOMIC_ACQUIRE);
+        // Skip special cache attributes (including leaf PAT), devices,
+        // and pages needing an accessed-bit update. Never set A/D here.
+        uint64_t pa=entry&ENTRY_ADDRESS;
+        if ((entry&mask)!=required || !x86_is_ram(mem,pa)) continue;
+        out->physical[i]=pa;
+        out->ready|=1u<<i;
+        if (writable && (entry&(RW|DIRTY))==(RW|DIRTY)) out->writable_dirty|=1u<<i;
+    }
+    return true;
+}
+
 bool x86_ready_store(X86Memory *mem, uint64_t linear, uint64_t physical, unsigned bytes)
 {
     if ((bytes != 4 && bytes != 8) || (linear & (bytes - 1)))
@@ -206,6 +248,16 @@ X86Walk x86_firmware_read(X86Memory *mem, uint64_t linear)
     Path path;
     X86Walk w = resolve(mem, linear, X86_READ, false, &path, FIRMWARE);
     if (w.status == X86_MAPPED) commit(&path, X86_READ);
+    return w;
+}
+
+// The one firmware table an OS writes: the FACS, where it leaves its waking
+// vector before suspend to RAM. Same uncached single-page mapping.
+X86Walk x86_firmware_write(X86Memory *mem, uint64_t linear)
+{
+    Path path;
+    X86Walk w = resolve(mem, linear, X86_WRITE, false, &path, FIRMWARE);
+    if (w.status == X86_MAPPED) commit(&path, X86_WRITE);
     return w;
 }
 

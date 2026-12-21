@@ -5,9 +5,9 @@
 #include "hid.h"
 typedef struct {
     PtRam ram;
-    PtUsbDevice device[6];
-    uint32_t reg[24], ports[6], done;
-    unsigned reset_ticks[6], done_delay, nports; /* nports: 4, 5 once a camera is attached, or pt_ohci_ports */
+    PtUsbDevice device[7];
+    uint32_t reg[24], ports[7], done;
+    unsigned reset_ticks[7], done_delay, nports; /* nports: 4, 5 once a camera is attached, or pt_ohci_ports */
     int default_port, bus_master; /* board updates PCI command bit 2 */
     int quiet, waiting; /* quiet: see pt_ohci_quiet; waiting: a control or bulk transfer got no answer in this frame */
     void (*irq)(void *, int);

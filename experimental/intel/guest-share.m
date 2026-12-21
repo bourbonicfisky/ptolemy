@@ -5,6 +5,7 @@
 #include <unistd.h>
 #include <sys/file.h>
 #include "jit/snow-unpack.h"
+#include "optics/rv-modes.h"
 extern int IOPMAssertionCreateWithName(CFStringRef,uint32_t,CFStringRef,uint32_t *);
 static SBRegs call(unsigned op,unsigned id,unsigned c,unsigned d)
 {
@@ -46,8 +47,29 @@ static bool reply(unsigned id,NSData *bytes)
     return true;
 }
 
-// Produce a data fork or an opaque ZIP. The host selects the destination
-// and never extracts guest-controlled archive paths.
+// Fixed transfer window. The host never keeps this address after CPUID.
+static uint8_t window[SB_CHUNK] __attribute__((aligned(4096)));
+static bool bulk;
+static bool chunk(unsigned op,unsigned id,unsigned count)
+{
+    uintptr_t ptr=(uintptr_t)window;
+    for (unsigned tries=0;tries<3;tries++) {
+        for (unsigned i=0;i<count;i+=4096) {
+            volatile uint8_t *page=window+i;
+            *page=*page;
+        }
+        SBRegs r=call(op,id,(unsigned)ptr,ptr>>32);
+        if (r.a==SB_MAGIC) return r.c==count;
+    }
+    return false;
+}
+static bool fill(unsigned id,unsigned count,const uint8_t **p)
+{
+    *p=window;
+    return chunk(SB_BULK_READ,id,count);
+}
+// Send a data fork or opaque ZIP. Spool compressed output to an unlinked
+// file to determine its length, never buffering the whole item in RAM.
 static bool exportItem(unsigned id,NSData *request)
 {
     if (!request.length || memchr(request.bytes,0,request.length)) return false;
@@ -57,53 +79,108 @@ static bool exportItem(unsigned id,NSData *request)
     const char *file=path.fileSystemRepresentation;
     struct stat st;
     if (!file || lstat(file,&st)) return false;
-    uint8_t zip=S_ISDIR(st.st_mode);
-    NSMutableData *result=[NSMutableData dataWithBytes:&zip length:1];
-    NSTask *task=nil;
-    NSFileHandle *reader=nil;
+    bool zip=S_ISDIR(st.st_mode);
     int fd;
     if (zip) {
-        NSPipe *pipe=[NSPipe pipe];
-        task=[[[NSTask alloc] init] autorelease];
+        char tmp[]="/tmp/pt-snow-export.XXXXXX";
+        fd=mkstemp(tmp);
+        if (fd<0) return false;
+        unlink(tmp);
+        NSTask *task=[[[NSTask alloc] init] autorelease];
         task.launchPath=@"/usr/bin/ditto";
         task.arguments=[NSArray arrayWithObjects:@"-c",@"-k",@"--keepParent",path,@"-",nil];
-        task.standardOutput=pipe;
-        reader=pipe.fileHandleForReading;
-        fd=reader.fileDescriptor;
+        task.standardOutput=[[[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:NO] autorelease];
         [task launch];
+        [task waitUntilExit];
+        if (task.terminationStatus || lseek(fd,0,SEEK_SET)) { close(fd); return false; }
     } else {
-        if (!S_ISREG(st.st_mode) || st.st_size<0 || st.st_size>=SB_MAX) return false;
+        if (!S_ISREG(st.st_mode)) return false;
         fd=open(file,O_RDONLY|O_NOFOLLOW|O_NONBLOCK);
         if (fd<0) return false;
     }
-    uint8_t buffer[32768];
-    bool ok=true;
-    for (;;) {
-        ssize_t count=read(fd,buffer,sizeof buffer);
-        if (count<0 && errno==EINTR) continue;
-        if (!count) break;
-        if (count<0 || result.length+(NSUInteger)count>SB_MAX) { ok=false; break; }
-        [result appendBytes:buffer length:(NSUInteger)count];
+    bool ok=!fstat(fd,&st) && S_ISREG(st.st_mode) && st.st_size>=0 && st.st_size<SB_MAX;
+    unsigned left=ok ? (unsigned)st.st_size+1 : 0;
+    ok=ok && call(SB_SIZE,id,left,0).a==SB_MAGIC;
+    window[0]=zip;
+    unsigned pos=1;
+    while (ok && left) {
+        unsigned n=MIN(SB_CHUNK,left);
+        while (pos<n) {
+            ssize_t got=read(fd,window+pos,n-pos);
+            if (got<0 && errno==EINTR) continue;
+            if (got<=0) { ok=false; break; }
+            pos+=got;
+        }
+        if (!ok) break;
+        if (bulk) ok=chunk(SB_BULK_WRITE,id,n);
+        else for (unsigned j=0;j<n;j+=8) {
+            uint32_t pair[2]={0};
+            memcpy(pair,window+j,MIN(8,n-j));
+            if (call(SB_WRITE,id,pair[0],pair[1]).a!=SB_MAGIC) { ok=false; break; }
+        }
+        pos=0;
+        left-=n;
     }
-    if (task) {
-        [reader closeFile];
-        if (!ok && task.isRunning) [task terminate];
-        [task waitUntilExit];
-        ok=ok && !task.terminationStatus && result.length>=5 &&
-            !memcmp((const uint8_t *)result.bytes+1,"PK",2);
-    } else {
-        close(fd);
-        ok=ok && result.length==(NSUInteger)st.st_size+1;
+    close(fd);
+    return ok;
+}
+
+static unsigned desktopModes(void)
+{
+    CFArrayRef modes=CGDisplayCopyAllDisplayModes(CGMainDisplayID(),NULL);
+    if (!modes) return 0;
+    unsigned mask=0;
+    for (CFIndex i=0;i<CFArrayGetCount(modes);i++) {
+        CGDisplayModeRef mode=(CGDisplayModeRef)CFArrayGetValueAtIndex(modes,i);
+        unsigned w=CGDisplayModeGetWidth(mode),h=CGDisplayModeGetHeight(mode);
+        bool usable=CGDisplayModeIsUsableForDesktopGUI(mode);
+        call(SB_CAPS,w,h,usable);
+        if (!usable) continue;
+        for (unsigned j=0;j<SNOW_MODE_COUNT;j++)
+            if (snow_live_modes[j].width==w && snow_live_modes[j].height==h) mask|=1u<<j;
     }
-    return ok && reply(id,result);
+    CFRelease(modes);
+    return mask;
+}
+static bool switchDisplay(SBRegs job)
+{
+    if (job.c!=4) return false;
+    SBRegs r=call(SB_READ,job.b,0,0);
+    if (r.a!=SB_MAGIC) return false;
+    unsigned width=r.c>>16,height=r.c&65535;
+    CGDirectDisplayID display=CGMainDisplayID();
+    CFArrayRef modes=CGDisplayCopyAllDisplayModes(display,NULL);
+    if (!modes) return false;
+    bool ok=false;
+    for (CFIndex i=0;i<CFArrayGetCount(modes);i++) {
+        CGDisplayModeRef mode=(CGDisplayModeRef)CFArrayGetValueAtIndex(modes,i);
+        if (CGDisplayModeGetWidth(mode)!=width || CGDisplayModeGetHeight(mode)!=height ||
+            !CGDisplayModeIsUsableForDesktopGUI(mode)) continue;
+        if (CGDisplaySetDisplayMode(display,mode,NULL)==kCGErrorSuccess) {
+            ok=CGDisplayPixelsWide(display)==width && CGDisplayPixelsHigh(display)==height;
+            if (ok) break;
+        }
+    }
+    CFRelease(modes);
+    return ok;
 }
 
 static bool transfer(SBRegs job)
 {
-    if (job.d==SB_SHUTDOWN && !job.c) {
+    if ((job.d&255)==SB_TREE64 && bulk) {
+        uint64_t size=((uint64_t)(job.d>>8)<<32)|job.c;
+        return size>SB_MAX && unpackTree((SnowTree){.remaining=size,.id=job.b,.fill=fill},
+            [NSSearchPathForDirectoriesInDomains(NSDesktopDirectory,NSUserDomainMask,YES) lastObject]);
+    }
+    if (job.d==SB_DISPLAY) return switchDisplay(job);
+    if (job.d==SB_TREE && bulk && job.c<=SB_MAX)
+        return unpackTree((SnowTree){.remaining=job.c,.id=job.b,.fill=fill},
+            [NSSearchPathForDirectoriesInDomains(NSDesktopDirectory,NSUserDomainMask,YES) lastObject]);
+    if ((job.d==SB_SHUTDOWN || job.d==SB_RESTART) && !job.c) {
         // Ask the logged-in guest to quit applications normally. No host
         // text is accepted as a script or a command argument.
         NSAppleScript *script=[[[NSAppleScript alloc] initWithSource:
+            job.d==SB_RESTART ? @"tell application \"System Events\" to restart" :
             @"tell application \"System Events\" to shut down"] autorelease];
         return [script executeAndReturnError:NULL]!=nil;
     }
@@ -140,12 +217,14 @@ int main(void)
     NSString *lock=[NSTemporaryDirectory() stringByAppendingPathComponent:@"pt-snow-share.lock"];
     int fd=open(lock.fileSystemRepresentation,O_CREAT|O_RDWR|O_NOFOLLOW,0600);
     if (fd<0 || flock(fd,LOCK_EX|LOCK_NB)) return 1;
+    bulk=call(SB_CAPS,0,0,0).c==SB_CHUNK;
+    unsigned capabilities=bulk ? SB_CHUNK|desktopModes() : 0;
     uint32_t assertion=0;
     int err=IOPMAssertionCreateWithName(CFSTR("NoIdleSleepAssertion"),255,CFSTR("Ptolemy Sharing"),&assertion);
     fprintf(stderr,"Ptolemy Sharing active. Idle sleep prevention %s. Press Control-C to stop.\n",err?"unavailable":"active");
     [pool drain];
     for (;;) {
-        SBRegs job=call(SB_POLL,0,err==0,0);
+        SBRegs job=call(SB_POLL,SB_TREE64,err==0,capabilities);
         if (job.a!=SB_MAGIC) return 1;
         if (job.d) {
             NSAutoreleasePool *iteration=[NSAutoreleasePool new];
@@ -154,7 +233,7 @@ int main(void)
             [iteration drain];
             // Start.command runs inside Terminal. A live foreground task
             // can make Terminal ask before quitting during logout.
-            if (ok && job.d==SB_SHUTDOWN && isatty(STDIN_FILENO)) return 0;
+            if (ok && (job.d==SB_SHUTDOWN || job.d==SB_RESTART) && isatty(STDIN_FILENO)) return 0;
         }
         usleep(250000);
     }

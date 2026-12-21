@@ -103,7 +103,10 @@ static bool overlay_open(SnowOverlay *o,const char *path,int base)
         sqlite3_prepare_v2(o->db,"SELECT id,data FROM pages WHERE id BETWEEN ? AND ? ORDER BY id",
                            -1,&o->range,NULL)==SQLITE_OK &&
         sqlite3_prepare_v2(o->db,"INSERT OR REPLACE INTO pages VALUES(?,?)",-1,&o->put,NULL)==SQLITE_OK;
-    if (ok) {
+    // A full scan of a multi-GB save can take seconds before the first
+    // kernel read. Larger saves use the indexed point/range queries
+    // directly. A NULL filter always means "possibly present".
+    if (ok && file.st_size <= (64 << 20)) {
         o->seen = calloc(OVERLAY_SEEN_WORDS, sizeof(uint64_t));
         if (o->seen && !fresh) {
             sqlite3_stmt *scan = NULL;

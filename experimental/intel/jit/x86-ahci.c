@@ -13,7 +13,10 @@
 
 // This backend never follows a backing path. An unsupported image or
 // cluster descriptor fails the request rather than returning fabricated data.
-enum { PAGE = 4096, MAX_DIRTY = 65536, CLUSTER_CACHE = 256 };
+// Reserve no pages up front. Leave room for one maximum sharing packet
+// plus 512 MiB of other guest writes in a fresh temporary session.
+// The restart reader and writer must enforce the same limit.
+enum { PAGE = 4096, MAX_DIRTY = (2560u << 20) / PAGE, DIRTY_BUCKETS = 131072, CLUSTER_CACHE = 256 };
 typedef struct {
     uint64_t cluster, physical;
     bool mapped;
@@ -34,7 +37,22 @@ typedef struct {
 #endif
 } CommitJob;
 
+// Private to a temporary session crossing exec. Pin the original image at
+// attach time so a same-capacity replacement cannot receive stale pages.
+typedef struct {
+    uint64_t device, inode, length, seconds, nanos;
+} ImageIdentity;
+typedef struct {
+    uint64_t magic, size, pages;
+    ImageIdentity image;
+    SnowEFIVars nvram;
+} RestartHeader;
+#define RESTART_MAGIC UINT64_C(0x3252545350544e53)
+
 struct SnowDisk {
+    ImageIdentity image;
+    SnowEFIVars nvram;
+    bool nvram_dirty;
     dispatch_group_t commits;
     CommitJob job;
     // Only one non-NCQ command may be outstanding. Capture validated
@@ -52,7 +70,7 @@ struct SnowDisk {
     const uint8_t *map;
     uint64_t length, size, l1;
     uint32_t l1_count, shift, dirty;
-    Changed *buckets[8192];
+    Changed *buckets[DIRTY_BUCKETS];
     // The read-only image cannot be remapped by a guest write. Cache
     // only its validated cluster descriptors, never overlay contents.
     ClusterSlot cache[CLUSTER_CACHE];
@@ -88,6 +106,8 @@ static bool open_image(SnowDisk *d, const char *path)
     struct stat st;
     d->fd = open(path, O_RDONLY | O_CLOEXEC);
     if (d->fd < 0 || fstat(d->fd, &st) || !S_ISREG(st.st_mode)) return false;
+    d->image=(ImageIdentity){st.st_dev,st.st_ino,st.st_size,
+                             st.st_mtimespec.tv_sec,st.st_mtimespec.tv_nsec};
     d->length = st.st_size;
     if (!read_at(d, 0, h, sizeof(h)) || be32(h) != 0x514649fb ||
         be32(h+4) != 3 || be64(h+8) || be32(h+16) || be32(h+32) ||
@@ -134,9 +154,73 @@ static bool base_read(SnowDisk *d, uint64_t offset, uint8_t *buf, size_t bytes)
     return true;
 }
 
+// Serialize only the defined bytes. Deleted entries, old name suffixes,
+// volatile entries and unused contents of guest RAM never leave the VM.
+static bool snow_nvram_filter(SnowEFIVars *dst,const SnowEFIVars *src)
+{
+    memset(dst,0,sizeof *dst);
+    for (unsigned i=0;i<SNOW_EFI_SLOTS;i++) {
+        const SnowEFIVariable *v=&src->slots[i];
+        if (!v->size || !(v->attr&1)) continue;
+        if ((v->attr!=3 && v->attr!=7) || v->size>sizeof v->data || !v->name[0]) return false;
+        unsigned n=0;
+        while (n<256 && v->name[n]) n++;
+        if (n==256) return false;
+        SnowEFIVariable *out=&dst->slots[i];
+        out->guid=v->guid;
+        out->attr=v->attr;
+        out->size=v->size;
+        memcpy(out->name,v->name,n*sizeof v->name[0]);
+        memcpy(out->data,v->data,v->size);
+    }
+    return true;
+}
+
+void snow_efi_restore(SnowAHCI *a,void *ram)
+{
+    memcpy(ram,&a->disk->nvram,sizeof(SnowEFIVars));
+}
+
+bool snow_efi_capture(SnowAHCI *a,const void *ram)
+{
+    SnowEFIVars filtered;
+    if (!snow_nvram_filter(&filtered,ram)) return false;
+    if (memcmp(&filtered,&a->disk->nvram,sizeof filtered)) {
+        a->disk->nvram=filtered;
+        a->disk->nvram_dirty=true;
+    }
+    return true;
+}
+
+static bool snow_nvram_store(SnowDisk *d)
+{
+    sqlite3_stmt *q=NULL;
+    bool ok=sqlite3_prepare_v2(d->saved.db,"INSERT OR REPLACE INTO nvram_v1 VALUES(1,?)",-1,&q,NULL)==SQLITE_OK &&
+        sqlite3_bind_blob(q,1,&d->nvram,sizeof d->nvram,SQLITE_STATIC)==SQLITE_OK &&
+        sqlite3_step(q)==SQLITE_DONE;
+    return sqlite3_finalize(q)==SQLITE_OK && ok;
+}
+
 bool snow_save_changes(SnowAHCI *a,const char *path)
 {
-    return a->disk && !a->commands && overlay_open(&a->disk->saved,path,a->disk->fd);
+    SnowDisk *d=a->disk;
+    if (!d || a->commands || !overlay_open(&d->saved,path,d->fd)) return false;
+    sqlite3_stmt *q=NULL;
+    bool ok=overlay_sql(&d->saved,"CREATE TABLE IF NOT EXISTS nvram_v1(id INTEGER PRIMARY KEY, vars BLOB NOT NULL)") &&
+        sqlite3_prepare_v2(d->saved.db,"SELECT vars FROM nvram_v1 WHERE id=1",-1,&q,NULL)==SQLITE_OK;
+    if (ok) {
+        int rc=sqlite3_step(q);
+        ok=rc==SQLITE_DONE || (rc==SQLITE_ROW && sqlite3_column_type(q,0)==SQLITE_BLOB &&
+            sqlite3_column_bytes(q,0)==sizeof d->nvram && sqlite3_column_blob(q,0));
+        if (ok && rc==SQLITE_ROW) {
+            SnowEFIVars raw;
+            memcpy(&raw,sqlite3_column_blob(q,0),sizeof raw);
+            ok=snow_nvram_filter(&d->nvram,&raw);
+        }
+    }
+    sqlite3_finalize(q);
+    if (!ok) overlay_close(&d->saved);
+    return ok;
 }
 
 #ifdef PT_AHCI_TEST
@@ -252,13 +336,61 @@ static bool saved_read(SnowDisk *d,SavedRead *r,uint64_t offset,uint8_t *buf,siz
     return true;
 }
 
+static Changed *changed_page(SnowDisk *d,uint64_t page)
+{
+    Changed *c=d->buckets[page%DIRTY_BUCKETS];
+    while (c && c->page!=page) c=c->next;
+    return c;
+}
+
+static void insert_change(SnowDisk *d,Changed *c)
+{
+    unsigned bucket=c->page%DIRTY_BUCKETS;
+    c->next=d->buckets[bucket];
+    d->buckets[bucket]=c;
+    d->dirty++;
+}
+
+// The DMA list spans one contiguous disk range. Reserve every missing
+// page before touching any existing data, even across DMA fragments.
+static bool prepare_write(SnowDisk *d,uint64_t offset,size_t bytes)
+{
+    Changed *pending=NULL;
+    unsigned count=d->dirty;
+    for (uint64_t page=offset/PAGE; page<=(offset+bytes-1)/PAGE; page++) {
+        if (changed_page(d,page)) continue;
+        if (count>=MAX_DIRTY) goto fail;
+        Changed *c=calloc(1,sizeof *c);
+        if (!c) goto fail;
+        c->page=page;
+        c->next=pending;
+        pending=c;
+        size_t left=d->size-page*PAGE;
+        if (!base_read(d,page*PAGE,c->data,left<PAGE ? left : PAGE)) goto fail;
+        count++;
+    }
+    while (pending) {
+        Changed *c=pending;
+        pending=c->next;
+        insert_change(d,c);
+    }
+    return true;
+fail:
+    while (pending) {
+        Changed *next=pending->next;
+        free(pending);
+        pending=next;
+    }
+    return false;
+}
+
 // A temporary session keeps the original bounded RAM overlay.
 static bool transfer(SnowDisk *d, uint64_t offset, uint8_t *buf, size_t n, bool write)
 {
     if (offset > d->size || n > d->size-offset) return false;
     while (n) {
         uint64_t page = offset / PAGE;
-        unsigned at = offset % PAGE, bucket = page % 8192;
+        unsigned at = offset % PAGE;
         size_t part = n < PAGE-at ? n : PAGE-at;
         if (d->saved.db) {
             if (!saved_part(d,page,at,buf,part,write)) return false;
@@ -267,20 +399,8 @@ static bool transfer(SnowDisk *d, uint64_t offset, uint8_t *buf, size_t n, bool 
             n-=part;
             continue;
         }
-        Changed *c = d->buckets[bucket];
-        while (c && c->page != page) c = c->next;
-        if (write && !c) {
-            if (d->dirty >= MAX_DIRTY || !(c = calloc(1,sizeof(*c)))) return false;
-            size_t left = d->size - page*PAGE;
-            if (!base_read(d, page*PAGE, c->data, left < PAGE ? left : PAGE)) {
-                free(c);
-                return false;
-            }
-            c->next = d->buckets[bucket];
-            c->page = page;
-            d->buckets[bucket] = c;
-            d->dirty++;
-        }
+        Changed *c=changed_page(d,page);
+        if (write && !c) return false; // prepare_write reserves the full request
         if (write) memcpy(c->data+at, buf, part);
         else if (c) memcpy(buf, c->data+at, part);
         else if (!base_read(d, offset, buf, part)) return false;
@@ -346,12 +466,29 @@ static uint64_t pair(const void *p)
 
 static uint8_t *dma(X86Memory *m, uint64_t address, size_t size)
 {
-    if (address >= m->size || size > m->size-address) return NULL;
+    if (!x86_dma_range(m->size,address,size)) return NULL;
     return m->ram + address;
 }
 
 // The installed system occupies GPT entry two. Read through the same
 // overlay as the guest, and never pass guest-supplied strings to the EFI tree.
+// Host reads before the first command, through the same overlay.
+uint64_t snow_disk_size(SnowAHCI *a)
+{
+    return a->disk ? a->disk->size : 0;
+}
+
+bool snow_disk_read(SnowAHCI *a,uint64_t offset,void *buf,size_t n)
+{
+    SnowDisk *d=a->disk;
+    if (!d || d->pending_header || offset>d->size || n>d->size-offset) return false;
+    if (!d->saved.db || n<=PAGE) return transfer(d,offset,buf,n,false);
+    SavedRead cursor={.last=(offset+n-1)/PAGE};
+    bool ok=saved_read(d,&cursor,offset,buf,n);
+    if (cursor.stmt) sqlite3_reset(cursor.stmt);
+    return ok;
+}
+
 bool snow_root_guid(SnowAHCI *a,uint8_t guid[16])
 {
     static const uint8_t hfs[16]={0,0x53,0x46,0x48,0,0,0xaa,0x11,
@@ -460,6 +597,8 @@ static bool issue(SnowAHCI *a, X86Memory *m, uint8_t *h, uint8_t *rx, uint32_t *
     uint16_t id[256] = {0};
     if (op == 0xec) identify(capacity,port!=a->port,id);
     SnowOverlay *saved=&a->disk->saved;
+    if (write && port==a->port && !saved->db && !prepare_write(a->disk,lba*512,bytes))
+        return false;
     bool transaction=write && port==a->port && saved->db;
 #ifdef PT_XNU_PROFILE
     int changes=transaction ? sqlite3_total_changes(saved->db) : 0;
@@ -624,15 +763,32 @@ static void reset(SnowAHCI *a)
     signal_port(a);
 }
 
+// Suspend to RAM takes the controller's power: it comes back as after a
+// controller reset, with interrupts off, and the driver sets it up again.
+bool snow_ahci_power_loss(SnowAHCI *a)
+{
+    // Finish DMA before the waking driver can reuse its command buffers.
+    // Reset discards port status, so propagate a failed commit separately.
+    unsigned failures=a->failures;
+    snow_ahci_poll(a,true);
+    reset(a);
+    return a->failures==failures;
+}
+
 static bool mmio(X86Bus *bus, X86Memory *mem, uint64_t pa, unsigned bytes, uint64_t *v, bool store)
 {
     SnowAHCI *a = (SnowAHCI *)bus;
     if ((pa & ~4095ull) != a->config[9] || bytes != 4 || !(a->config[1]&2)) return false;
-    // Serialize register mutations (including reset and flush) behind
-    // the outstanding write. Reads can poll CI without blocking.
-    snow_ahci_poll(a,store);
     ++a->accesses;
     uint32_t offset = pa & 4095, value = *v;
+    // Snow Leopard writes PxIE immediately after ringing PxCI. Interrupt
+    // masks and acknowledgments only touch controller state, never the
+    // worker's transaction. Apply them before publishing a new completion
+    // so clearing an old interrupt cannot swallow the new one. Reset,
+    // command issue (including flush) and DMA changes still drain.
+    bool interrupt_control=store && (offset==8 || offset==0x100+4*IS ||
+        offset==0x100+4*IE || offset==0x100+4*SERR);
+    if (!interrupt_control) snow_ahci_poll(a,store);
     uint32_t *p = a->port;
     unsigned ports=1;
 #if defined(PT_NATIVE_PROBE) || defined(PT_SNOW_BRIDGE)
@@ -709,9 +865,15 @@ int snow_changes_export(SnowAHCI *a)
         if (fd>=0) unlink(path);
     }
     if (fd<0) return -1;
-    uint64_t head[2]={UINT64_C(0x3152545350544e53),d->size};
-    bool ok=write(fd,head,sizeof head)==(ssize_t)sizeof head;
-    for (unsigned i=0; ok && i<8192; i++)
+    if (fd<=STDERR_FILENO) {
+        int copy=fcntl(fd,F_DUPFD,STDERR_FILENO+1);
+        close(fd);
+        if (copy<0) return -1;
+        fd=copy;
+    }
+    RestartHeader head={RESTART_MAGIC,d->size,d->dirty,d->image,d->nvram};
+    bool ok=write(fd,&head,sizeof head)==(ssize_t)sizeof head;
+    for (unsigned i=0; ok && i<DIRTY_BUCKETS; i++)
         for (Changed *c=d->buckets[i]; ok && c; c=c->next)
             ok=write(fd,&c->page,8)==8 && write(fd,c->data,PAGE)==PAGE;
     if (!ok || lseek(fd,0,SEEK_SET)) { close(fd); return -1; }
@@ -721,28 +883,37 @@ int snow_changes_export(SnowAHCI *a)
 bool snow_changes_import(SnowAHCI *a,int fd)
 {
     SnowDisk *d=a->disk;
-    uint64_t head[2], page;
-    bool ok=d && !d->saved.db && !a->commands && !d->dirty &&
-        read(fd,head,sizeof head)==(ssize_t)sizeof head &&
-        head[0]==UINT64_C(0x3152545350544e53) && head[1]==d->size;
-    while (ok) {
-        ssize_t got=read(fd,&page,8);
-        if (!got) break;
+    RestartHeader head;
+    struct stat st;
+    uint64_t page;
+    // Only a fresh disk may enter the import/rollback path. A rejected
+    // second import must leave the running session's changed pages intact.
+    if (!d || d->saved.db || a->commands || d->dirty) {
+        close(fd);
+        return false;
+    }
+    bool ok=!fstat(fd,&st) && S_ISREG(st.st_mode) &&
+        read(fd,&head,sizeof head)==(ssize_t)sizeof head &&
+        head.magic==RESTART_MAGIC && head.size==d->size &&
+        !memcmp(&head.image,&d->image,sizeof d->image) && head.pages<=MAX_DIRTY &&
+        st.st_size==(off_t)(sizeof head+head.pages*(sizeof page+PAGE));
+    SnowEFIVars restored;
+    if (ok) ok=snow_nvram_filter(&restored,&head.nvram);
+    while (ok && d->dirty<head.pages) {
         Changed *c=NULL;
-        ok=got==8 && page<(d->size+PAGE-1)/PAGE && d->dirty<MAX_DIRTY && (c=calloc(1,sizeof *c)) &&
-            read(fd,c->data,PAGE)==PAGE;
+        ok=read(fd,&page,sizeof page)==(ssize_t)sizeof page &&
+            page<(d->size+PAGE-1)/PAGE && !changed_page(d,page) &&
+            (c=calloc(1,sizeof *c)) && read(fd,c->data,PAGE)==PAGE;
         if (ok) {
-            // Each page appears once in an export; a repeat would only shadow.
             c->page=page;
-            c->next=d->buckets[page%8192];
-            d->buckets[page%8192]=c;
-            d->dirty++;
+            insert_change(d,c);
         } else free(c);
     }
     close(fd);
-    if (!ok && d && !d->saved.db) {
+    if (ok) d->nvram=restored;
+    if (!ok) {
         // All or nothing: a partial carry would be a corrupt disk.
-        for (unsigned i=0; i<8192; i++) {
+        for (unsigned i=0; i<DIRTY_BUCKETS; i++) {
             for (Changed *c=d->buckets[i], *next; c; c=next) { next=c->next; free(c); }
             d->buckets[i]=NULL;
         }
@@ -764,10 +935,12 @@ bool snow_detach(SnowAHCI *a)
         }
         dispatch_release(a->disk->commits);
     }
+    if (ok && a->disk->saved.db && a->disk->nvram_dirty)
+        ok=snow_nvram_store(a->disk);
     ok=overlay_close(&a->disk->saved) && ok;
     if (a->disk->map) munmap((void *)a->disk->map, a->disk->length);
     if (a->disk->fd >= 0) close(a->disk->fd);
-    for (unsigned i=0; i<8192; i++) {
+    for (unsigned i=0; i<DIRTY_BUCKETS; i++) {
         Changed *c=a->disk->buckets[i];
         while(c) {
             Changed *next=c->next;

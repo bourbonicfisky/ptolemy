@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "x86-system.h"
 #include "xnu-optics.h"
+#include "../../../src/optics/executor.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +33,13 @@ int main(int argc, char **argv)
     assert(snow_gpu_open(&g,&mem,&bus));
     uint64_t v=0, off=0;
     assert(snow_gpu_config(&g,0,4,&v,false) && v==0x71c51002);
+#ifdef PT_XNU_PRIMARY
+    assert(snow_gpu_config(&g,8,4,&v,false) && v==0x03000000);
+#else
+    assert(snow_gpu_config(&g,8,4,&v,false) && v==0x03800000);
+#endif
+    assert(snow_gpu_config(&g,0x8c,4,&v,false) && (v&0x3ff)==0x101);
+    assert(snow_gpu_config(&g,0x92,2,&v,false) && (v&0x3ff)==0x101);
     v=UINT32_MAX;
     assert(snow_gpu_config(&g,16,4,&v,true) && g.pci[4]==0xf8000008);
     v=0x80000008;
@@ -43,6 +51,22 @@ int main(int argc, char **argv)
     v=6;
     assert(snow_gpu_config(&g,4,2,&v,true));
 #ifdef PT_XNU_PRIMARY
+    access32(reg+0x6488,true,254);
+    access32(reg+0x6494,true,0x12345678);
+    assert(access32(reg+0x6488,false,0)==255);
+    assert(access32(reg+0x6488,false,0)==255);
+    access32(reg+0x6494,true,0);
+    assert(access32(reg+0x6488,false,0)==0);
+    for (unsigned port=0x648c;port<=0x6490;port+=4) {
+        access32(reg+port,true,1);
+        access32(reg+0x6488,true,12);
+        access32(reg+port,true,2);
+        access32(reg+port,true,3);
+        assert(access32(reg+0x6488,false,0)==12);
+        access32(reg+port,true,4);
+        assert(access32(reg+0x6488,false,0)==13);
+    }
+    puts("PASS AVIVO color table index, component reset and wrap");
     static uint32_t pixels[X86_VIDEO_SIZE/4];
     unsigned count=XNU_FB_HEIGHT*XNU_FB_WIDTH;
     assert(count<sizeof pixels/sizeof pixels[0]);
@@ -104,6 +128,15 @@ int main(int argc, char **argv)
     assert(snow_page(&g,(uint8_t *)&entry,4,0x10000000,1,&off)==-1);
     entry=0x38;
     assert(snow_page(&g,(uint8_t *)&entry,4,0x10000000,0,&off)==-1);
+    size_t original_size=g.ram_size;
+    g.ram_size=(size_t)6<<30;
+    entry=(X86_VIDEO_BASE>>8)|8;
+    assert(snow_page(&g,(uint8_t *)&entry,4,0x10000000,0,&off)==-1);
+    entry=(X86_DEVICE_BASE>>8)|8;
+    assert(snow_page(&g,(uint8_t *)&entry,4,0x10000000,0,&off)==-1);
+    entry=(X86_DEVICE_END>>8)|8;
+    assert(snow_page(&g,(uint8_t *)&entry,4,0x10000000,0,&off)==1 && off==X86_DEVICE_END);
+    g.ram_size=original_size;
     access32(fb,true,0x18);
     assert(access32(fb,false,0)==0x18);
     // Replay the X1600 fixture through the actual board, including a
@@ -149,6 +182,22 @@ int main(int argc, char **argv)
             uint32_t pixel=access32(fb+0x920000+i,false,0);
             if (guest) memcpy(ram+8192+i,&pixel,4);
             else access32(fb+i,true,pixel);
+        }
+        if (guest) {
+            // Temporarily map the write-only fence slot as readable RAM.
+            access32(fb+0x2004,true,0x18);
+            uint8_t saved[32];
+            memcpy(saved,ram+8192-16,sizeof saved);
+            assert(optics_frontend_ram_matches(g.card,0x10001ff0,saved,sizeof saved));
+            ram[8192+15]^=1;
+            assert(!optics_frontend_ram_matches(g.card,0x10001ff0,saved,sizeof saved));
+            ram[8192+15]^=1;
+            access32(fb+0x2008,true,0);
+            assert(!optics_frontend_ram_matches(g.card,0x10001ff0,saved,sizeof saved));
+            access32(fb+0x2008,true,0x28);
+            assert(optics_frontend_ram_matches(g.card,0x10001ff0,saved,sizeof saved));
+            assert(!optics_frontend_ram_matches(g.card,0,saved,sizeof saved));
+            access32(fb+0x2004,true,4);
         }
     }
     access32(reg+0x774,true,0x10001000);

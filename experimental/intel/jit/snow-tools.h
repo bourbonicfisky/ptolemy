@@ -33,7 +33,31 @@ static uint8_t *probe_volume(const char *path,bool tools)
     dir[58]=2;
     memcpy(dir+60,&size,4);
     if (tools) {
-        // All three names occupy one VFAT entry (13 UTF-16 units).
+        // Optional resource beside the sharing helper. Installation is
+        // explicit and per-user, independent of automatic clipboard setup.
+        const char *slash=strrchr(path,'/');
+        char video[4096];
+        uint32_t zip=0;
+        if (snprintf(video,sizeof video,"%.*sptvideo.zip",slash ? (int)(slash-path+1) : 0,path)<(int)sizeof video) {
+            FILE *v=fopen(video,"rb");
+            if (v) {
+                zip=fread(d+(161+clusters)*512,1,1<<20,v);
+                if (ferror(v) || !feof(v)) zip=0;
+                fclose(v);
+            }
+        }
+        if (zip) {
+            uint8_t *entry=dir+64+4*64;
+            memcpy(entry,"PTVIDEO ZIP",11);
+            entry[11]=34;
+            uint16_t cluster=2+clusters;
+            unsigned count=(zip+511)/512;
+            for (unsigned i=0;i<count;i++) fat[cluster+i]=i+1==count ? 0xffff : cluster+i+1;
+            memcpy(entry+26,&cluster,2);
+            memcpy(entry+28,&zip,4);
+            clusters+=count;
+        }
+        // All names occupy one VFAT entry (13 UTF-16 units).
         static const char *const scripts[]={
             "#!/bin/sh\n"
             "exec \"${0%/*}/SHARE\"\n",
@@ -75,12 +99,19 @@ static uint8_t *probe_volume(const char *path,bool tools)
             "    rm -f \"$plist\"\n"
             "fi\n"
             "rm -f \"$base/SnowSharing\"\n"
-            "echo 'Sharing at login removed. Close any Start.command session separately.'\n"
+            "echo 'Sharing at login removed. Close any Start.command session separately.'\n",
+            "#!/bin/sh\n"
+            "set -eu\n"
+            "dest=\"$HOME/Library/QuickTime\"\n"
+            "mkdir -p \"$dest\"\n"
+            "if [ -e \"$dest/Ptolemy Video.component\" ]; then echo 'Already installed. Move the existing component out of ~/Library/QuickTime to replace it.'; exit 1; fi\n"
+            "ditto -x -k \"${0%/*}/PTVIDEO.ZIP\" \"$dest\"\n"
+            "echo 'Ptolemy Video installed. Quit and reopen QuickTime 7 applications.'\n"
         };
-        static const char *const names[]={"Start.command","Login.command","Clear.command"};
-        static const char *const aliases[]={"START~1 COM","LOGIN~1 COM","CLEAR~1 COM"};
+        static const char *const names[]={"Start.command","Login.command","Clear.command","Video.command"};
+        static const char *const aliases[]={"START~1 COM","LOGIN~1 COM","CLEAR~1 COM","VIDEO~1 COM"};
         static const uint8_t offsets[]={1,3,5,7,9,14,16,18,20,22,24,28,30};
-        for (unsigned j=0;j<3;j++) {
+        for (unsigned j=0;j<(zip ? 4u : 3u);j++) {
             uint8_t *lfn=dir+64+j*64, *entry=lfn+32;
             memcpy(entry,aliases[j],11);
             entry[11]=32;

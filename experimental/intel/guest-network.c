@@ -23,7 +23,6 @@ static int http(void)
     static const char want[]="HTTP/1.0 200 OK\r\nContent-Length: 7\r\n\r\nPtolemy";
     char buf[sizeof want];
     unsigned got=0;
-    alarm(25);
     if (!connect(fd,(struct sockaddr *)&addr,sizeof addr) && write(fd,ask,sizeof ask-1)==sizeof ask-1) {
         while (got<sizeof want-1) {
             ssize_t n=read(fd,buf+got,sizeof want-1-got);
@@ -50,7 +49,13 @@ int main(void)
             if (ok) {
                 mark(2);
 #ifdef CHECK_HTTP
-                mark(http() ? 4 : 3);
+                // A single reply can ride an unrelated USB completion.
+                // Exercise repeated short reads under one guest timeout.
+                alarm(25);
+                for (unsigned i=0;i<15;i++) {
+                    if (!http()) { mark(3); return 1; }
+                }
+                mark(4);
 #endif
                 return 0;
             }

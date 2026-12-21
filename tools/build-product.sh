@@ -23,6 +23,9 @@ fi
 sh experimental/intel/build-native-snow.sh --product build/Ptolemy.app/Contents/MacOS
 if [ "${PT_XNU_PRIMARY:-0}" = 1 ]; then
     mv build/Ptolemy.app/Contents/MacOS/guest-share build/Ptolemy.app/Contents/Resources/guest-share
+    if [ -f build/Ptolemy.app/Contents/MacOS/ptvideo.zip ]; then
+        mv build/Ptolemy.app/Contents/MacOS/ptvideo.zip build/Ptolemy.app/Contents/Resources/
+    fi
 fi
 # The build's label in the launcher's title ("dev8", "rc1"), when given.
 if [ -n "${PT_PRODUCT_LABEL:-}" ]; then plutil -replace PtolemyBuildLabel -string "$PT_PRODUCT_LABEL" build/Ptolemy.app/Contents/Info.plist; fi

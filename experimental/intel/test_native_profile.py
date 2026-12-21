@@ -25,6 +25,18 @@ class NativeProfileTests(unittest.TestCase):
             rank['main']()
         return list(csv.DictReader(io.StringIO(stream.getvalue())))
 
+    def test_hvf_budgets(self):
+        cpu0 = "HVF cpu0 slice limit log2 (calls/budget stops): 4:5/3 5:5/1; budget stops with nothing run=2\n"
+        cpu1 = "HVF cpu1 slice limit log2 (calls/budget stops): 17:14/1; budget stops with nothing run=0\n"
+        first, second = self.rows("--hvf-budgets", data=cpu1 + cpu0)
+        self.assertEqual(first, dict(cpu="0", calls="10", calls_under_32="5", budget_stops="4",
+                                     empty_calls="2", empty_pct="20.0"))
+        self.assertEqual(second["empty_calls"], "0")
+        for bad in (PROFILE, cpu0 + cpu0, cpu0[:-3], cpu0.replace("run=2", "run=5"),
+                    cpu0.replace("5/3", "5/6"), cpu0.replace("5:5", "4:5")):
+            with self.assertRaises(SystemExit):
+                self.rows("--hvf-budgets", data=bad)
+
     def test_av_gaps(self):
         def sample(us, frame, count, audible, active=1):
             return (f"halo-av us={us} frames={frame} draws=2 sectors=3 disk_us=4 input={count} "

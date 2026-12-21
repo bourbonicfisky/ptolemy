@@ -10,12 +10,113 @@
 }
 - (void)sharingHelp:(id)sender
 {
-    [self sharingNotice:@"In PTTOOLS, open Login.command once for automatic sharing, Start.command for this session, or Clear.command to remove automatic sharing. Paste normally after sending text. Drop files or folders under 128 MiB total onto the window. Multiple items arrive together in a new Desktop folder. Hidden children are skipped."];
+    [self sharingNotice:@"Sharing tools install automatically after login. To repair them, open Login.command on PTTOOLS. With the tools running, copied text follows you between the Mac and Snow Leopard. Drop files or folders onto the window. Keep the total under 16 GiB in saved sessions or 2 GiB in temporary sessions. Multiple items arrive together in a new Desktop folder. Hidden children are skipped."];
+}
+// Type the installer into the guest. Only the user can tell whether Finder
+// is in front there, so ask.
+- (void)installTools:(id)sender
+{
+    if (guestPaused || sharingBusy || self.window.attachedSheet) { NSBeep(); return; }
+    if (sb_status() && sb_wide()) { [self sharingNotice:@"The sharing tools are already up to date and running in Snow Leopard."]; return; }
+    NSAlert *alert=[NSAlert new];
+    alert.messageText=@"Install the sharing tools in Snow Leopard?";
+    alert.informativeText=@"Ptolemy uses the guest keyboard to open Login.command on PTTOOLS in Finder. Log in first, bring the Finder to the front in Snow Leopard, and leave the keyboard alone until “Sharing ready” appears.";
+    [alert addButtonWithTitle:@"Install"];
+    [alert addButtonWithTitle:@"Cancel"];
+    [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response) {
+        if (response!=NSAlertFirstButtonReturn) return;
+        int e=pt_xnu_install_tools();
+        if (e) [self sharingNotice:e==EAGAIN ? @"Snow Leopard has not finished starting. Try again when the desktop is ready." :
+            @"Ptolemy is already typing in Snow Leopard."];
+        else self.window.subtitle=@"Installing sharing tools…";
+    }];
+}
+// Copied text follows the user, as on the PowerPC machines: to the guest
+// when its window becomes the key window, back when it stops being that.
+// Quiet: a failure here never interrupts the user.
+- (void)toggleClipboard:(NSMenuItem *)sender
+{
+    BOOL on=![NSUserDefaults.standardUserDefaults boolForKey:@"SnowAutoClipboard"];
+    [NSUserDefaults.standardUserDefaults setBool:on forKey:@"SnowAutoClipboard"];
+    sender.state=on ? NSControlStateValueOn : NSControlStateValueOff;
+    clipboardGeneration++;
+    clipboardAligned=clipboardPending=NO;
+    clipboardBaseline=nil;
+    if (on && self.window.keyWindow) [self syncClipboard:YES];
+}
+- (NSPasteboard *)sharingPasteboard { return NSPasteboard.generalPasteboard; }
+- (BOOL)autoClipboardEnabled
+{
+    return getenv("PT_SNOW_TOOLS") && [NSUserDefaults.standardUserDefaults boolForKey:@"SnowAutoClipboard"];
+}
+// Only apply a guest reply to the focus interval and Mac clipboard it
+// was requested for. If a transfer is busy, keep the latest focus event.
+- (void)flushClipboard
+{
+    if (!clipboardPending || sharingBusy) return;
+    clipboardPending=NO;
+    if (guestPaused || ![self autoClipboardEnabled] || !sb_status()) return;
+    NSPasteboard *pb=[self sharingPasteboard];
+    NSInteger change=clipboardRequested;
+    if (pb.changeCount!=change) return;
+    BOOL entering=clipboardFocused;
+    NSUInteger generation=clipboardGeneration;
+    NSData *text=nil;
+    if (entering) {
+        if (clipboardAligned && change==clipboardChange) return;
+        clipboardAligned=NO;
+        text=[[pb stringForType:NSPasteboardTypeString] dataUsingEncoding:NSUTF8StringEncoding];
+        if (pb.changeCount!=change) return;
+        // A file, an image or oversized text cannot go to the guest. Take
+        // a baseline so an unchanged guest clipboard cannot erase it on exit.
+        if (!text.length || text.length>SB_TEXT_MAX) text=nil;
+    } else if (!clipboardAligned || change!=clipboardChange) return;
+    if (!sb_begin(text ? SB_SEND : SB_GET,text.bytes,(unsigned)text.length)) return;
+    sharingBusy=YES;
+    NSTimeInterval deadline=NSProcessInfo.processInfo.systemUptime+10;
+    [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *timer) {
+        void *raw; unsigned size;
+        int result=sb_finish(&raw,&size);
+        if (!result && NSProcessInfo.processInfo.systemUptime<deadline) return;
+        [timer invalidate];
+        self->sharingBusy=NO;
+        if (!result) sb_cancel();
+        if (result>0 && [self autoClipboardEnabled] && !guestPaused &&
+            generation==self->clipboardGeneration && pb.changeCount==change) {
+            NSString *guest=text ? nil : [[NSString alloc] initWithBytes:raw length:size encoding:NSUTF8StringEncoding];
+            if (entering) {
+                self->clipboardAligned=text || guest;
+                self->clipboardChange=change;
+                self->clipboardBaseline=guest;
+            } else if (guest.length && ![guest isEqualToString:self->clipboardBaseline] &&
+                       ![guest isEqualToString:[pb stringForType:NSPasteboardTypeString]] &&
+                       pb.changeCount==change) {
+                [pb clearContents];
+                self->clipboardAligned=[pb setString:guest forType:NSPasteboardTypeString];
+                self->clipboardChange=pb.changeCount;
+                self->clipboardBaseline=nil;
+            }
+        }
+        free(raw);
+        [self flushClipboard];
+    }];
+}
+- (void)syncClipboard:(BOOL)toGuest
+{
+    clipboardGeneration++;
+    clipboardFocused=toGuest;
+    clipboardPending=NO;
+    if (![self autoClipboardEnabled] || guestPaused || !sb_status()) return;
+    clipboardRequested=[self sharingPasteboard].changeCount;
+    clipboardPending=YES;
+    [self flushClipboard];
 }
 - (BOOL)writeExport:(NSData *)payload to:(NSURL *)target error:(NSError **)error
 {
     if (!payload.length) return NO;
-    NSData *body=[payload subdataWithRange:NSMakeRange(1,payload.length-1)];
+    // Retain payload through the write, without a second multi-GB allocation.
+    NSData *body=[[NSData alloc] initWithBytesNoCopy:(uint8_t *)payload.bytes+1 length:payload.length-1
+        deallocator:^(void *p,NSUInteger n) { (void)p; (void)n; (void)payload.length; }];
     return [body writeToURL:target options:NSDataWritingWithoutOverwriting error:error];
 }
 - (void)saveExport:(NSData *)payload request:(NSData *)request
@@ -56,7 +157,7 @@
     if (!sb_status()) { [self sharingHelp:nil]; return; }
     NSAlert *alert=[NSAlert new];
     alert.messageText=@"Get Files from Snow Leopard";
-    alert.informativeText=@"Enter a guest file or folder path. Folders arrive as ZIP archives. The transfer must be under 128 MiB.";
+    alert.informativeText=@"Enter a guest file or folder path. Folders arrive as ZIP archives. The transfer must be under 2 GiB.";
     NSTextField *field=[[NSTextField alloc] initWithFrame:NSMakeRect(0,0,420,24)];
     field.stringValue=@"~/Desktop/";
     alert.accessoryView=field;
@@ -83,33 +184,47 @@
         [self sharingHelp:nil];
         return NO;
     }
-    if (sharingBusy || !sb_begin(kind,data.bytes,(unsigned)data.length)) {
+    if ((kind==SB_TREE && data.length>SB_MAX && !sb_wide()) ||
+        ((kind==SB_DISPLAY || kind==SB_RESTART || (kind==SB_TREE && data.length>=(128u<<20))) && !sb_updated())) {
+        [self sharingNotice:@"Update Sharing Tools by opening Login.command on PTTOOLS in Snow Leopard."];
+        return NO;
+    }
+    if (sharingBusy || (kind==SB_TREE ? !sb_tree(data.bytes,data.length) :
+                        !sb_begin(kind,data.bytes,(unsigned)data.length))) {
         [self sharingNotice:@"Another transfer is still in progress."];
         return NO;
     }
     sharingBusy=YES;
+    if (kind==SB_TREE) outgoingTree=data;
     NSInteger change=kind==SB_GET ? NSPasteboard.generalPasteboard.changeCount : 0;
-    NSTimeInterval deadline=NSProcessInfo.processInfo.systemUptime+((kind==SB_TREE || kind==SB_EXPORT) ? 300 : 60);
-    self.window.subtitle=kind==SB_SHUTDOWN ? @"Requesting shutdown…" : @"Transferring…";
+    BOOL files=kind==SB_TREE || kind==SB_EXPORT;
+    __block unsigned previous=0;
+    __block NSTimeInterval deadline=NSProcessInfo.processInfo.systemUptime+(files ? 300 : 60);
+    self.window.subtitle=kind==SB_SHUTDOWN ? @"Requesting shutdown…" :
+        kind==SB_RESTART ? @"Requesting restart…" : kind==SB_DISPLAY ? @"Resizing desktop…" : @"Transferring…";
     [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *timer) {
         void *raw; unsigned size;
         int result=sb_finish(&raw,&size);
         if (!result && NSProcessInfo.processInfo.systemUptime<deadline) {
-            if (kind==SB_TREE) {
+            if (files) {
                 unsigned progress=sb_progress();
-                self.window.subtitle=progress<100 ? [NSString stringWithFormat:@"Sending files… %u%%",progress] :
-                    @"Saving to guest Desktop…";
+                if (progress!=previous) deadline=NSProcessInfo.processInfo.systemUptime+300;
+                previous=progress;
+                self.window.subtitle=kind==SB_EXPORT ? [NSString stringWithFormat:@"Receiving files… %u%%",progress] :
+                    progress<100 ? [NSString stringWithFormat:@"Sending files… %u%%",progress] : @"Saving to guest Desktop…";
             }
             return;
         }
         [timer invalidate];
         self->sharingBusy=NO;
         self.window.subtitle=@"";
-        if (kind==SB_SHUTDOWN) {
-            if (!result) sb_cancel();
-            if (result<=0) [self sharingNotice:@"Shutdown wasn’t confirmed. Use the guest Apple menu. If you installed older tools, run Login.command in PTTOOLS again."];
+        if (!result) sb_cancel();
+        self->outgoingTree=nil;
+        if (kind==SB_DISPLAY) {
+            if (result<=0) self.window.subtitle=@"Mode unavailable • Scaling the current desktop";
+        } else if (kind==SB_SHUTDOWN || kind==SB_RESTART) {
+            if (result<=0) [self sharingNotice:@"The guest didn’t confirm the request. Use its Apple menu or update the tools with Login.command on PTTOOLS."];
         } else if (!result) {
-            sb_cancel();
             [self sharingNotice:@"Transfer timed out. In Snow Leopard, open PTTOOLS, double-click Start.command and try again."];
         } else if (kind==SB_EXPORT) {
             if (result<0) [self sharingNotice:@"Check the guest path and transfer size. For older tools, run Login.command in PTTOOLS again."];
@@ -163,11 +278,13 @@
     sharingBusy=YES;
     self.window.subtitle=@"Preparing files…";
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
-        NSData *payload=packDrop(urls);
+        BOOL saved=getenv("PT_XNU_OVERLAY")!=NULL;
+        NSData *payload=packDrop(urls,saved ? SB_TREE_MAX : SB_MAX);
         dispatch_async(dispatch_get_main_queue(), ^{
             self->sharingBusy=NO;
             self.window.subtitle=@"";
-            if (!payload) [self sharingNotice:@"Choose readable files or folders under 128 MiB total. Links, apps, hidden selections and names with colons are unsupported."];
+            if (!payload && !saved) [self sharingNotice:@"Choose readable files or folders under 2 GiB total. Use a saved session for DVD-sized transfers."];
+            else if (!payload) [self sharingNotice:@"Check free space on your Mac and choose readable files or folders under 16 GiB total. Links, apps, hidden selections and names with colons are unsupported."];
             else [self sendPayload:payload kind:SB_TREE];
         });
     });
@@ -190,7 +307,8 @@
     panel.canChooseFiles=YES;
     panel.resolvesAliases=NO;
     panel.prompt=@"Send";
-    panel.message=@"Send files or folders under 128 MiB total to the Snow Leopard Desktop.";
+    panel.message=getenv("PT_XNU_OVERLAY") ? @"Send files or folders under 16 GiB total to the Snow Leopard Desktop." :
+        @"Send files or folders under 2 GiB total. Use a saved session for larger transfers.";
     [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response) {
         if (response==NSModalResponseOK && self.window && ![self sendFileURLs:panel.URLs] && self->sharingBusy)
             [self sharingNotice:@"Another transfer is still in progress."];
@@ -211,6 +329,12 @@
     [menu addItem:NSMenuItem.separatorItem];
     [menu addItemWithTitle:@"Send Mac Clipboard to Snow Leopard" action:@selector(sendText:) keyEquivalent:@""].target=self;
     [menu addItemWithTitle:@"Copy Snow Leopard Clipboard to Mac" action:@selector(getText:) keyEquivalent:@""].target=self;
+    [NSUserDefaults.standardUserDefaults registerDefaults:@{@"SnowAutoClipboard":@YES}];
+    NSMenuItem *clipboard=[menu addItemWithTitle:@"Share Clipboard Automatically" action:@selector(toggleClipboard:) keyEquivalent:@""];
+    clipboard.target=self;
+    clipboard.state=[NSUserDefaults.standardUserDefaults boolForKey:@"SnowAutoClipboard"] ? NSControlStateValueOn : NSControlStateValueOff;
+    [menu addItem:NSMenuItem.separatorItem];
+    [menu addItemWithTitle:@"Install Sharing Tools in Snow Leopard…" action:@selector(installTools:) keyEquivalent:@""].target=self;
     [menu addItemWithTitle:@"How to Start Sharing…" action:@selector(sharingHelp:) keyEquivalent:@""].target=self;
     NSApp.mainMenu=bar;
     __block int previous=-1;
@@ -218,10 +342,21 @@
         if (!self.window) { [timer invalidate]; return; }
         if (guestPaused) { previous=-1; return; }
         int state=sb_status();
+        if (state && !sb_wide()) state=3;
+        if (!state && !pt_xnu_desktop()) state=4;
+        if (!state && pt_xnu_typing()) state=5;
+        [self flushClipboard];
         if (self->sharingBusy || state==previous) return;
         previous=state;
-        self.window.subtitle=state==2 ? @"Sharing ready" :
+        self.window.subtitle=state==3 ? @"Update available • Sharing → Install Sharing Tools in Snow Leopard" :
+            state==2 ? @"Sharing ready" :
             state==1 ? @"Sharing ready • Idle sleep prevention unavailable" :
-                       @"Open PTTOOLS → Login.command or Start.command in Snow Leopard";
+            state==4 ? @"Waiting for desktop…" :
+            state==5 ? @"Installing sharing tools…" :
+                       @"Sharing tools not running • Sharing → Install Sharing Tools in Snow Leopard";
+        if (!state || state>3) {
+            self->clipboardAligned=NO;
+            self->clipboardBaseline=nil;
+        } else if (self.window.keyWindow) [self syncClipboard:YES];
     }];
 }
