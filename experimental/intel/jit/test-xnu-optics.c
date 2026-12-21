@@ -87,6 +87,20 @@ int main(int argc, char **argv)
     assert(snow_scan(&g,(uint8_t *)pixels));
     assert((pixels[count-1]&0xffffff)==0x22cc44 && pixels[count]==0xdeadbeef);
     assert(access32(fb+0x8000+4*(count-1),false,0)==0xff987654);
+    // Unpremultiplied cursor (mode 0x301): alpha=0 with nonzero RGB leaves the background intact.
+    access32(reg+0x6414,true,0);
+    access32(fb+0x900000,true,0x006088c1);
+    access32(fb+0x900004,true,0x80ffffff);
+    access32(fb+0x8000,true,0xff3f6aad);
+    access32(fb+0x8004,true,0xff000000);
+    assert(snow_scan(&g,(uint8_t *)pixels));
+    assert((pixels[0]&0xffffff)==0x3f6aad && (pixels[1]&0xffffff)==0x808080);
+    // Premultiplied cursor (mode 0x201): RGB is added directly to attenuated destination.
+    access32(reg+0x6400,true,0x201);
+    access32(fb+0x900000,true,0x80204060);
+    access32(fb+0x8000,true,0xff808080);
+    assert(snow_scan(&g,(uint8_t *)pixels));
+    assert((pixels[0]&0xffffff)==0x6080a0);
     printf("PASS %ux%u scanout and cursor clipping\n", XNU_FB_WIDTH,XNU_FB_HEIGHT);
     access32(reg+0x6400,true,0);
     // Halo switches to 800x600 with 32 padding pixels on every line.

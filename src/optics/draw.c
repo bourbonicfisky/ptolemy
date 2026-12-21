@@ -1456,9 +1456,10 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
     for (unsigned k = 0; k < d->varyings; k++)
         if (d->us_input[k] + 1u > fin)
             fin = d->us_input[k] + 1u;
+    int rv530_direct = r500 && d->us->words[0] == PT_R2_R500_US;
     d->fi.input_count = fin;
     d->fi.output_count = 4;
-    d->fi.constant_count = 32;
+    d->fi.constant_count = rv530_direct ? 256 : 32;
     d->fi.texture_mask = d->us->textures;
     PtR2ShaderError e;
     if (pt_r2_shader_check_interface(d->pvs, &d->vi, &e) != PT_R2_SHADER_OK)
@@ -1474,7 +1475,7 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
         for (int c = 0; c < 4; c++)
             d->pvs_constant[i][c] = f32(w[c]);
     }
-    for (unsigned i = 0; i < 32; i++)
+    for (unsigned i = 0; i < d->fi.constant_count; i++)
         for (int c = 0; c < 4; c++)
             d->us_constant[i][c] = r500 ? f32(optics_r500_constant(st, 4 * i + c)) : f24(R(US_ALU_CONST_0 + 16 * i + 4 * c));
     /* Textures used by the fragment program */
@@ -1500,11 +1501,12 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
         uint32_t f0t = R(TX_FORMAT0_0 + 4 * u), f1t = R(TX_FORMAT1_0 + 4 * u), f2t = R(TX_FORMAT2_0 + 4 * u),
                  off = R(TX_OFFSET_0 + 4 * u), flt = R(TX_FILTER0_0 + 4 * u);
         optics_texture_dimensions(t, f0t, f2t, r500);
-        if (r500 && (!u || (d->us->words[0] == PT_R2_R500_US && u < 3))) {
+        if (r500 && (!u || (rv530_direct && u < 3))) {
             /* RV530 pixel coordinates are local to the sampled texture. */
-            d->us_constant[31 - u][0] = 1.0f / t->width;
-            d->us_constant[31 - u][1] = 1.0f / t->height;
-            d->us_constant[31 - u][2] = d->us_constant[31 - u][3] = 1.0f;
+            unsigned slot = (rv530_direct ? 255u : 31u) - u;
+            d->us_constant[slot][0] = 1.0f / t->width;
+            d->us_constant[slot][1] = 1.0f / t->height;
+            d->us_constant[slot][2] = d->us_constant[slot][3] = 1.0f;
         }
         t->format = f1t & 31;
         t->offset = off & ~31u;

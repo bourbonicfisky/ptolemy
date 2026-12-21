@@ -100,7 +100,7 @@ static bool rv_source(unsigned address, PtR2ShaderOperand *r) {
     address &= 1023;
     if (address < 30)
         *r = ref(4, PT_R2_TEMP, address);
-    else if (address >= 256 && address < 256 + 29)
+    else if (address >= 256 && address < 256 + 253)
         *r = ref(4, PT_R2_CONSTANT, address - 256);
     else if (address >= 136 && address < 256)
         *r = ref(4, PT_R2_R500_INLINE, address - 128);
@@ -192,9 +192,9 @@ static PtR2ShaderStatus decode_rv(PtR2ShaderIR *p, PtR2ShaderError *e,
                                   const uint8_t *rgb, const uint8_t *alpha) {
     const uint32_t *w = p->words;
     unsigned n = p->word_count;
-    if (n < 9 || n > 3 + 64 * 6 || (n - 3) % 6 || w[1] || w[2])
+    if (n < 9 || n > 3 + 128 * 6 || (n - 3) % 6 || w[1] || w[2])
         return fail(e, PT_R2_SHADER_LENGTH, w, n, 0, "RV530 program header/length");
-    _Static_assert(64 * 3 <= PT_R2_SHADER_STEPS, "RV530 expansion exceeds IR");
+    _Static_assert(128 * 3 <= PT_R2_SHADER_STEPS, "RV530 expansion exceeds IR");
     uint8_t pending[30] = {0};
     unsigned reads = 0;
     for (unsigned at = 3; at < n; at += 6) {
@@ -260,7 +260,7 @@ static PtR2ShaderStatus decode_rv(PtR2ShaderIR *p, PtR2ShaderError *e,
          * need the reciprocal size constants reserved for units 0..2. */
         if (unscaled) {
             PtR2ShaderStep *scale = &p->step[p->step_count++];
-            rv_mul(scale, at, src, 31, projected ? 15 : 3, ref(4, PT_R2_CONSTANT, 31 - unit));
+            rv_mul(scale, at, src, 31, projected ? 15 : 3, ref(4, PT_R2_CONSTANT, 255 - unit));
             if (xyxw)
                 scale->u.us.rgb_arg[0].swizzle[2] = 0;
         }

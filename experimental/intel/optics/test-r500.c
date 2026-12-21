@@ -57,9 +57,9 @@ static void single_mad(OpticsR300State *s) {
     pt_r2_shader_us_canonical(p.words, p.count);
     assert(pt_r2_shader_decode(PT_R2_SHADER_US, PT_R2_SHADER_FP32_SEPARATE,
                                p.words, p.count, 0, &ir, &error) == PT_R2_SHADER_OK);
-    PtR2ShaderInterface iface = {PT_R2_SHADER_ABI, 1, 4, 32, 1, {0}};
+    PtR2ShaderInterface iface = {PT_R2_SHADER_ABI, 1, 4, 256, 1, {0}};
     PtR2ShaderIO io = {.input = {{64, 96, 0, 1}},
-                       .constant = {[1] = {.25f, .5f, .75f, 1}, [31] = {1.f / 256, 1.f / 128, 1, 1}}};
+                       .constant = {[1] = {.25f, .5f, .75f, 1}, [255] = {1.f / 256, 1.f / 128, 1, 1}}};
     int seen = 0;
     assert(pt_r2_shader_run(&ir, &iface, &io, alpha_sample, &seen, &error) == PT_R2_SHADER_OK);
     assert(seen == 1 && io.output[0][0] == .1875f && io.output[0][1] == .375f &&
@@ -139,9 +139,9 @@ static void quartz_glyphs(OpticsR300State *s) {
         PtR2ShaderError error;
         assert(pt_r2_shader_decode(PT_R2_SHADER_US, PT_R2_SHADER_FP32_SEPARATE,
                                    p.words, p.count, 0, &ir, &error) == PT_R2_SHADER_OK);
-        PtR2ShaderInterface iface = {PT_R2_SHADER_ABI, 2, 4, 32, 1, {0}};
+        PtR2ShaderInterface iface = {PT_R2_SHADER_ABI, 2, 4, 256, 1, {0}};
         PtR2ShaderIO io = {.input = {{.25f, .5f, .75f, .5f}, {128, 192, 0, 2}},
-                           .constant = {[31] = {1.f / 256, 1.f / 128, 1, 1}}};
+                           .constant = {[255] = {1.f / 256, 1.f / 128, 1, 1}}};
         int seen = 0;
         assert(pt_r2_shader_run(&ir, &iface, &io, mask_sample, &seen, &error) == PT_R2_SHADER_OK);
         assert(seen == 1 && io.output[0][0] == .0625f && io.output[0][1] == .125f &&
@@ -180,9 +180,9 @@ static void quartz_windows(OpticsR300State *s) {
         PtR2ShaderError error;
         assert(pt_r2_shader_decode(PT_R2_SHADER_US, PT_R2_SHADER_FP32_SEPARATE,
                                    p.words, p.count, 0, &ir, &error) == PT_R2_SHADER_OK);
-        PtR2ShaderInterface iface = {PT_R2_SHADER_ABI, 1, 4, 32, 1, {0}};
+        PtR2ShaderInterface iface = {PT_R2_SHADER_ABI, 1, 4, 256, 1, {0}};
         PtR2ShaderIO io = {.input = {{128, 192, 17, 2}},
-                           .constant = {[31] = {1.f / 256, 1.f / 128, 1, 1}}};
+                           .constant = {[255] = {1.f / 256, 1.f / 128, 1, 1}}};
         int seen = 0;
         assert(pt_r2_shader_run(&ir, &iface, &io, window_sample, &seen, &error) == PT_R2_SHADER_OK);
         assert(seen == 1 && io.output[0][0] == .25f && io.output[0][1] == .5f &&
@@ -578,11 +578,11 @@ static void desktop_program(OpticsR300State *s, const char *fixture) {
     PtR2ShaderError error;
     assert(pt_r2_shader_decode(PT_R2_SHADER_US, PT_R2_SHADER_FP32_SEPARATE,
                                p.words, p.count, 0, &ir, &error) == PT_R2_SHADER_OK);
-    PtR2ShaderInterface iface = {PT_R2_SHADER_ABI, 1, 4, 32, 3, {0}};
+    PtR2ShaderInterface iface = {PT_R2_SHADER_ABI, 1, 4, 256, 3, {0}};
     PtR2ShaderIO io = {.constant = {
         [3] = {0, 0, 0, 2}, [4] = {0, 0, 0, 2},
         [8] = {0, 2, 0, 1}, [9] = {0, 2, 0, 1},
-        [30] = {.25f, .125f, 1, 1}, [31] = {.125f, .0625f, 1, 1}}};
+        [254] = {.25f, .125f, 1, 1}, [255] = {.125f, .0625f, 1, 1}}};
     int seen = 0;
     assert(pt_r2_shader_run(&ir, &iface, &io, desktop_sample, &seen, &error) == PT_R2_SHADER_OK);
     assert(seen == 5);
@@ -591,7 +591,7 @@ static void desktop_program(OpticsR300State *s, const char *fixture) {
     static char msl[256 * 1024];
     size_t needed;
     assert(pt_r2_shader_msl_body(&ir, &iface, msl, sizeof msl, &needed, &error) == PT_R2_SHADER_OK);
-    assert(strstr(msl, "pt_k[30]") && strstr(msl, "pt_k[31]"));
+    assert(strstr(msl, "pt_k[254]") && strstr(msl, "pt_k[255]"));
     if (fixture) {
         assert(pt_r2_shader_msl(&ir, &iface, msl, sizeof msl, &needed, &error) == PT_R2_SHADER_OK);
         FILE *file = fopen(fixture, "wb");
@@ -603,7 +603,7 @@ static void desktop_program(OpticsR300State *s, const char *fixture) {
     assert(pt_r2_shader_decode(PT_R2_SHADER_US, PT_R2_SHADER_FP32_SEPARATE,
                                p.words, p.count - 1, 0, &ir, &error) == PT_R2_SHADER_LENGTH);
     uint32_t original = p.words[4];
-    p.words[4] = (original & ~1023u) | 0x11e;
+    p.words[4] = (original & ~1023u) | 0x1fe;
     assert(pt_r2_shader_decode(PT_R2_SHADER_US, PT_R2_SHADER_FP32_SEPARATE,
                                p.words, p.count, 0, &ir, &error) == PT_R2_SHADER_UNSUPPORTED);
     p.words[4] = original;
@@ -645,9 +645,9 @@ static void paired_mask(OpticsR300State *s) {
     PtR2ShaderError error;
     assert(pt_r2_shader_decode(PT_R2_SHADER_US, PT_R2_SHADER_FP32_SEPARATE,
                                p.words, p.count, 0, &ir, &error) == PT_R2_SHADER_OK);
-    PtR2ShaderInterface iface = {PT_R2_SHADER_ABI, 2, 4, 32, 3, {0}};
+    PtR2ShaderInterface iface = {PT_R2_SHADER_ABI, 2, 4, 256, 3, {0}};
     PtR2ShaderIO io = {.input = {{2, 2}, {2, 2}},
-                       .constant = {[30] = {.25f, .125f, 1, 1}, [31] = {.125f, .0625f, 1, 1}}};
+                       .constant = {[254] = {.25f, .125f, 1, 1}, [255] = {.125f, .0625f, 1, 1}}};
     int seen = 0;
     assert(pt_r2_shader_run(&ir, &iface, &io, paired_sample, &seen, &error) == PT_R2_SHADER_OK);
     /* Both output halves multiply by the sampled .75 alpha. */
@@ -820,6 +820,38 @@ static void vertex_mux(void) {
                                code, 6, 0, &ir, &error) == PT_R2_SHADER_ENCODING);
 }
 
+/* Long direct RV530 programs (68+ instructions) with constants above C28
+ * (as emitted by 10.6.8 Quartz/Core Image) must decode, run, and emit MSL. */
+static void long_high_constants(OpticsR300State *s) {
+    optics_r300_state_reset(s);
+    assert(optics_r500_write(s, 0x4630, 67u << 16) == OPTICS_STATE_OK);
+    assert(optics_r500_write(s, 0x4250, 0) == OPTICS_STATE_OK);
+    /* 67 ALU steps accumulating C32 into T0, then final output. */
+    const uint32_t load_c32[6] = {0x7800, 0x10040120, 0x10040120, 0x00db0220, 0x0060c000, 0x20490000};
+    const uint32_t nop_alu[6]  = {0x0000, 0x10040000, 0x10040000, 0x00db0220, 0x0060c000, 0x20490000};
+    const uint32_t out_t0[6]   = {0x78101, 0x10040000, 0x10040000, 0x00db0220, 0x0060c000, 0x20490000};
+    for (unsigned i = 0; i < 68; ++i) {
+        const uint32_t *w = i == 0 ? load_c32 : i == 67 ? out_t0 : nop_alu;
+        for (unsigned j = 0; j < 6; ++j)
+            assert(optics_r500_write(s, 0x4254, w[j]) == OPTICS_STATE_OK);
+    }
+    OpticsR300Program p;
+    assert(optics_r300_program(s, PT_R2_SHADER_US, &p) == OPTICS_STATE_OK);
+    PtR2ShaderIR ir;
+    PtR2ShaderError error;
+    assert(pt_r2_shader_decode(PT_R2_SHADER_US, PT_R2_SHADER_FP32_SEPARATE,
+                               p.words, p.count, 0, &ir, &error) == PT_R2_SHADER_OK);
+    PtR2ShaderInterface iface = {PT_R2_SHADER_ABI, 1, 4, 256, 0, {0}};
+    PtR2ShaderIO io = {.constant = {[32] = {.25f, .5f, .75f, 1.f}}};
+    assert(pt_r2_shader_run(&ir, &iface, &io, NULL, NULL, &error) == PT_R2_SHADER_OK);
+    assert(io.output[0][0] == .25f && io.output[0][1] == .5f && io.output[0][2] == .75f && io.output[0][3] == 1.f);
+    static char msl[256 * 1024];
+    size_t needed;
+    assert(pt_r2_shader_msl_body(&ir, &iface, msl, sizeof msl, &needed, &error) == PT_R2_SHADER_OK);
+    assert(strstr(msl, "pt_k[32]"));
+    puts("PASS 68-instruction RV530 program with high constants (C32)");
+}
+
 int main(int argc, char **argv) {
     OpticsTexture wide = {0};
     optics_texture_dimensions(&wide, 63 | (23 << 11), 1u << 15, 1);
@@ -896,6 +928,7 @@ int main(int argc, char **argv) {
     multi(s, derivatives, 11);
     multi(s, menu_gradient, 9);
     multi(s, xy_dot, 4);
+    long_high_constants(s);
     optics_r300_state_destroy(s);
     puts("PASS: RV530 vector ports, bounds, reset, texture coordinates, RGBA and MSL generation");
 }

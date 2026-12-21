@@ -251,7 +251,7 @@ static OpticsStateResult r500_known(const OpticsR300State *s, OpticsR300Program 
         if (!projected && !single_mad)
             result = (s->code[first][0] & 3) == 3 ? r500_multi(s, first, end, out)
                                                   : r500_filter(s, first, end, out);
-        if (result != OPTICS_STATE_UNSUPPORTED || end - first >= 64)
+        if (result != OPTICS_STATE_UNSUPPORTED || end - first >= 128)
             return result;
         /* Preserve the original operands when the older banks cannot
          * express a multi-tap program. Validate routing at decode. */
@@ -366,7 +366,7 @@ static OpticsStateResult r500_program(const OpticsR300State *s, OpticsR300Progra
         return result;
     uint32_t addr = s->reg[0x4630 / 4];
     unsigned first = addr & 65535, end = addr >> 16;
-    if (end >= 512 || first > end || end - first >= 64 || s->reg[0x4638 / 4])
+    if (end >= 512 || first > end || end - first >= 128 || s->reg[0x4638 / 4])
         return result;
     for (unsigned i = first; i <= end; i++)
         if (s->written[i] != 6)
@@ -502,7 +502,7 @@ OpticsStateResult optics_r300_program(const OpticsR300State *s, PtR2ShaderStage 
                     uint32_t addr = s->reg[0x4630 / 4];
                     unsigned first = addr & 65535, end = addr >> 16;
                     fprintf(stderr, "R500 rejected range %u..%u offset=%08x\n", first, end, s->reg[0x4638 / 4]);
-                    for (unsigned i = first; i <= end && i < 512 && i - first < 64; i++) {
+                    for (unsigned i = first; i <= end && i < 512 && i - first < 128; i++) {
                         const uint32_t *w = s->code[i];
                         fprintf(stderr, "R500 [%u] %u words %08x %08x %08x %08x %08x %08x\n",
                                 i, s->written[i], w[0], w[1], w[2], w[3], w[4], w[5]);

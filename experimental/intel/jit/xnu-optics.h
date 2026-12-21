@@ -257,12 +257,16 @@ static inline bool snow_gpu_access(SnowGPU *g, uint64_t pa, unsigned n, uint64_t
 }
 
 #ifdef PT_XNU_PRIMARY
-// Premultiplied BGRA, 64 pixels per row, with the hot spot in display
-// coordinates. Composite into the host copy only, never into guest VRAM.
+// AVIVO 32-bit BGRA cursor (mode 2 premultiplied, mode 3 unpremultiplied),
+// 64 pixels per row, with the hot spot in display coordinates. Composite into
+// the host copy only, never into guest VRAM.
 static inline void snow_cursor(SnowGPU *g,uint8_t *frame,uint32_t base)
 {
     uint32_t mode=0;
-    bool enabled=!pt_radeon_mmio(g->card,0x6400,(uint8_t *)&mode,4,0) && (mode&0x301)==0x301;
+    bool ok=!pt_radeon_mmio(g->card,0x6400,(uint8_t *)&mode,4,0);
+    unsigned fmt=(mode>>8)&3;
+    bool enabled=ok && (mode&1) && (fmt==2 || fmt==3);
+    bool premult=fmt==2;
     uint32_t addr=0,size=0,pos=0,hot=0;
     uint8_t pixels[64*64*4];
     unsigned width=0,height=0;
@@ -296,9 +300,12 @@ static inline void snow_cursor(SnowGPU *g,uint8_t *frame,uint32_t base)
         unsigned px=left+x,py=top+y;
         if (px>=g->scan_width || py>=g->scan_height) continue;
         const uint8_t *src=pixels+4*(64*y+x);
+        unsigned a=src[3];
+        if (!a && !premult) continue;
         uint8_t *dst=frame+4*(g->scan_width*py+px);
         for (unsigned c=0;c<3;c++) {
-            unsigned blended=src[c]+(dst[c]*(255-src[3])+127)/255;
+            unsigned blended=premult ? src[c]+(dst[c]*(255-a)+127)/255
+                                     : (src[c]*a+dst[c]*(255-a)+127)/255;
             dst[c]=blended>255 ? 255 : blended;
         }
     }

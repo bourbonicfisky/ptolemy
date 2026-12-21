@@ -59,8 +59,8 @@ typedef struct {
     PtR2ShaderInterface vi, fi; /* decoded programs, owned by the builder's cache */
     uint64_t pvs_id, us_id; /* program identity (same id = same decoded program) */
     uint32_t pvs_constants, pvs_inputs; /* PVS constant vectors and input vectors read (highest + 1) */
-    /* Initialized PVS prefix: max(1,pvs_constants); unused tail is not part of a snapshot. US is fully initialized. */
-    float pvs_constant[256][4], us_constant[32][4];
+    /* Initialized PVS prefix: max(1,pvs_constants); US prefix: fi.constant_count (32, or 256 for direct RV530). */
+    float pvs_constant[256][4], us_constant[256][4];
     uint32_t inputs; /* PVS input vectors per vertex */
     uint32_t vertices;
     float (*vertex)[OPTICS_DRAW_INPUTS][4];

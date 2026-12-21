@@ -2702,7 +2702,8 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
                     PtR2ShaderIO *io = (PtR2ShaderIO *)calloc(1, sizeof(PtR2ShaderIO));
                     PtR2ShaderError er = {};
                     if (io) {
-                        memcpy(io->constant, d->us_constant, sizeof d->us_constant);
+                        uint32_t us_n = d->fi.constant_count ? d->fi.constant_count : 32u;
+                        memcpy(io->constant, d->us_constant, us_n * 16);
                         for (unsigned k = 0; k < d->varyings; k++)
                             memcpy(io->input[d->us_input[k]], vo[0].varying[k], 16);
                     }
@@ -3138,7 +3139,7 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
                         return owner.draw(renderer, program, surface->target, vertexData, nvertex, r.stride, index,
                                           nindex, gpu ? &d->pvs_constant[0][0] : zero,
                                           gpu ? std::max(1u, d->pvs_constants) * 16 : sizeof zero,
-                                          &d->us_constant[0][0], sizeof d->us_constant,
+                                          &d->us_constant[0][0], (d->fi.constant_count ? d->fi.constant_count : 32u) * 16,
                                           (NSArray<PtR2Texture *> *)textures, linear, raster, &e);
                     },
                     &e))
