@@ -13,6 +13,10 @@ static void (*xnu_gpu_read_probe)(uint32_t, uint32_t);
 
 // The opt-in primary board gives slot 03.0 the boot display. Otherwise
 // keep the independent firmware display for secondary endpoint tests.
+// Development trace (OPTICS_FRAME_TRACE): the display controller's events beside the card's.
+extern void optics_frontend_trace_event(PtRadeon *, char, uint64_t) __attribute__((weak_import));
+#define SNOW_GPU_TRACE(g,what,value) do { if (optics_frontend_trace_event) optics_frontend_trace_event((g)->card,what,value); } while (0)
+
 typedef struct {
     PtRadeon *card;
     uint32_t pci[64], mc[256], tx[256], mc_index, tx_index;
@@ -72,6 +76,25 @@ static inline int snow_page(void *opaque, const uint8_t *vram, size_t size,
     *offset=pa;
     return 1;
 }
+
+#ifdef PT_XNU_PRIMARY
+// The vertical blank interrupt follows the same beam the guest reads at
+// 60A0h: it rises as the last visible line ends. A fixed 60.000 Hz beside a
+// panel of 59.81 Hz (1280x800) slipped a whole frame against the beam every
+// five seconds.
+static inline uint64_t snow_blank_count(const PtPanelMode *m, uint64_t guest_ns)
+{
+    uint64_t clocks=(uint64_t)((__uint128_t)guest_ns*m->khz/1000000);
+    return (clocks+(uint64_t)m->vfront*m->htotal)/((uint64_t)m->htotal*m->vtotal);
+}
+
+// Guest time of the next one, for the processor's idle wait and the device service.
+static inline uint64_t snow_blank_next_ns(const PtPanelMode *m, uint64_t guest_ns)
+{
+    uint64_t clocks=(snow_blank_count(m,guest_ns)+1)*((uint64_t)m->htotal*m->vtotal)-(uint64_t)m->vfront*m->htotal;
+    return (uint64_t)(((__uint128_t)clocks*1000000+m->khz-1)/m->khz);
+}
+#endif
 
 static inline void snow_gpu_irq_sync(SnowGPU *g)
 {
@@ -340,7 +363,7 @@ static inline bool snow_gpu_access(SnowGPU *g, uint64_t pa, unsigned n, uint64_t
             }
             if (a==0x6080) g->enabled=*v&1;
             if (a==0x6540) g->mask=*v&1;
-            if (a==0x6534 && (*v&16)) g->blank=false;
+            if (a==0x6534 && (*v&16)) { g->blank=false; SNOW_GPU_TRACE(g,'C',0); }
             snow_gpu_irq_sync(g);
             if (a==0x6534) return true;
         }
@@ -422,7 +445,7 @@ static inline bool snow_gpu_access(SnowGPU *g, uint64_t pa, unsigned n, uint64_t
         if (!store && g->blank) {
             if (a==0x7edc) *v|=16;
             if (a==0x6534 || a==0x44) *v|=1;
-            if (a==0x7edc && !g->blank_seen) { g->blank_seen=true; snow_gpu_irq_sync(g); }
+            if (a==0x7edc && !g->blank_seen) { g->blank_seen=true; snow_gpu_irq_sync(g); SNOW_GPU_TRACE(g,'R',0); }
         }
 #endif
         if (kick) {

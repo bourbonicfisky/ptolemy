@@ -177,10 +177,11 @@ static inline bool snow_usb_tick(SnowBoard *b, uint64_t ticks)
     if (b->gpu.card) {
 #ifdef PT_XNU_PRIMARY
         SnowGPU *g=&b->gpu;
-        if (g->enabled && g->mask && (ticks/2)/16666667!=g->guest_ns/16666667) {
+        if (g->enabled && g->mask && snow_blank_count(xnu_panel,ticks/2)!=snow_blank_count(xnu_panel,g->guest_ns)) {
             g->blank=true;
             g->blank_seen=false;
             snow_gpu_irq_sync(g);
+            SNOW_GPU_TRACE(g,'B',0);
         }
 #endif
         b->gpu.guest_ns=ticks/2;

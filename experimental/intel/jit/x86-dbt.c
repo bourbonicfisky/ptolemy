@@ -6412,6 +6412,9 @@ typedef struct {
     uint32_t fetch_gen;
     RecentEntry recent[RECENT_SIZE];
     uint32_t recent_gen;
+    // 32-bit programs ran under the hypervisor with this bank current: the
+    // pages their translations and shadow tables depend on are tracked by it.
+    bool hvf_used;
 } CacheBank;
 
 
@@ -6817,6 +6820,11 @@ static bool va_range_sensitive(X86DBT *c, X86Memory *mem, const X86System *s,
     return false;
 }
 
+// Why a program's hypervisor translations were discarded, by cause: [0] a
+// peer's write, [1] and [3] external flush requests, [2] eviction of a bank
+// that tracked them, [4] a write to translated code, [5] a page-table write
+// that maps code, [6] evictions that discarded nothing. Diagnostics only.
+uint64_t x86_dbt_dirty_sites[8];
 static inline void flush_slice_caches_at(X86DBT *c, unsigned line);
 #define flush_slice_caches(c) flush_slice_caches_at(c,__LINE__)
 
@@ -10259,6 +10267,7 @@ static unsigned run_blocks_hvf(X86DBT *c, X86Memory *mem, X86System *s, unsigned
         if (sl->code_dirty) { hvf_slot_clear_code(h,sl); c->cstat[5]++; }
     }
     sl->lru=++h->slot_clock;
+    if (c->cur) c->cur->hvf_used=true;
     unsigned si=(unsigned)(sl-h->slots);
     unsigned total_ran=0;
     h->limit_hist[limit ? 31-__builtin_clz(limit) : 0]++;
@@ -10747,6 +10756,7 @@ static unsigned run_blocks(X86DBT *c, X86Memory *mem, X86System *s, unsigned bud
                     fmask&=fmask-1;
                     if (bi<CACHE_BANKS && c->banks[bi].valid) {
 #ifdef PT_X86_HVF
+                        x86_dbt_dirty_sites[0]++;
                         hvf_mark_cr3_dirty(c->hvf,c->banks[bi].cr3,true);
 #endif
                         bank_clear(&c->banks[bi]);
@@ -10797,6 +10807,7 @@ static unsigned run_blocks(X86DBT *c, X86Memory *mem, X86System *s, unsigned bud
                     if (bi<CACHE_BANKS) {
                         c->cstat[8]++;
 #ifdef PT_X86_HVF
+                        x86_dbt_dirty_sites[1]++;
                         if (c->banks[bi].valid) hvf_mark_cr3_dirty(c->hvf,c->banks[bi].cr3,true);
 #endif
                         bank_clear(&c->banks[bi]);
@@ -10838,9 +10849,15 @@ static unsigned run_blocks(X86DBT *c, X86Memory *mem, X86System *s, unsigned bud
             } else {
                 CacheBank *bk=empty ? empty : oldest;
 #ifdef PT_X86_HVF
-                if (bk->valid) hvf_mark_cr3_dirty(c->hvf,bk->cr3,true);
+                // Evicting a bank loses the page tracking of what was translated
+                // under it. Only a bank the hypervisor path ran with holds any for
+                // its slots: a kernel-mode or 64-bit bank of the same address space
+                // can go without discarding that program's translations.
+                if (bk->valid) x86_dbt_dirty_sites[bk->hvf_used ? 2 : 6]++;
+                if (bk->valid && bk->hvf_used) hvf_mark_cr3_dirty(c->hvf,bk->cr3,true);
 #endif
                 bank_clear(bk);
+                bk->hvf_used=false;
                 if (++c->bank_tag_gen==0) {
                     for (unsigned s0=0;s0<SETS;s0++)
                         for (unsigned w0=0;w0<WAYS;w0++) c->blocks[s0][w0].valid_gen=0;
@@ -11316,6 +11333,7 @@ exec_block:
                                     if (bi<CACHE_BANKS) {
                                         c->cstat[9]++;
 #ifdef PT_X86_HVF
+                                        x86_dbt_dirty_sites[3]++;
                                         if (c->banks[bi].valid) hvf_mark_cr3_dirty(c->hvf,c->banks[bi].cr3,true);
 #endif
                                         bank_clear(&c->banks[bi]);
@@ -11422,6 +11440,7 @@ exec_block:
                             CacheBank *cb=&c->banks[bi];
                             c->cstat[10]++;
 #ifdef PT_X86_HVF
+                            x86_dbt_dirty_sites[4]++;
                             if (cb->valid) hvf_mark_cr3_dirty(c->hvf,cb->cr3,true);
 #endif
                             recent_flush(cb);
@@ -11502,6 +11521,7 @@ exec_block:
                         CacheBank *cb=&c->banks[bi];
                         c->cstat[(cmask&bit) ? 11 : 12]++;
 #ifdef PT_X86_HVF
+                        if (cmask&bit) x86_dbt_dirty_sites[5]++;
                         if (cb->valid) hvf_mark_cr3_dirty(c->hvf,cb->cr3,(cmask&bit)!=0);
 #endif
                         if (cmask&bit) {

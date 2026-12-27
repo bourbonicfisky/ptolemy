@@ -17,6 +17,7 @@
 #include <unistd.h>
 #include "../optics/pci-core.h"
 #include "snow-cursor.h"
+#include "snow-frame-pace.h"
 #include "snow-upscale.h"
 #include "xnu-pointer.h"
 
@@ -119,6 +120,8 @@ typedef struct {
           inLiveResize:(BOOL)inLiveResize
                 active:(BOOL)active;
 - (void)updateDisplayID:(CGDirectDisplayID)displayID;
+- (void)refreshPeriod:(double)seconds;
+- (void)presentTick;
 - (CGImageRef)copySnapshotImage CF_RETURNS_RETAINED;
 @end
 
@@ -161,6 +164,13 @@ static CVReturn snow_display_link_cb(CVDisplayLinkRef link, const CVTimeStamp *n
 
     unsigned _reportedW, _reportedH;
     BOOL _reportedPixels;
+
+    // The picture on screen stays leased, so that the pointer can be drawn
+    // over it again while a newer one waits for its refresh.
+    SnowFramePace _pace;
+    PtOpticsFrame _held;
+    BOOL _hasHeld;
+    _Atomic double _refresh; // seconds per display refresh, 0 unknown
 }
 @synthesize layer = _layer;
 
@@ -224,6 +234,8 @@ static CVReturn snow_display_link_cb(CVDisplayLinkRef link, const CVTimeStamp *n
     _fxValid = NO;
     _shownEpoch = 0;
     _shownSeq = 0;
+    _hasHeld = NO;
+    _pace = (SnowFramePace){0};
     os_unfair_lock_unlock(&_presentLock);
 
 #pragma clang diagnostic push
@@ -256,6 +268,8 @@ static CVReturn snow_display_link_cb(CVDisplayLinkRef link, const CVTimeStamp *n
     os_unfair_lock_lock(&_presentLock);
     id<MTLCommandBuffer> last = _last;
     _last = nil;
+    if (_hasHeld && _card) pt_optics_frame_release(_card, &_held);
+    _hasHeld = NO;
     _card = NULL;
     _cursor = NULL;
     os_unfair_lock_unlock(&_presentLock);
@@ -329,6 +343,11 @@ static CVReturn snow_display_link_cb(CVDisplayLinkRef link, const CVTimeStamp *n
     return _fx != nil;
 }
 
+- (void)refreshPeriod:(double)seconds
+{
+    atomic_store_explicit(&_refresh, seconds, memory_order_relaxed);
+}
+
 - (void)presentTick
 {
     if (!os_unfair_lock_trylock(&_presentLock)) return;
@@ -348,8 +367,12 @@ static CVReturn snow_display_link_cb(CVDisplayLinkRef link, const CVTimeStamp *n
             os_unfair_lock_unlock(&_presentLock);
             return;
         }
+        // A display that refreshes several times per guest picture holds
+        // each one for that many refreshes. One that refreshes once takes
+        // the pictures in order instead of only the newest.
+        unsigned hold = snow_pace_hold(atomic_load_explicit(&_refresh, memory_order_relaxed));
         PtOpticsFrame rf = {0};
-        if (!pt_optics_frame_acquire(card, &rf)) {
+        if (hold == 1 && _hasHeld ? !pt_optics_frame_acquire_after(card, &_held, &rf) : !pt_optics_frame_acquire(card, &rf)) {
             os_unfair_lock_unlock(&_presentLock);
             return;
         }
@@ -357,6 +380,39 @@ static CVReturn snow_display_link_cb(CVDisplayLinkRef link, const CVTimeStamp *n
             pt_optics_frame_release(card, &rf);
             os_unfair_lock_unlock(&_presentLock);
             return;
+        }
+        if (!_hasHeld || rf.epoch != _held.epoch) _pace = (SnowFramePace){0};
+        BOOL newer = !_hasHeld || rf.epoch != _held.epoch || rf.seq != _held.seq;
+        BOOL take = snow_pace_show(&_pace, rf.seq, hold);
+        // PT_SNOW_PACE_TRACE=1: every few seconds, how many refreshes the
+        // pictures stayed on screen (1, 2, ... 8 or more).
+        static int trace = -1;
+        static unsigned stayed, ticks, hist[9];
+        if (trace < 0) trace = getenv("PT_SNOW_PACE_TRACE") != NULL;
+        if (trace) {
+            stayed++;
+            if (newer && take) { hist[stayed > 8 ? 8 : stayed]++; stayed = 0; }
+            if (++ticks >= 1200) {
+                fprintf(stderr, "presenter pace: refresh %.2f ms, hold %u, pictures by refreshes on screen:"
+                        " %u %u %u %u %u %u %u %u+\n", 1e3 * atomic_load_explicit(&_refresh, memory_order_relaxed), hold,
+                        hist[1], hist[2], hist[3], hist[4], hist[5], hist[6], hist[7], hist[8]);
+                memset(hist, 0, sizeof hist);
+                ticks = 0;
+            }
+        }
+        if (newer && take) {
+            if (_hasHeld) pt_optics_frame_release(card, &_held);
+            _held = rf;
+            _hasHeld = pt_optics_frame_retain(card, &rf) != 0;
+        } else if (newer) {
+            // Not its refresh yet: the picture on screen again, for the pointer.
+            pt_optics_frame_release(card, &rf);
+            rf = _held;
+            if (!pt_optics_frame_retain(card, &rf)) {
+                _hasHeld = NO;
+                os_unfair_lock_unlock(&_presentLock);
+                return;
+            }
         }
 
         // Track non-black pixel presence for boot spinner dismissal and --check-desktop.
@@ -657,12 +713,16 @@ static CVReturn snow_display_link_cb(CVDisplayLinkRef link, const CVTimeStamp *n
 static CVReturn snow_display_link_cb(CVDisplayLinkRef link, const CVTimeStamp *now, const CVTimeStamp *out,
                                      CVOptionFlags flagsIn, CVOptionFlags *flagsOut, void *ctx)
 {
-    (void)link;
     (void)now;
-    (void)out;
     (void)flagsIn;
     (void)flagsOut;
     SnowMetalPresenter *presenter = (__bridge SnowMetalPresenter *)ctx;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    double period = CVDisplayLinkGetActualOutputVideoRefreshPeriod(link);
+#pragma clang diagnostic pop
+    if (!(period > 0) && out && out->videoTimeScale > 0) period = (double)out->videoRefreshPeriod / out->videoTimeScale;
+    [presenter refreshPeriod:period];
     [presenter presentTick];
     return kCVReturnSuccess;
 }

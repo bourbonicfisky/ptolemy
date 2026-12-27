@@ -36,6 +36,10 @@ typedef struct {
     unsigned slot;
 } PtOpticsFrame;
 int pt_optics_frame_acquire(PtRadeon *, PtOpticsFrame *);
+// The oldest frame published after that one, or the newest when there is none.
+int pt_optics_frame_acquire_after(PtRadeon *, const PtOpticsFrame *after, PtOpticsFrame *);
+// One more reference to a frame the caller holds; each is released separately.
+int pt_optics_frame_retain(PtRadeon *, const PtOpticsFrame *);
 void pt_optics_frame_release(PtRadeon *, const PtOpticsFrame *);
 int pt_radeon_mmio(PtRadeon *, uint32_t, uint8_t *, unsigned, int);
 int pt_radeon_vram(PtRadeon *, uint32_t, uint8_t *, unsigned, int);

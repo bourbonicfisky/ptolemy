@@ -158,11 +158,10 @@ audio warnings alongside commit time.
 
 ## Snow Leopard audio
 
-During speaker playback the single-CPU viewer follows the host clock
-at dispatch boundaries. CPU load can vary without making USB sound
-packets follow instruction throughput. The clock corrects in steps of at
-most half a USB frame and re-anchors after a long pause. Two processors
-already use a host-based clock. The regular playback path on both starts
+Sound packets follow the host clock on one processor and on two (see
+Guest time below). With `PT_XNU_SMP_UNIPROCESSOR=0` the instruction clock
+follows the host at dispatch boundaries during speaker playback, in steps
+of at most half a USB frame, and re-anchors after a long pause. The regular playback path on both starts
 with 2,816 stereo frames (about 64 ms at 44.1 kHz). On one processor
 it can resume after a gap with 1,536 frames (about 35 ms) and adjusts
 guest timing by up to 4% to restore the reserve. Each new stream starts
@@ -543,12 +542,53 @@ reports a hardware decoder.
 
 ### Guest time and diagnostics
 
-The SMP clock follows host time when both processors are idle. The standard
-single-processor desktop counts instructions during active execution and
-paces idle waits against a rolling host deadline. It can fall behind during
-heavy work. While Snow Leopard waits in MWAIT, the runner returns to service
-USB at least once per millisecond of guest time. The shorter wait for an
-outstanding USB disk command still takes precedence.
+Guest time is host time. A desktop started from a disk runs its one
+processor on the SMP platform, as `PT_XNU_SMP_UNIPROCESSOR=1` used to
+request, with 32-bit programs under the hypervisor (`PT_XNU_SMP_HVF=0`
+turns that off). The older clock counted instructions as time and paced
+only the idle waits: under load the guest's second lasted up to three host
+seconds, and an animation timed by the guest ran that much slower and
+dropped frames. `PT_XNU_SMP_UNIPROCESSOR=0` keeps that clock for
+comparison. Kernel checks without a disk and snapshot save and restore
+still use it. While Snow Leopard waits in MWAIT, the runner returns to
+service USB at least once per millisecond of guest time. The shorter wait
+for an outstanding USB disk command still takes precedence.
+
+### Display timing
+
+The display interrupt and the beam position the guest reads come from one
+model of the panel: the interrupt rises as the last visible line ends,
+at the panel's own rate (59.81 Hz for 1280x800, 60.00 Hz for 1920x1080).
+An idle processor wakes for it, a busy one ends its slice at it, and
+devices are serviced at once. WindowServer times its frames from this
+interrupt, so lateness of a millisecond showed up as missed frames.
+
+A composited frame reaches the window when the guest's command ring runs
+dry after drawing to the visible surface, not at the next of four polls
+per refresh (`OPTICS_DRAIN_PUBLISH=0` restores the polls alone). The
+presenter keeps each picture on screen for a whole number of host
+refreshes: four at 240 Hz, two at 120 Hz, one at 60 Hz
+([snow-frame-pace.h](jit/snow-frame-pace.h)). Without this a 60 Hz
+animation on a 120 Hz panel alternated between one and three refreshes
+whenever a frame arrived a millisecond late. The pointer still moves at
+every host refresh.
+
+Translations of 32-bit programs under the hypervisor are discarded when
+the translator evicts the bank that tracks their pages. A desktop keeps
+more than the 64 banks busy, since each address space has kernel and user
+banks for every floating-point state it runs with. Only a bank that the
+hypervisor path ran with tracks such pages, so evicting any other now
+leaves the program's translations alone. Before this, four evictions in
+five threw away a program's translations for nothing, and a repeated
+sheet animation spent 40 to 110 ms of its 1.7 seconds translating code
+it had translated before.
+
+`OPTICS_FRAME_TRACE=<file>` in a profile build writes one line per display
+event with host and guest microseconds: `B` interrupt raised, `R` status
+read, `C` acknowledged, `K` ring kick, `E` ring drained, `S` snapshot
+started, `F` frame published. `<file>.cpu` holds the boot processor's idle
+time, step count, translation time, flush counts and the causes of
+discarded translations at every device service.
 
 Large saved disks (over 64 MiB) use indexed SQLite queries directly.
 This skips the startup scan that builds a page presence filter. The base
@@ -569,7 +609,8 @@ network deadlines forward by many seconds.
 Profile builds can be driven from outside for tests like this one:
 `PT_XNU_TEST_CONTROL=<directory>` takes one command at a time from
 `<directory>/cmd` (`shot <file>`, `click <x> <y>`, `down`/`up`/`move`,
-`keys`, `type`, `stop`, `where`) and echoes it to `<directory>/done`.
+`keys`, `type`, `stop`, `where`, `glide <x0> <y0> <x1> <y1> <ms> <button>`
+for a pointer movement along a line) and echoes it to `<directory>/done`.
 `where` reports the boot processor's position, flags, interrupt levels and
 display interrupt state. Compare changes in `guest_ms` and `host_ms` between
 two samples to measure guest clock speed after startup. With the

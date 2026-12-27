@@ -727,6 +727,7 @@ static void xnu_hvf_report(const X86DBT *dbt, unsigned cpu)
            cpu, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10]);
 }
 
+extern uint64_t x86_dbt_dirty_sites[8];
 static const X86DBT *xnu_main_dbt;
 static void xnu_milestone(const char *name, const X86System *s, uint64_t steps)
 {
@@ -769,7 +770,10 @@ static inline void smp_service_devices(X86SMP *smp, SnowBoard *board)
     if (!smp || !board) return;
     uint64_t now = x86_smp_now_ticks(smp);
     uint64_t prev = __atomic_load_n(&smp->last_service_ticks, __ATOMIC_RELAXED);
-    if (now < prev + 1000000ull) return; // service Optics/VBLANK/OHCI every 0.5 ms
+    // Service Optics/VBLANK/OHCI every 0.5 ms, and at a vertical blank.
+    uint64_t display = __atomic_load_n(&smp->display_next_ticks, __ATOMIC_ACQUIRE);
+    bool blank = display && now >= display;
+    if (now < prev + 1000000ull && !blank) return;
 #ifdef PT_XNU_PROFILE
     uint64_t wait_start=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 #endif
@@ -784,7 +788,8 @@ static inline void smp_service_devices(X86SMP *smp, SnowBoard *board)
 #endif
     now=acquired;
     prev = __atomic_load_n(&smp->last_service_ticks, __ATOMIC_RELAXED);
-    if (now < prev + 1000000ull) {
+    display = __atomic_load_n(&smp->display_next_ticks, __ATOMIC_ACQUIRE);
+    if (now < prev + 1000000ull && !(display && now >= display)) {
         os_unfair_lock_unlock(&smp->platform_lock);
         return;
     }
@@ -800,6 +805,34 @@ static inline void smp_service_devices(X86SMP *smp, SnowBoard *board)
 #endif
     snow_ahci_poll(&board->sata,false);
     snow_usb_tick(board, now);
+#ifdef PT_XNU_PROFILE
+    // OPTICS_FRAME_TRACE=<file>: beside the frame events, <file>.cpu gets
+    // the boot processor's idle time and step count at every device service.
+    static FILE *cpu_trace;
+    static int cpu_trace_checked;
+    if (!cpu_trace_checked) {
+        cpu_trace_checked=1;
+        const char *path=getenv("OPTICS_FRAME_TRACE");
+        char name[PATH_MAX];
+        if (path && snprintf(name,sizeof name,"%s.cpu",path)<(int)sizeof name) cpu_trace=fopen(name,"w");
+    }
+    if (cpu_trace) {
+        // Then translation time in microseconds, translations, those of code
+        // translated before, flush counts and x86_dbt_dirty_sites.
+        uint64_t cs[16]={0};
+        if (xnu_main_dbt) x86_dbt_compile_stats(xnu_main_dbt,cs);
+        fprintf(cpu_trace,"%" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64
+                " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 "\n",
+                clock_gettime_nsec_np(CLOCK_MONOTONIC)/1000,
+                __atomic_load_n(&smp->vcpu[0].idle_ns,__ATOMIC_RELAXED)/1000,
+                __atomic_load_n(&smp->vcpu[0].steps,__ATOMIC_RELAXED),cs[13]/1000,cs[0],cs[1],cs[7],cs[11],cs[4],cs[5],cs[6],x86_dbt_dirty_sites[0],x86_dbt_dirty_sites[1],x86_dbt_dirty_sites[2],x86_dbt_dirty_sites[3],x86_dbt_dirty_sites[4],x86_dbt_dirty_sites[5],x86_dbt_dirty_sites[6]);
+    }
+#endif
+#if defined(PT_XNU_OPTICS) && defined(PT_XNU_PRIMARY)
+    __atomic_store_n(&smp->display_next_ticks,
+                     board->gpu.card && board->gpu.enabled && board->gpu.mask ? 2*snow_blank_next_ns(xnu_panel,now/2) : 0,
+                     __ATOMIC_RELEASE);
+#endif
     // Bound idle warps so USB frames and isochronous audio are not skipped.
     __atomic_store_n(&smp->device_next_ticks,
                      pt_ohci_needs_clock(&board->ohci) ? board->next_frame : 0, __ATOMIC_RELEASE);
@@ -1118,7 +1151,8 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
                     tools_since=0;
                 } else if (!tools_since) {
                     tools_since=s->ticks ? s->ticks : 1;
-                    tools_next=tools_since+UINT64_C(12000000000);
+                    // The login agent starts the helper some seconds after the desktop appears.
+                    tools_next=tools_since+UINT64_C(40000000000);
                     atomic_store(&xnu_tools_pending,true);
                 } else if (s->ticks>=tools_next && !snow_type_busy(&xnu_type)) {
                     if (tools_tries==2) {
@@ -1296,6 +1330,7 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
         //   down|up|move <x> <y>
         //   keys <usage>,…   press together and release
         //   type <script>    a keyboard script (snow-type.h)
+        //   glide <x0> <y0> <x1> <y1> <ms> <button>   move the pointer along a line
         //   stop
         if (test_control && (!(i&0xffff) || input_due)) {
             uint64_t at=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-xnu_t0_ns;
@@ -1305,6 +1340,15 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
             if (label.w && at>=label.next)
                 label_sample(&label,&b->gpu,s,i,at);
 #endif
+            // glide: the pointer along a line at the rate of a USB mouse.
+            static struct { double x0,y0,x1,y1; uint64_t start,length,next; int button; bool on; } glide;
+            if (glide.on && at>=glide.next) {
+                double t=at>=glide.start+glide.length ? 1 : (double)(at-glide.start)/(double)glide.length;
+                pt_hid_pointer(tablet,glide.button,xnu_tablet_axis(glide.x0+(glide.x1-glide.x0)*t),
+                               xnu_tablet_axis(glide.y0+(glide.y1-glide.y0)*t),0);
+                glide.next=at+UINT64_C(8000000);
+                if (t>=1) glide.on=false;
+            }
             if (control_release && at>=control_release) {
                 control_release=0;
                 if (control_keys[0]) {
@@ -1376,6 +1420,13 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
                         char *script=strdup(line+5); // kept: the typer reads it later
                         for (char *c=script; c && *c; c++) if (*c=='\\' && (c[1]=='n' || c[1]=='e')) { *c=c[1]=='n' ? '\n' : '\033'; memmove(c+1,c+2,strlen(c+2)+1); }
                         if (!script || !snow_type_start(&xnu_type,script)) strcat(line," (refused)");
+                    } else if (!strncmp(line,"glide ",6)) {
+                        // glide <x0> <y0> <x1> <y1> <ms> <button>: returns at once
+                        double gx0,gy0,gx1,gy1; unsigned ms=0; int button=0;
+                        if (sscanf(line+6,"%lf %lf %lf %lf %u %d",&gx0,&gy0,&gx1,&gy1,&ms,&button)==6 && ms) {
+                            glide.x0=gx0/w; glide.y0=gy0/h; glide.x1=gx1/w; glide.y1=gy1/h;
+                            glide.start=at; glide.length=(uint64_t)ms*1000000u; glide.next=at; glide.button=button; glide.on=true;
+                        }
                     } else if (!strcmp(line,"where")) {
                         // Where the boot CPU is, for a guest that stopped answering.
                         int at=snprintf(line,sizeof line,"where rip=%#" PRIx64 " cs=%#x rflags=%#" PRIx64 " steps=%" PRIu64
@@ -1497,6 +1548,17 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
                 uint64_t next=((SnowBoard *)board)->next_frame;
                 if (next<=s->ticks) budget=0;
                 else if (budget>next-s->ticks) budget=next-s->ticks;
+            }
+            if (board && s->smp) {
+                // End the slice at the display's vertical blank: a busy guest
+                // otherwise got the interrupt up to two milliseconds late.
+                // Host time is not instructions, so approach it by halves.
+                uint64_t display=__atomic_load_n(&s->smp->display_next_ticks,__ATOMIC_ACQUIRE);
+                if (display) {
+                    uint64_t at=x86_smp_now_ticks(s->smp), left=display>at ? (display-at)/2 : 0;
+                    if (left<20000) left=20000;
+                    if (budget>left) budget=left;
+                }
             }
             // Checkpoint reports must observe exactly the first retired
             // instruction even when a block compiles on its first visit.
@@ -2064,8 +2126,15 @@ int main(int argc, char **argv)
     X86Memory mem = { .size = size, .ram = ram_map == MAP_FAILED ? NULL : (uint8_t *)ram_map };
     const char *smp_env = getenv("PT_XNU_SMP");
     unsigned ncpu = (smp_env && atoi(smp_env) >= 2) ? 2u : 1u;
-    // Control: one vCPU on the SMP clock, locks and translator settings.
-    bool smp_uni = ncpu == 1 && getenv("PT_XNU_SMP_UNIPROCESSOR") != NULL;
+    // One processor of a machine with a disk runs on the host clock too (the
+    // SMP platform with one vCPU): counting instructions as time made the
+    // guest's second 5 to 20% longer whenever it was busy, so its 60 vertical
+    // blanks a second came 50 times a second during an animation.
+    // PT_XNU_SMP_UNIPROCESSOR=0 keeps the instruction clock, =1 forces the
+    // host clock; saved snapshots keep the clock they were made with.
+    const char *uni_env = getenv("PT_XNU_SMP_UNIPROCESSOR");
+    bool smp_uni = ncpu == 1 && uni_env && strcmp(uni_env,"0");
+    bool smp_uni_default = ncpu == 1 && !uni_env;
     xnu_smp_ncpus = ncpu;
     xnu_t0_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (getenv("PT_XNU_HANG_TRACE")) xnu_hang_after_ns = strtoull(getenv("PT_XNU_HANG_TRACE"), NULL, 10) * 1000000000ull;
@@ -2196,6 +2265,9 @@ int main(int argc, char **argv)
     }
     X86SMP smp_state;
     bool smp_active = false;
+    if (smp_uni_default && disk && !getenv("PT_XNU_SAVE_SNAPSHOT") && !getenv("PT_XNU_LOAD_SNAPSHOT")) smp_uni = true;
+    // The same translator path as two processors: 32-bit programs under the hypervisor.
+    if (smp_uni) setenv("PT_XNU_SMP_HVF","1",0);
     if (valid && (ncpu > 1 || smp_uni)) {
         smp_active = x86_smp_init(&smp_state, ncpu, size);
         if (smp_active) {
@@ -2412,7 +2484,7 @@ int main(int argc, char **argv)
         }
     }
 #endif
-    if (valid && smp_uni) puts("SMP platform with one vCPU (control)");
+    if (valid && smp_uni) puts("One processor on the host clock");
     if (valid && smp_active && ncpu > 1) {
         if (pthread_create(&ap_thread, NULL, ap_vcpu_main, &ap_arg) == 0) {
             ap_started = true;

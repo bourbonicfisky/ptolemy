@@ -52,7 +52,7 @@ static PtRadeon *optics_create(int metal, int async_cp, uint8_t *ram, size_t byt
     PtRadeonConfig config = {
         .pcie_page = page, .ram = {ram, bytes, NULL}, .width = PT_WIDTH, .height = PT_HEIGHT, .vram_mb = pt_optics_vram_mb(),
         .irq = irq, .irq_opaque = opaque, .ram_written = written, .map_opaque = opaque,
-        .cp_thread = async_cp, .reuse_static_scanout = metal && direct
+        .cp_thread = async_cp, .reuse_static_scanout = metal && direct, .publish_on_drain = metal && async_cp
     };
     if (direct && direct->direct_map && direct->vram_protect && direct->vram_guard) {
         config.direct_map = direct->direct_map;
@@ -104,11 +104,12 @@ int pt_optics_scan(PtRadeon *card, uint8_t *out, unsigned width, unsigned height
            w == width && h == height && bpp == 32 && line >= width * 4;
 }
 
-int pt_optics_frame_acquire(PtRadeon *card, PtOpticsFrame *out)
+static int optics_frame(PtRadeon *card, const PtOpticsFrame *after, PtOpticsFrame *out)
 {
     if (!card || !out) return 0;
     PtRadeonFrame rf;
-    if (!pt_radeon_frame_acquire(card, &rf)) return 0;
+    if (after ? !pt_radeon_frame_acquire_after(card, (PtGpuTicket){after->epoch, after->seq}, &rf)
+              : !pt_radeon_frame_acquire(card, &rf)) return 0;
     *out = (PtOpticsFrame){
         .metal_texture = rf.metal_texture,
         .metal_buffer = rf.metal_buffer,
@@ -122,6 +123,26 @@ int pt_optics_frame_acquire(PtRadeon *card, PtOpticsFrame *out)
         .slot = rf.slot,
     };
     return 1;
+}
+
+int pt_optics_frame_acquire(PtRadeon *card, PtOpticsFrame *out)
+{
+    return optics_frame(card, NULL, out);
+}
+
+int pt_optics_frame_acquire_after(PtRadeon *card, const PtOpticsFrame *after, PtOpticsFrame *out)
+{
+    return optics_frame(card, after, out);
+}
+
+int pt_optics_frame_retain(PtRadeon *card, const PtOpticsFrame *in)
+{
+    if (!card || !in) return 0;
+    PtRadeonFrame rf = {
+        .ticket = {in->epoch, in->seq},
+        .slot = in->slot,
+    };
+    return pt_radeon_frame_retain(card, &rf);
 }
 
 void pt_optics_frame_release(PtRadeon *card, const PtOpticsFrame *in)

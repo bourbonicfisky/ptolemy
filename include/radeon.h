@@ -43,6 +43,8 @@ typedef struct {
     /* A presenter that redraws the hardware cursor independently can reuse
      * the previous immutable 32-bit CPU frame when every pixel matches. */
     int reuse_static_scanout;
+    /* A native frame of a GPU-owned scanout starts when the command ring drains, not at the next display poll. */
+    int publish_on_drain;
 } PtRadeonConfig;
 typedef struct {
     void *metal_buffer;
@@ -81,6 +83,10 @@ int pt_radeon_frame_acquire(PtRadeon *, PtRadeonFrame *);
  * pixels, 0x00RRGGBB in host words, copied and published as one frame per call. NULL gives the monitor back to the
  * Radeon's scanout. */
 void pt_radeon_monitor(PtRadeon *, const uint32_t *pixels, unsigned width, unsigned height);
+/* Any thread: the oldest frame published after that one, or the newest when there is none (or after a reset). */
+int pt_radeon_frame_acquire_after(PtRadeon *, PtGpuTicket after, PtRadeonFrame *);
+/* Any thread: one more reference to a frame the caller holds, released separately. 0: not held. */
+int pt_radeon_frame_retain(PtRadeon *, const PtRadeonFrame *);
 void pt_radeon_frame_release(PtRadeon *, const PtRadeonFrame *);
 /* CPU stopped, UI detached, final UI submission drained before close. */
 void pt_radeon_close(PtRadeon *);

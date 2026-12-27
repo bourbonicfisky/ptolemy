@@ -157,18 +157,25 @@ typedef struct {
 #endif
 } Probe;
 
+// Halo plays in the size its settings hold: the fixture's 800x600, or 1280x720.
+static bool probe_halo_fullscreen(const SnowBoard *b)
+{
+    return (b->gpu.scan_width==800 && b->gpu.scan_height==600) ||
+           (b->gpu.scan_width==1280 && b->gpu.scan_height==720);
+}
+
 #ifdef PT_XNU_PROFILE
 static uint8_t *halo_saved_frame;
 static uint32_t halo_saved_width, halo_saved_height, halo_saved_pitch;
 static bool halo_returned_fullscreen;
 
-static bool probe_frame_nonblank(const uint8_t *frame)
+static bool probe_frame_nonblank(const uint8_t *frame, unsigned width)
 {
     uint32_t seen[32];
     unsigned count=0;
     for (unsigned y=32;y<568 && count<32;y+=16) {
         for (unsigned x=32;x<768 && count<32;x+=16) {
-            const uint8_t *px=frame+4*(800*y+x);
+            const uint8_t *px=frame+4*(width*y+x);
             uint32_t rgb=(uint32_t)px[0]|((uint32_t)px[1]<<8)|((uint32_t)px[2]<<16);
             unsigned k=0;
             while (k<count && seen[k]!=rgb) k++;
@@ -180,11 +187,11 @@ static bool probe_frame_nonblank(const uint8_t *frame)
 
 static void probe_save_fullscreen(SnowBoard *b, const uint8_t *frame)
 {
-    if (b->gpu.scan_width!=800 || b->gpu.scan_height!=600) return;
-    if (!probe_frame_nonblank(frame)) return;
-    if (!halo_saved_frame) halo_saved_frame=malloc(800u*600u*4u);
+    if (!probe_halo_fullscreen(b)) return;
+    if (!probe_frame_nonblank(frame,b->gpu.scan_width)) return;
+    if (!halo_saved_frame) halo_saved_frame=malloc(1280u*720u*4u);
     if (!halo_saved_frame) return;
-    memcpy(halo_saved_frame,frame,800u*600u*4u);
+    memcpy(halo_saved_frame,frame,(size_t)b->gpu.scan_width*b->gpu.scan_height*4u);
     halo_saved_width=b->gpu.scan_width;
     halo_saved_height=b->gpu.scan_height;
     halo_saved_pitch=b->gpu.scan_pitch;
@@ -298,7 +305,7 @@ static int probe_window(Probe *p, SnowBoard *b, uint64_t ticks, uint8_t *frame,
                         uint64_t steps, X86DBT *dbt)
 {
     if (halo_crash_seen) p->crash_seen=true;
-    if (b->gpu.scan_width!=800 || b->gpu.scan_height!=600 ||
+    if (!probe_halo_fullscreen(b) ||
         b->audio.audible-p->baseline<44100 || halo_pid!=p->pid) {
         if (p->next_ns && b->audio.audible-p->baseline>=44100 &&
             !p->crash_seen && ticks-p->start_ticks>=50000000000ull &&
@@ -497,7 +504,7 @@ static int probe_tick(Probe *p,SnowBoard *b,uint64_t guest_ticks,uint8_t *frame,
             }
             if (p->timedemo && p->stage==2) {
                 bool ready=b->audio.audible-p->baseline>=44100 &&
-                           b->gpu.scan_width==800 && b->gpu.scan_height==600;
+                           probe_halo_fullscreen(b);
 #ifdef PT_XNU_PROFILE
                 if (p->measure_seconds && (ready || p->next_ns || ticks>=p->deadline))
                     return probe_window(p,b,guest_ticks,frame,steps,dbt);

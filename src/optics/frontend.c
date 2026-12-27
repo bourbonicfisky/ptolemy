@@ -105,7 +105,7 @@ enum {
     SC_BOTTOM_RIGHT = 0x16f0,
     WAIT_UNTIL = 0x1720,
     REG_BYTES = 0x10000,
-    FRAME_SLOTS = 3,
+    FRAME_SLOTS = 4, /* one held by the UI, its predecessor still in a command buffer, the newest, one to fill */
     RING_BUDGET = 4096,
     PIO_WORDS = 256, /* the command queue in the PIO modes: a power of two, at most 512 (CP_CSQ_CNTL's count) */
     IB_DEPTH = 4,
@@ -207,6 +207,7 @@ struct PtRadeon {
     unsigned defer_head, defer_count;
     int held; /* the CP holds a completion packet (BUSY): counted once per packet as a fence wait */
     uint64_t guest_ns, frame_seq, epoch, poll_ns, copied_vblank_ns, vblank_ns, vram_writes, published_writes;
+    uint64_t drain_draws; /* draws counted when the CP last tried a frame at a drained ring */
     uint32_t int_status, crtc_status;
     int irq_level;
     pthread_mutex_t frame_lock;
@@ -1619,6 +1620,41 @@ static void cp_writeback_rptr(PtRadeon *d) {
         writeback(d, d->reg[CP_RB_RPTR_ADDR / 4] & ~3u, v);
     }
 }
+/* development: OPTICS_FRAME_TRACE=<file>. A line per published frame ("F host-µs guest-µs number native") and per event
+ * of a frame's life: V vertical blank latched, A the guest acknowledged it, K ring kicked, E ring drained (draws so far),
+ * S scanout snapshot started. */
+static FILE *frame_trace(void) {
+    static FILE *trace;
+    static int checked;
+    if (!checked) {
+        checked = 1;
+        const char *path = getenv("OPTICS_FRAME_TRACE");
+        if (path)
+            trace = fopen(path, "w");
+    }
+    return trace;
+}
+static void frame_event(PtRadeon *d, char what, uint64_t value) {
+    FILE *f = frame_trace();
+    if (f)
+        fprintf(f, "%c %llu %llu %llu\n", what, (unsigned long long)(mono_ns() / 1000),
+                (unsigned long long)(d->guest_ns / 1000), (unsigned long long)value);
+}
+static int publish_scanout(PtRadeon *d, int force);
+/* OPTICS_DRAIN_PUBLISH=0: publish native frames only at the display polls, as before (for comparison). */
+static int drain_publish(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("OPTICS_DRAIN_PUBLISH");
+        on = !(e && !strcmp(e, "0"));
+    }
+    return on;
+}
+/* For the machine around the card (the Intel experiment's display controller): its own events in the same trace. */
+void optics_frontend_trace_event(PtRadeon *d, char what, uint64_t value) {
+    if (d && frame_trace())
+        frame_event(d, what, value);
+}
 static void cp_run(PtRadeon *d, int kicked);
 /* New words for the command processor (a WPTR write, a word in the PIO queue): runs it, or wakes its thread. */
 static void cp_kick(PtRadeon *d) {
@@ -1626,6 +1662,7 @@ static void cp_kick(PtRadeon *d) {
         cp_run(d, 1);
         return;
     }
+    frame_event(d, 'K', d->cp_sleeping);
     d->cp_kicked = 1; /* a running CP sees cp_kicked before it sleeps */
     if (d->cp_sleeping)
         pt_event_signal(&d->cp_event);
@@ -1909,8 +1946,10 @@ static void reg_write(PtRadeon *d, uint32_t a, uint32_t v, int from_cp) {
     else if (a == WAIT_UNTIL) {
         d->stats.wait_untils++;
         d->stats.wait_until_bits |= v;
-    } else if (a == GEN_INT_STATUS && (v & (INT_VBLANK | INT_VBLANK2)))
+    } else if (a == GEN_INT_STATUS && (v & (INT_VBLANK | INT_VBLANK2))) {
         d->stats.vblank_acks++;
+        frame_event(d, 'A', 0);
+    }
     if (d->r200 && a >= 0x1c00 && a < 0x5000 && d->reg[a / 4] != v && a != 0x2084 && !(a >= 0x2300 && a <= 0x24ac) &&
         !(a >= 0x20c8 && a < 0x2124 && (a - 0x20c4) % 12)) /* not VF_CNTL (the draw's key), vertex data, array addresses */
         optics_r200_changed(d->r200);
@@ -3607,6 +3646,16 @@ static void cp_run_body(PtRadeon *d, int kicked) {
         note(d, "ring stopped (%u) at rptr %u", r, d->ring.rptr);
         break;
     }
+    if (d->ring.rptr != rptr && d->ring.rptr == d->ring.wptr && !optics_stream_pending(d->stream)) {
+        frame_event(d, 'E', d->stats.draws);
+        /* The guest's compositor ends a frame with the ring drained: the snapshot of a GPU-owned scanout starts here,
+         * not at the next poll up to a quarter of a display period later (which made frames 12 and 20 ms apart). */
+        if (d->config.publish_on_drain && drain_publish() && !d->frame_pending && !d->engaged && d->stats.draws != d->drain_draws) {
+            d->drain_draws = d->stats.draws;
+            d->frame_pending = publish_scanout(d, -1) < 0;
+            d->pending_since = d->frame_pending ? mono_ns() : 0;
+        }
+    }
     if (kicked || d->ring.rptr != rptr)
         cp_writeback_rptr(d);
 }
@@ -3960,9 +4009,16 @@ static Slot *slot_take(PtRadeon *d) {
     pthread_mutex_unlock(&d->frame_lock);
     return best;
 }
-/* force: a pixel copy now (CPU-owner screenshots), materializing GPU-owned scanout bytes if needed. Returns 1 when a
- * frame was published, -1 while a native frame is in flight (retry at the next service tick). */
+/* force: a pixel copy now (CPU-owner screenshots), materializing GPU-owned scanout bytes if needed; -1: only a native
+ * frame of a GPU-owned scanout, for the CP as it finishes a batch. Returns 1 when a frame was published, -1 while a
+ * native frame is in flight (retry at the next service tick). */
 static int publish_scanout(PtRadeon *d, int force) {
+    int native_only = force < 0;
+    if (native_only) {
+        force = 0;
+        if (d->monitor || !exec_ops.frame)
+            return 0;
+    }
     uint32_t w = d->monitor_w, h = d->monitor_h, bpp = 32, line = w * 4, offset = 0;
     const uint8_t *monitor = d->monitor; /* another card's picture (pt_radeon_monitor), published once as it comes */
     if (monitor && !d->monitor_new)
@@ -3977,14 +4033,19 @@ static int publish_scanout(PtRadeon *d, int force) {
     int kind = OPTICS_FRAME_NONE;
     if (!monitor && !force && exec_ops.frame && bpp == 32)
         kind = exec_ops.frame(d->exec, d, offset, w, h, line, &native, &texture);
-    if (kind == OPTICS_FRAME_PENDING)
+    if (kind == OPTICS_FRAME_PENDING) {
+        if (!d->frame_pending)
+            frame_event(d, 'S', 0);
         return -1;
+    }
     if (kind == OPTICS_FRAME_SAME)
         return 0;
     if (kind == OPTICS_FRAME_FAILED) {
         failed(d, "native scanout frame");
         return 0;
     }
+    if (kind == OPTICS_FRAME_NONE && native_only)
+        return 0;
     if (kind == OPTICS_FRAME_NONE && !monitor) {
         /* CPU-drawn scanout: copy VRAM rows, only when something wrote VRAM since */
         /* (direct VRAM: CPU writes are not seen, copy at 60 Hz display period) */
@@ -4088,6 +4149,9 @@ static int publish_scanout(PtRadeon *d, int force) {
     }
     d->pace_gap = gap;
     d->stats.frames++;
+    if (frame_trace())
+        fprintf(frame_trace(), "F %llu %llu %llu %d\n", (unsigned long long)(now / 1000),
+                (unsigned long long)(d->guest_ns / 1000), (unsigned long long)d->frame_seq, kind == OPTICS_FRAME_READY);
     return 1;
 }
 /* CPU owner, about every millisecond: VBL, a CP waiting on a completion fence (or with packets left by its budget),
@@ -4125,6 +4189,7 @@ static void service(PtRadeon *d, uint64_t guest_ns) {
         d->int_status |= INT_VBLANK;
         d->crtc_status |= CRTC_VBLANK_SAVE;
         irq_update(d);
+        frame_event(d, 'V', 0);
         static unsigned shown;
         if (d->reg[GEN_INT_CNTL / 4] && shown++ < 4)
             fprintf(stderr, "optics-frontend: vblank with GEN_INT_CNTL %08x\n", d->reg[GEN_INT_CNTL / 4]);
@@ -4402,6 +4467,32 @@ int pt_radeon_frame_acquire(PtRadeon *d, PtRadeonFrame *f) {
     pthread_mutex_unlock(&d->frame_lock);
     return best != NULL;
 }
+/* The frame that follows `after` (radeon.h): the oldest one published since, or the newest when none is newer or the
+ * device was reset meanwhile. For a display that shows one frame per refresh: two that arrive between two refreshes are
+ * shown one after the other instead of the first being lost. */
+int pt_radeon_frame_acquire_after(PtRadeon *d, PtGpuTicket after, PtRadeonFrame *f) {
+    if (!d || !f)
+        return 0;
+    pthread_mutex_lock(&d->frame_lock);
+    Slot *best = NULL, *next = NULL;
+    for (unsigned i = 0; i < FRAME_SLOTS; i++) {
+        Slot *s = &d->slot[i];
+        if (!s->seq)
+            continue;
+        if (!best || s->seq > best->seq)
+            best = s;
+        if (s->f.ticket.epoch == after.epoch && s->seq > after.seq && (!next || s->seq < next->seq))
+            next = s;
+    }
+    if (next)
+        best = next;
+    if (best) {
+        best->refs++;
+        *f = best->f;
+    }
+    pthread_mutex_unlock(&d->frame_lock);
+    return best != NULL;
+}
 /* CPU owner (radeon.h): the frames published are this picture's until NULL gives the monitor back. */
 void pt_radeon_monitor(PtRadeon *d, const uint32_t *pixels, unsigned width, unsigned height) {
     if (!d)
@@ -4413,6 +4504,18 @@ void pt_radeon_monitor(PtRadeon *d, const uint32_t *pixels, unsigned width, unsi
     d->monitor_new = 1;
     (void)publish_scanout(d, !pixels); /* back to the card's own scanout: a pixel copy now, whatever was published last */
     leave(d);
+}
+/* A second reference to a frame the caller already holds (radeon.h). 0: the slot no longer holds that frame. */
+int pt_radeon_frame_retain(PtRadeon *d, const PtRadeonFrame *f) {
+    if (!d || !f || f->slot >= FRAME_SLOTS)
+        return 0;
+    pthread_mutex_lock(&d->frame_lock);
+    Slot *s = &d->slot[f->slot];
+    int ok = s->refs && s->f.ticket.epoch == f->ticket.epoch && s->f.ticket.seq == f->ticket.seq;
+    if (ok)
+        s->refs++;
+    pthread_mutex_unlock(&d->frame_lock);
+    return ok;
 }
 void pt_radeon_frame_release(PtRadeon *d, const PtRadeonFrame *f) {
     if (!d || !f || f->slot >= FRAME_SLOTS)

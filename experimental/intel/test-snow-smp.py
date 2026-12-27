@@ -64,7 +64,8 @@ def report(log, rc, network, kernel, single=False):
         if line.startswith('milestone exit '):
             timing.update((k, int(v)) for k, v in re.findall(r'(warps|warped_guest_ms)=(\d+)', line))
     dual = 'SMP dual-vCPU enabled' in log
-    cpu_ok = dual != single and 'SMP platform with one vCPU' not in log
+    # One processor runs on the host clock by default (PT_XNU_SMP_UNIPROCESSOR=0 is the instruction clock).
+    cpu_ok = dual != single and (not single or 'One processor on the host clock' in log)
     passed = (rc == 0 and not panic and cpu_ok and 'Native panel 1920x1080' in log
               and 'PASS Finder,' in log and 'PASS guest pixels' in log and (ready if network else not nic))
     return dict(passed=passed, exit=rc, ethernet=network, root=root[1] if root else None,

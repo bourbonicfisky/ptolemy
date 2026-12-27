@@ -74,6 +74,7 @@ typedef struct X86SMP {
     uint64_t holds, held_cnt, max_held_cnt, hold_timeouts; // written under the hold
     uint32_t disk_wait; // atomic: guest deadline depends on a host commit
     uint64_t device_next_ticks; // atomic: next device frame deadline (0 = none)
+    uint64_t display_next_ticks; // atomic: the display's next vertical blank (0 = none)
     uint64_t warps, warped_ticks;
 #ifdef PT_XNU_PROFILE
     uint64_t max_warp_ticks; // warp_lock
@@ -609,6 +610,11 @@ static inline void x86_smp_wait(X86SMP *smp, unsigned self, uint64_t deadline_ti
         uint64_t delta_ns = (deadline_ticks - now) / 2u;
         if (delta_ns < wait_ns) wait_ns = delta_ns;
     }
+    // Wake for the display's vertical blank on time: with the 1 ms cap alone
+    // the interrupt came up to a millisecond late, and the guest times its
+    // frames from it.
+    uint64_t display = __atomic_load_n(&smp->display_next_ticks, __ATOMIC_ACQUIRE);
+    if (display > now && (display - now) / 2u < wait_ns) wait_ns = (display - now) / 2u;
     if (wait_ns < 5000u) { // <5 us: don't pay condvar overhead
         __atomic_store_n(&v->idle_spins, v->idle_spins + 1, __ATOMIC_RELAXED);
         return;

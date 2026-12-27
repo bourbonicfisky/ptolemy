@@ -28,6 +28,8 @@ clang -arch arm64 -std=c11 -O2 -Wall -Wextra -Werror jit/test-snow-pause.c -o "$
 "$work/test-pause"
 clang -arch arm64 -std=c11 -O2 -Wall -Wextra -Werror jit/test-snow-type.c -o "$work/test-type"
 "$work/test-type"
+clang -arch arm64 -std=c11 -O2 -Wall -Wextra -Werror jit/test-snow-frame-pace.c -o "$work/test-frame-pace"
+"$work/test-frame-pace"
 # The host's reader for boot files, against volumes made by this Mac: a
 # GUID table and an Apple partition map, a directory large enough for index
 # nodes, and a file in more than eight pieces.
