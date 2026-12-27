@@ -41,12 +41,14 @@ int main(int argc, char **argv)
     assert(snow_gpu_config(&g,0x8c,4,&v,false) && (v&0x3ff)==0x101);
     assert(snow_gpu_config(&g,0x92,2,&v,false) && (v&0x3ff)==0x101);
     v=UINT32_MAX;
-    assert(snow_gpu_config(&g,16,4,&v,true) && g.pci[4]==0xf8000008);
+    uint32_t bar0_mask=~(2u*g.vram_bytes-1u)|8u;
+    assert(g.vram_bytes==(256u<<20) || getenv("PT_XNU_VRAM"));
+    assert(snow_gpu_config(&g,16,4,&v,true) && g.pci[4]==bar0_mask);
     v=0x80000008;
     assert(snow_gpu_config(&g,16,4,&v,true));
     uint64_t fb=0x80000000, reg=0xf8200000;
     assert(!snow_gpu_access(&g,reg+0x714,4,&v,true));
-    assert(!snow_gpu_access(&g,fb+0x8000000,4,&v,true));
+    assert(!snow_gpu_access(&g,fb+2u*(uint64_t)g.vram_bytes,4,&v,true));
     assert(!snow_gpu_access(&g,reg+1,4,&v,true));
     v=6;
     assert(snow_gpu_config(&g,4,2,&v,true));

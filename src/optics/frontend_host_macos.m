@@ -4,6 +4,11 @@
 #import <Metal/Metal.h>
 #include "frontend.h"
 static id<MTLDevice> device;
+/* Keep the Metal probe and storage constructor in the same archive member.
+ * The PCI build links liboptics.a without -force_load. */
+int optics_macos_has_metal(void) {
+    return MTLCreateSystemDefaultDevice() != nil;
+}
 static void *create(void *opaque, size_t bytes, uint8_t **contents) {
     (void)opaque;
     if (!device)

@@ -228,6 +228,22 @@ X86Walk x86_video_walk(X86Memory *mem,uint64_t va,X86Access access,bool user)
     if (w.status==X86_MAPPED) commit(&path,access);
     return w;
 }
+
+X86Walk x86_video_walk_traced(X86Memory *mem,uint64_t va,X86Access access,bool user,X86Path *trace)
+{
+    Path path;
+    X86Walk w=resolve(mem,va,access,user,&path,DEVICE);
+    if (trace) trace->count=0;
+    if (w.status==X86_MAPPED) {
+        commit(&path,access);
+        if (trace) {
+            trace->count=path.count;
+            for (unsigned i=0;i<path.count;++i)
+                trace->slots[i]=(uint64_t)(path.slots[i]-mem->ram);
+        }
+    }
+    return w;
+}
 #endif
 
 X86Walk x86_device_walk(X86Memory *mem, uint64_t linear, X86Access access)

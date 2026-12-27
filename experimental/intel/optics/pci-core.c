@@ -11,17 +11,15 @@
 unsigned pt_optics_vram_mb(void)
 {
     const char *v=getenv("PT_XNU_VRAM");
-    return v && !strcmp(v,"256") ? 256 : v && !strcmp(v,"128") ? 128 : 64;
+    return v && !strcmp(v,"64") ? 64 : v && !strcmp(v,"128") ? 128 : 256;
 }
 #include <unistd.h>
 
 int optics_draw_reference(void *, PtRadeon *, const OpticsDraw *, const char **);
 
-extern void *MTLCreateSystemDefaultDevice(void);
-
 int pt_optics_has_metal(void)
 {
-    return MTLCreateSystemDefaultDevice() != NULL;
+    return optics_macos_has_metal();
 }
 
 int pt_optics_drain(PtRadeon *card)
@@ -40,14 +38,28 @@ int pt_optics_drain_at(PtRadeon *card, uint64_t guest_ns)
     return 0;
 }
 
+static int pci_vram_fault(void *device, uint64_t offset, uint64_t far, int write, uint64_t pc, uint32_t in)
+{
+    (void)far; (void)pc; (void)in;
+    int r = optics_frontend_cpu_grant(device, offset, write);
+    return r < 0 ? -1 : 1;
+}
+
 static PtRadeon *optics_create(int metal, int async_cp, uint8_t *ram, size_t bytes, PtPage page, void *opaque,
-                               void (*irq)(void *, int), void (*written)(void *, uint64_t, size_t))
+                               void (*irq)(void *, int), void (*written)(void *, uint64_t, size_t),
+                               const PtOpticsDirect *direct)
 {
     PtRadeonConfig config = {
         .pcie_page = page, .ram = {ram, bytes, NULL}, .width = PT_WIDTH, .height = PT_HEIGHT, .vram_mb = pt_optics_vram_mb(),
         .irq = irq, .irq_opaque = opaque, .ram_written = written, .map_opaque = opaque,
-        .cp_thread = async_cp
+        .cp_thread = async_cp, .reuse_static_scanout = metal && direct
     };
+    if (direct && direct->direct_map && direct->vram_protect && direct->vram_guard) {
+        config.direct_map = direct->direct_map;
+        config.vram_protect = direct->vram_protect;
+        config.vram_guard = direct->vram_guard;
+        optics_frontend_set_cpu_fault(pci_vram_fault);
+    }
     static const OpticsExecutor reference = {.draw = optics_draw_reference};
     // Avoid building fixed Metal pipelines while a vCPU holds the platform
     // lock on the first draw. Guest shaders are still compiled on demand.
@@ -62,13 +74,20 @@ static PtRadeon *optics_create(int metal, int async_cp, uint8_t *ram, size_t byt
 PtRadeon *pt_optics_new(int metal, uint8_t *ram, size_t bytes, PtPage page, void *opaque, void (*irq)(void *, int),
                         void (*written)(void *, uint64_t, size_t))
 {
-    return optics_create(metal, 0, ram, bytes, page, opaque, irq, written);
+    return optics_create(metal, 0, ram, bytes, page, opaque, irq, written, NULL);
 }
 
 PtRadeon *pt_optics_new_async(int metal, uint8_t *ram, size_t bytes, PtPage page, void *opaque, void (*irq)(void *, int),
                               void (*written)(void *, uint64_t, size_t))
 {
-    return optics_create(metal, 1, ram, bytes, page, opaque, irq, written);
+    return optics_create(metal, 1, ram, bytes, page, opaque, irq, written, NULL);
+}
+
+PtRadeon *pt_optics_new_direct(int metal, int async_cp, uint8_t *ram, size_t bytes, PtPage page, void *opaque,
+                               void (*irq)(void *, int), void (*written)(void *, uint64_t, size_t),
+                               const PtOpticsDirect *direct)
+{
+    return optics_create(metal, async_cp, ram, bytes, page, opaque, irq, written, direct);
 }
 
 void pt_optics_config(PtRadeon *card, const uint8_t *pci)
@@ -83,6 +102,36 @@ int pt_optics_scan(PtRadeon *card, uint8_t *out, unsigned width, unsigned height
     // The frontend copies only visible bytes from each padded VRAM row.
     return optics_frontend_scanout(card, out, size, &w, &h, &bpp, &line) == size &&
            w == width && h == height && bpp == 32 && line >= width * 4;
+}
+
+int pt_optics_frame_acquire(PtRadeon *card, PtOpticsFrame *out)
+{
+    if (!card || !out) return 0;
+    PtRadeonFrame rf;
+    if (!pt_radeon_frame_acquire(card, &rf)) return 0;
+    *out = (PtOpticsFrame){
+        .metal_texture = rf.metal_texture,
+        .metal_buffer = rf.metal_buffer,
+        .pixels = rf.pixels,
+        .width = rf.width,
+        .height = rf.height,
+        .bpp = rf.bpp,
+        .line = rf.line,
+        .epoch = rf.ticket.epoch,
+        .seq = rf.ticket.seq,
+        .slot = rf.slot,
+    };
+    return 1;
+}
+
+void pt_optics_frame_release(PtRadeon *card, const PtOpticsFrame *in)
+{
+    if (!card || !in) return;
+    PtRadeonFrame rf = {
+        .ticket = {in->epoch, in->seq},
+        .slot = in->slot,
+    };
+    pt_radeon_frame_release(card, &rf);
 }
 
 void pt_optics_report(PtRadeon *card, uint64_t *reported_draws, int force)

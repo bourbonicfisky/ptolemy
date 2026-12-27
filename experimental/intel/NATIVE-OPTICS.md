@@ -228,8 +228,8 @@ the import. Only use trusted local test disks.
 python3 -B native_import.py --copy-base "$disk" "$new_directory"
 ```
 
-Enable **Machine → Keep Snow Leopard Changes**, then use **Machine →
-Open Snow Leopard…** to select the copied .qcow2 file. Keep its
+Use **Machine → Open Snow Leopard…** to select the copied .qcow2 file.
+Leave **Allow changes** enabled. Keep its
 .qcow2.ptolemy.sqlite companion beside it. The disk appears after
 conversion and database validation. A failed import may leave partial
 files in the destination. Use a fresh directory for a retry.

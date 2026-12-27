@@ -18,6 +18,7 @@ typedef struct {
     void *opaque;
 } OpticsFrameStorage;
 void optics_frontend_set_frame_storage(const OpticsFrameStorage *);
+int optics_macos_has_metal(void);
 
 /* Counters of everything the frontend refused or did not model, by class. Never a silent success. */
 typedef struct {
@@ -29,7 +30,7 @@ typedef struct {
     /* OPTICS_DIAG=1 (frontend.c): reads of a surface by who wrote it last (0 nobody seen, 1 a draw, 2 the 2D engine,
      * 3 host data, 4 the CPU in a SURFACE region), of those naming another tiling, and tiled reads of GART */
     uint64_t diag_reads[5], diag_differs[5], diag_gart_tiled;
-    uint64_t fence_waits, completions_deferred, materialize_failures, native_frames, copied_frames, rbbm_reads,
+    uint64_t fence_waits, completions_deferred, materialize_failures, native_frames, copied_frames, reused_frames, rbbm_reads,
             guard_faults, guard_emulated, guard_groups, direct_switches;
     uint64_t cpu_vram_accesses, cpu_vram_bytes; /* trapped CPU aperture accesses (OPTICS_HITCH) */
     /* How the guest ends its frames and what it waits for (OPTICS_RATE prints these per second): changes of

@@ -148,13 +148,135 @@ static inline uint64_t hvf_eng_va(const X86HVF *h, const void *p)
     return HVF_ENG_VA + (uint64_t)((const uint8_t *)p - h->eng);
 }
 
+enum { HVF_VRAM_MAX_GRANULES = (256u << 20) / 16384u };
 static struct {
     os_unfair_lock lock;
     unsigned refs, used;
     uint8_t *ram;
     size_t size;
+    // Guarded direct VRAM region mapped into Stage-2 inside the PCI hole.
+    uint8_t *vram_host;
+    uint64_t vram_ipa;
+    size_t vram_size;
+    bool vram_mapped;
+    uint8_t vram_prot[HVF_VRAM_MAX_GRANULES];
+    int (*vram_fault)(void *, uint64_t, uint64_t, int, uint64_t, uint32_t);
+    void *vram_fault_dev;
+    void (*vram_note_write)(void *, uint64_t, uint64_t);
+    void *vram_note_ctx;
 } hvf_vm = { .lock = OS_UNFAIR_LOCK_INIT };
+static _Atomic uint64_t hvf_vram_ipa_fast;
+static _Atomic size_t hvf_vram_size_fast;
 enum { HVF_MAX_ENGINES = 4 };
+
+static inline hv_memory_flags_t hvf_vram_hv_flags(unsigned prot)
+{
+    return (prot & 1u ? HV_MEMORY_READ : 0) | (prot & 2u ? HV_MEMORY_WRITE : 0);
+}
+
+static bool hvf_map_guest_ram(uint8_t *ram, size_t size)
+{
+    if (size <= X86_DEVICE_BASE)
+        return hv_vm_map(ram, 0, size, HV_MEMORY_READ | HV_MEMORY_WRITE) == HV_SUCCESS;
+    if (hv_vm_map(ram, 0, X86_DEVICE_BASE, HV_MEMORY_READ | HV_MEMORY_WRITE) != HV_SUCCESS)
+        return false;
+    if (size > X86_DEVICE_END &&
+        hv_vm_map(ram + X86_DEVICE_END, X86_DEVICE_END, size - X86_DEVICE_END,
+                  HV_MEMORY_READ | HV_MEMORY_WRITE) != HV_SUCCESS) {
+        hv_vm_unmap(0, X86_DEVICE_BASE);
+        return false;
+    }
+    return true;
+}
+
+static void hvf_unmap_guest_ram(size_t size)
+{
+    if (size <= X86_DEVICE_BASE) {
+        hv_vm_unmap(0, size);
+    } else {
+        hv_vm_unmap(0, X86_DEVICE_BASE);
+        if (size > X86_DEVICE_END) hv_vm_unmap(X86_DEVICE_END, size - X86_DEVICE_END);
+    }
+}
+
+static inline bool hvf_vram_contains(uint64_t pa)
+{
+    size_t sz = atomic_load_explicit(&hvf_vram_size_fast, memory_order_acquire);
+    if (!sz) return false;
+    uint64_t base = atomic_load_explicit(&hvf_vram_ipa_fast, memory_order_relaxed);
+    return pa >= base && pa - base < sz;
+}
+
+void x86_hvf_vram_map(uint8_t *host, uint64_t ipa, size_t size)
+{
+    os_unfair_lock_lock(&hvf_vm.lock);
+    if (hvf_vm.vram_mapped) {
+        atomic_store_explicit(&hvf_vram_size_fast, 0, memory_order_release);
+        hv_vm_unmap(hvf_vm.vram_ipa, hvf_vm.vram_size);
+        hvf_vm.vram_mapped = false;
+    }
+    hvf_vm.vram_host = NULL;
+    hvf_vm.vram_ipa = 0;
+    hvf_vm.vram_size = 0;
+    memset(hvf_vm.vram_prot, 0, sizeof hvf_vm.vram_prot);
+    if (host && size && size <= (256u << 20) && !((uintptr_t)host & 16383u) && !(ipa & 16383u) && !(size & 16383u) &&
+        ipa >= X86_DEVICE_BASE && ipa + size <= X86_DEVICE_END) {
+        hvf_vm.vram_host = host;
+        hvf_vm.vram_ipa = ipa;
+        hvf_vm.vram_size = size;
+        if (hvf_vm.refs > 0 && hv_vm_map(host, ipa, size, 0) == HV_SUCCESS) {
+            hvf_vm.vram_mapped = true;
+            atomic_store_explicit(&hvf_vram_ipa_fast, ipa, memory_order_relaxed);
+            atomic_store_explicit(&hvf_vram_size_fast, size, memory_order_release);
+        }
+    }
+    os_unfair_lock_unlock(&hvf_vm.lock);
+}
+
+int x86_hvf_vram_protect(uint64_t off, uint64_t n, unsigned prot)
+{
+    int rc = -1;
+    os_unfair_lock_lock(&hvf_vm.lock);
+    if (hvf_vm.vram_host && off <= hvf_vm.vram_size && n <= hvf_vm.vram_size - off &&
+        !(off & 16383u) && !(n & 16383u)) {
+        size_t first = (size_t)(off >> 14), count = (size_t)(n >> 14);
+        if (!hvf_vm.vram_mapped ||
+            hv_vm_protect(hvf_vm.vram_ipa + off, n, hvf_vram_hv_flags(prot)) == HV_SUCCESS) {
+            for (size_t i = 0; i < count; i++) hvf_vm.vram_prot[first + i] = (uint8_t)prot;
+            rc = 0;
+        }
+    }
+    os_unfair_lock_unlock(&hvf_vm.lock);
+    return rc;
+}
+
+void x86_hvf_vram_guard(int (*fault)(void *, uint64_t, uint64_t, int, uint64_t, uint32_t), void *device,
+                        void (*note_write)(void *, uint64_t, uint64_t), void *note_ctx)
+{
+    os_unfair_lock_lock(&hvf_vm.lock);
+    hvf_vm.vram_fault = fault;
+    hvf_vm.vram_fault_dev = device;
+    hvf_vm.vram_note_write = note_write;
+    hvf_vm.vram_note_ctx = note_ctx;
+    os_unfair_lock_unlock(&hvf_vm.lock);
+}
+
+static inline bool hvf_vram_handle_fault(uint64_t ipa, bool write)
+{
+    os_unfair_lock_lock(&hvf_vm.lock);
+    bool ours = hvf_vm.vram_mapped && hvf_vm.vram_fault &&
+                ipa >= hvf_vm.vram_ipa && ipa - hvf_vm.vram_ipa < hvf_vm.vram_size;
+    int (*fault)(void *, uint64_t, uint64_t, int, uint64_t, uint32_t) = ours ? hvf_vm.vram_fault : NULL;
+    void *dev = ours ? hvf_vm.vram_fault_dev : NULL;
+    uint64_t off = ours ? ipa - hvf_vm.vram_ipa : 0;
+    void (*note)(void *, uint64_t, uint64_t) = ours ? hvf_vm.vram_note_write : NULL;
+    void *note_ctx = ours ? hvf_vm.vram_note_ctx : NULL;
+    os_unfair_lock_unlock(&hvf_vm.lock);
+    if (!fault) return false;
+    int r = fault(dev, off, 0, write ? 1 : 0, 0, 0);
+    if (r > 0 && write && note) note(note_ctx, off & ~UINT64_C(16383), 16384u);
+    return r > 0;
+}
 
 static inline void hvf_run_tlbi_stub(X86HVF *h, uint32_t stub_off, uint64_t arg0)
 {
@@ -717,6 +839,8 @@ static void hvf_vm_release(unsigned index)
     os_unfair_lock_lock(&hvf_vm.lock);
     hvf_vm.used &= ~(1u << index);
     if (hvf_vm.refs && !--hvf_vm.refs) {
+        atomic_store_explicit(&hvf_vram_size_fast, 0, memory_order_release);
+        hvf_vm.vram_mapped = false;
         hc_stop();
         hv_vm_destroy();
         hvf_vm.ram = NULL;
@@ -799,14 +923,14 @@ static X86HVF *x86_hvf_ensure(X86HVF **hp, X86Memory *mem)
         os_unfair_lock_unlock(&hvf_vm.lock);
         if (shared) { h->disabled = true; return NULL; }
         if (h->ram_mapped) {
-            hv_vm_unmap(0, h->guest_size);
+            hvf_unmap_guest_ram(h->guest_size);
             h->ram_mapped = false;
             hvf_flush_all_pt_now(h);
             hvf_flush_arena_now(h);
         }
         if (((uintptr_t)mem->ram & 16383u) || (mem->size & 16383u) || mem->size > (UINT64_C(6) << 30))
             return NULL;
-        if (hv_vm_map(mem->ram, 0, mem->size, HV_MEMORY_READ | HV_MEMORY_WRITE) != HV_SUCCESS) {
+        if (!hvf_map_guest_ram(mem->ram, mem->size)) {
             h->disabled = true;
             return NULL;
         }
@@ -855,7 +979,7 @@ static X86HVF *x86_hvf_ensure(X86HVF **hp, X86Memory *mem)
     bool eng_mapped = hv_vm_map(h->eng, h->ipa, HVF_ENG_SIZE,
                                 HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC) == HV_SUCCESS;
     if (!eng_mapped ||
-        (first && hv_vm_map(mem->ram, 0, mem->size, HV_MEMORY_READ | HV_MEMORY_WRITE) != HV_SUCCESS) ||
+        (first && !hvf_map_guest_ram(mem->ram, mem->size)) ||
         hv_vcpu_create(&h->vcpu, &h->exit, NULL) != HV_SUCCESS) {
         if (eng_mapped) hv_vm_unmap(h->ipa, HVF_ENG_SIZE);
         hvf_vm_release(index);
@@ -864,6 +988,21 @@ static X86HVF *x86_hvf_ensure(X86HVF **hp, X86Memory *mem)
         h->eng = NULL; h->block_data = NULL; h->alloc_order = NULL;
         h->disabled = true;
         return NULL;
+    }
+    if (first) {
+        os_unfair_lock_lock(&hvf_vm.lock);
+        if (hvf_vm.vram_host && hvf_vm.vram_size && !hvf_vm.vram_mapped &&
+            hv_vm_map(hvf_vm.vram_host, hvf_vm.vram_ipa, hvf_vm.vram_size, 0) == HV_SUCCESS) {
+            hvf_vm.vram_mapped = true;
+            size_t granules = hvf_vm.vram_size >> 14;
+            for (size_t g = 0; g < granules; g++) {
+                if (hvf_vm.vram_prot[g])
+                    hv_vm_protect(hvf_vm.vram_ipa + ((uint64_t)g << 14), 16384u, hvf_vram_hv_flags(hvf_vm.vram_prot[g]));
+            }
+            atomic_store_explicit(&hvf_vram_ipa_fast, hvf_vm.vram_ipa, memory_order_relaxed);
+            atomic_store_explicit(&hvf_vram_size_fast, hvf_vm.vram_size, memory_order_release);
+        }
+        os_unfair_lock_unlock(&hvf_vm.lock);
     }
     h->pt_mark_cap = mem->size >> 12;
     __atomic_store_n(&h->pt_mark, calloc(h->pt_mark_cap ? h->pt_mark_cap : 1, sizeof *h->pt_mark), __ATOMIC_RELEASE);

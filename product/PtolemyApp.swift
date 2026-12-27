@@ -237,7 +237,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
                                                memory: NativeSnow.memory(choice: Int(intel.environment?["PT_XNU_RAM"] ?? "") ?? 1))
                 }
                 if busy { m.note = message }
-                else if available { m.note = NativeSnow.keepChanges ? PT("Changes saved beside the disk") : PT("Temporary session") }
+                else if available { m.note = NativeSnow.keepChanges ? PT("Changes are saved automatically.") : PT("Temporary session") }
             }
             #endif
         } else if let item = item {
@@ -393,20 +393,41 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
     }
     #endif
 
+    @objc func chooseSnowSMC() {
+        guard intel == nil, !busy, form == nil else { return }
+        _ = selectSnowSMC()
+    }
+
+    private func selectSnowSMC() -> URL? {
+        let picker = NSOpenPanel()
+        picker.title = PT("Choose AppleSMC File…")
+        picker.message = PT("Choose your owner-only 64-byte AppleSMC file.")
+            + " " + PT("Ptolemy will use this file for all Snow Leopard machines.")
+        while picker.runModal() == .OK, let url = picker.url {
+            if NativeSnow.validKey(url) {
+                UserDefaults.standard.set(url, forKey: NativeSnow.smcKey)
+                return url
+            }
+            let error = NSAlert()
+            error.messageText = PT("Choose your own 64-byte AppleSMC file with owner-only permissions.")
+            error.runModal()
+        }
+        return nil
+    }
+
     private func startSnow(_ supplied: URL?, setup: Bool = false, processorOverride: Int? = nil, installImage: URL? = nil) {
         guard intel == nil, !busy, form == nil else { return }
         do {
             #if SNOW_PRIMARY
             if let supplied, supplied != snowDisk { adoptSnow(supplied) }  // a disk dropped or picked elsewhere
             var folder = NativeSnow.media
-            var key = NativeSnow.smc
             var save = NativeSnow.keepChanges
             var network = SnowNetwork.remembered(for: supplied)
             var selectedDisk = supplied
             var installer = installImage ?? NativeSnow.installer
             // Boot files beside the machine are optional: the viewer reads the disk's own.
-            if setup || supplied == nil || supplied != snowDisk || !NativeSnow.hasSessionChoice || !NativeSnow.validKey(key) {
-                let panel = SnowSetup(disk: supplied, folder: folder, key: key, installer: installer,
+            if setup || supplied == nil || supplied != snowDisk {
+                let panel = SnowSetup(disk: supplied, folder: folder, installer: installer,
                                       machine: setup && snowMachines.indices.contains(activeSnow) ? snowMachines[activeSnow] : nil)
                 let choice = panel.choose()
                 guard choice != .cancel, let chosen = panel.disk else { return }
@@ -416,7 +437,6 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
                 }
                 selectedDisk = chosen
                 folder = panel.folder
-                key = panel.key
                 save = panel.save
                 network = panel.network
                 installer = panel.installer
@@ -425,7 +445,6 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
                 d.set(chosen, forKey: NativeSnow.diskKey)
                 d.set(folder, forKey: "NativeSnowBootFiles")
                 if let installer { d.set(installer, forKey: NativeSnow.installerKey) } else { d.removeObject(forKey: NativeSnow.installerKey) }
-                d.set(key, forKey: "NativeSnowSMC")
                 d.set(save, forKey: NativeSnow.saveKey)
                 d.set(network.rawValue, forKey: SnowNetwork.preferenceKey)
                 d.set(panel.resolution, forKey: NativeSnow.panelKey)
@@ -466,15 +485,12 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
                 guard let selected = choose("Choose the folder containing mach_kernel and Extensions.mkext.", folder: true) else { return }
                 folder = selected
             }
-            var key = NativeSnow.smc
-            if !NativeSnow.validKey(key) {
-                guard let selected = choose("Choose your owner-only AppleSMC file.") else { return }
-                key = selected
-            }
             let save = false
             let network = SnowNetwork.off
             let installer: URL? = nil
             #endif
+            let configured = NativeSnow.smc
+            guard let key = NativeSnow.validKey(configured) ? configured : selectSnowSMC() else { return }
             let child = try NativeSnow.process(disk: disk, folder: folder, key: key, save: save,
                                                network: network, processorOverride: processorOverride, installer: installer)
             let logs = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Ptolemy/Snow Leopard")
@@ -532,7 +548,6 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             #endif
             defaults.set(disk, forKey: NativeSnow.diskKey)
             defaults.set(folder, forKey: "NativeSnowBootFiles")
-            defaults.set(key, forKey: "NativeSnowSMC")
             #if SNOW_PRIMARY
             captureSnow()
             liveSnow = snowMachines.indices.contains(activeSnow) ? snowMachines[activeSnow].id : nil
@@ -548,7 +563,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         case #selector(toggleSnowAudio(_:)), #selector(toggleSharing(_:)), #selector(chooseSnowPanel(_:)), #selector(toggleSnowChanges(_:)), #selector(chooseSnowProcessors(_:)):
             return intel == nil && !busy
         #endif
-        case #selector(openIntel): return intel == nil && !busy && form == nil
+        case #selector(openIntel), #selector(chooseSnowSMC): return intel == nil && !busy && form == nil
         case #selector(primaryAction): return primaryEnabled
         case #selector(newMachine), #selector(newBareMachine): return !busy && intel == nil && form == nil && bare == nil
         #if SNOW_PRIMARY

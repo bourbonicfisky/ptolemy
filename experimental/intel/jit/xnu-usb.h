@@ -107,9 +107,11 @@ static inline bool snow_video(X86Bus *bus,uint64_t pa,void *data,unsigned n,bool
     SnowGPU *g=&((SnowBoard *)bus)->gpu;
     uint64_t fb=g->pci[4]&~15u;
     if (!g->card || !(g->pci[1]&2) || !fb || fb>=0xf8000000 ||
-        !n || n>16 || pa-fb>(128u<<20)-n) return false;
+        !n || n>4096 || pa-fb>2*g->vram_bytes-n) return false;
     g->pixels++;
-    return !pt_radeon_vram(g->card,pa-fb,data,n,store);
+    if (pt_radeon_vram(g->card,pa-fb,data,n,store)) return false;
+    if (store) snow_cursor_note_vram(g,pa-fb,n);
+    return true;
 }
 #endif
 
@@ -135,6 +137,9 @@ static inline void snow_usb_init(SnowBoard *b, X86Memory *mem)
     b->pci[4]=0xf8100000;
     b->pci[15]=0x112;
     for (unsigned i=0;i<3;i++) pt_hid_init(&b->hid[i],i);
+    // Default Snow Leopard USB pointer endpoints to 1 ms polling (1000 Hz)
+    // unless explicitly overridden, matching the PowerPC launcher.
+    setenv("PT_POINTER_V2","1",0);
     // OHCI addresses are 32-bit. RAM remapped above 4 GiB is unreachable.
     b->usb_hooks=(PtRamHooks){snow_usb_before,b};
     PtRam ram={.bytes=mem->ram,.size=mem->size<X86_DEVICE_BASE ? mem->size : X86_DEVICE_BASE,
@@ -180,6 +185,9 @@ static inline bool snow_usb_tick(SnowBoard *b, uint64_t ticks)
 #endif
         b->gpu.guest_ns=ticks/2;
         pt_radeon_service(b->gpu.card,b->gpu.guest_ns);
+#ifdef PT_XNU_PRIMARY
+        if (g->cur_dirty) snow_cursor_sync(g);
+#endif
     }
 #endif
     bool dma=false;

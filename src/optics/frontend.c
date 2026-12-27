@@ -206,7 +206,7 @@ struct PtRadeon {
     DeferredCompletion defer[DEFER_MAX];
     unsigned defer_head, defer_count;
     int held; /* the CP holds a completion packet (BUSY): counted once per packet as a fence wait */
-    uint64_t guest_ns, frame_seq, epoch, published_ns, vblank_ns, vram_writes, published_writes;
+    uint64_t guest_ns, frame_seq, epoch, poll_ns, copied_vblank_ns, vblank_ns, vram_writes, published_writes;
     uint32_t int_status, crtc_status;
     int irq_level;
     pthread_mutex_t frame_lock;
@@ -3987,12 +3987,34 @@ static int publish_scanout(PtRadeon *d, int force) {
     }
     if (kind == OPTICS_FRAME_NONE && !monitor) {
         /* CPU-drawn scanout: copy VRAM rows, only when something wrote VRAM since */
-        /* (direct VRAM: CPU writes are not seen, copy at every display period) */
+        /* (direct VRAM: CPU writes are not seen, copy at 60 Hz display period) */
+        if (!force && d->direct && d->frame_seq && d->copied_vblank_ns == d->vblank_ns &&
+            !memcmp(mode, d->published_mode, sizeof mode))
+            return 0;
         if (!force && !d->direct && d->frame_seq && d->published_writes == d->vram_writes &&
             !memcmp(mode, d->published_mode, sizeof mode))
             return 0;
         if (own_check(d, offset, (uint64_t)line * h, 0))
             return 0;
+    }
+    /* Only the publishing thread changes a slot's seq or bytes. A UI lease
+     * can read the latest slot concurrently. Compare after VRAM write-back,
+     * since direct mappings need not increment the trapped-write counter. */
+    if (!force && !monitor && kind == OPTICS_FRAME_NONE && d->direct && d->config.reuse_static_scanout &&
+        bpp == 32 && d->frame_seq && !memcmp(mode, d->published_mode, sizeof mode)) {
+        for (unsigned i = 0; i < FRAME_SLOTS; i++) {
+            const Slot *last = &d->slot[i];
+            if (last->seq != d->frame_seq || !last->f.pixels ||
+                last->f.big_endian != (aperture_xor(d, (int)d->fb_ap) != 3))
+                continue;
+            if (!memcmp(last->f.pixels, d->vram + offset, (size_t)line * h)) {
+                d->copied_vblank_ns = d->vblank_ns;
+                d->stats.reused_frames++;
+                d->pace_gap = 0; /* intentional idle period, not a renderer stall */
+                return 0;
+            }
+            break;
+        }
     }
     Slot *s = slot_take(d);
     if (!s) {
@@ -4013,7 +4035,7 @@ static int publish_scanout(PtRadeon *d, int force) {
             slot_free(s);
             if (storage.create)
                 s->handle = storage.create(storage.opaque, need, &s->bytes);
-            else
+            if (!s->handle)
                 s->bytes = malloc(need);
             if (!s->bytes) {
                 s->handle = NULL;
@@ -4025,6 +4047,7 @@ static int publish_scanout(PtRadeon *d, int force) {
         r.metal_buffer = s->handle;
         r.pixels = s->bytes;
         d->published_writes = d->vram_writes;
+        d->copied_vblank_ns = d->vblank_ns;
         d->stats.copied_frames++;
     }
     r.width = w;
@@ -4069,6 +4092,7 @@ static int publish_scanout(PtRadeon *d, int force) {
 }
 /* CPU owner, about every millisecond: VBL, a CP waiting on a completion fence (or with packets left by its budget),
  * and at the display period the scanout publication. */
+enum { VBLANK_NS = 16666667, SCAN_POLL_NS = (VBLANK_NS + 3) / 4 };
 static void service(PtRadeon *d, uint64_t guest_ns);
 /* The CPU owner does not wait behind a long CP hold (a GPU wait): it skips the tick and runs the guest; VBL is latched
  * from guest time and the CP wake, scanout publication follow on a later tick. Between packets the CP lets go (want). */
@@ -4085,7 +4109,7 @@ uint64_t pt_radeon_service(PtRadeon *d, uint64_t guest_ns) {
         }
     }
     service(d, guest_ns);
-    uint64_t next = d->vblank_ns + 16666667u, publish = d->published_ns + 16666667u;
+    uint64_t next = d->vblank_ns + VBLANK_NS, publish = d->poll_ns + SCAN_POLL_NS;
     if (publish > guest_ns && publish < next)
         next = publish;
     if (cp_pending(d) || d->engaged || d->frame_pending || rate_on())
@@ -4096,8 +4120,8 @@ uint64_t pt_radeon_service(PtRadeon *d, uint64_t guest_ns) {
 /* Periodic device work in guest time: 60 Hz vertical blank, interrupts, the CP, deferred completions. */
 static void service(PtRadeon *d, uint64_t guest_ns) {
     d->guest_ns = guest_ns;
-    if (guest_ns - d->vblank_ns >= 16666667u) { /* vertical blank at 60 Hz guest time: latch and raise when unmasked */
-        d->vblank_ns = guest_ns - guest_ns % 16666667u;
+    if (guest_ns - d->vblank_ns >= VBLANK_NS) { /* vertical blank at 60 Hz guest time: latch and raise when unmasked */
+        d->vblank_ns = guest_ns - guest_ns % VBLANK_NS;
         d->int_status |= INT_VBLANK;
         d->crtc_status |= CRTC_VBLANK_SAVE;
         irq_update(d);
@@ -4118,7 +4142,11 @@ static void service(PtRadeon *d, uint64_t guest_ns) {
     if (d->frame_pending)
         d->frame_pending = publish_scanout(d, 0) < 0;
     uint32_t w, h, bpp, line, offset;
-    if (guest_ns - d->published_ns >= 16666667u && scanout_mode(d, &w, &h, &bpp, &line, &offset)) {
+    /* Poll native frames four times per blank, copying direct CPU scanout only once.
+     * Anchor to the display clock: restarting a 4.17 ms timer on 1 ms ticks made
+     * each poll take 5 ms and each copy take 20 ms. Skip missed polls after a stall. */
+    uint64_t poll = d->vblank_ns + (guest_ns - d->vblank_ns) / SCAN_POLL_NS * SCAN_POLL_NS;
+    if (poll != d->poll_ns && scanout_mode(d, &w, &h, &bpp, &line, &offset)) {
         static uint32_t last[4];
         static unsigned shown; /* development trace: scanout geometry changes */
         if (optics_trace() && (last[0] != offset || last[1] != line || last[2] != w || last[3] != h) && shown++ < 32) {
@@ -4128,7 +4156,7 @@ static void service(PtRadeon *d, uint64_t guest_ns) {
             last[2] = w;
             last[3] = h;
         }
-        d->published_ns = guest_ns;
+        d->poll_ns = poll;
         if (!d->frame_pending) {
             d->frame_pending = publish_scanout(d, 0) < 0;
             d->pending_since = d->frame_pending ? mono_ns() : 0;
@@ -4254,6 +4282,8 @@ void pt_radeon_stats(PtRadeon *d, FILE *f) {
                 "the longest stalls, ms (gap: CP executing/GPU wait/shader/fence/idle | other threads' GPU waits, entry "
                 "waits, frame copy in flight, draws):%s\n",
                 longest);
+    if (s.reused_frames)
+        fprintf(f, "unchanged CPU scanouts reused: %llu\n", (unsigned long long)s.reused_frames);
     fprintf(f,
             "frame pacing: %llu frames while streaming, %.1f s (%.1f fps); gaps <20 ms %llu, <34 %llu, <50 %llu, <100 %llu, stalls <250 ms %llu, <500 %llu, <1 s %llu, longest %.0f ms; "
             "device entries that waited 10 ms or more for the CP: %llu (%.2f s, longest %.0f ms); service ticks skipped behind the CP: %llu\n",
@@ -4484,15 +4514,19 @@ int optics_frontend_export(PtRadeon *d, unsigned width, unsigned height, void *o
 size_t optics_frontend_scanout(PtRadeon *d, uint8_t *out, size_t cap, uint32_t *w, uint32_t *h, uint32_t *bpp,
                                uint32_t *line) {
     uint32_t offset;
-    if (!d || !scanout_mode(d, w, h, bpp, line, &offset))
+    if (!d)
         return 0;
-    if (own_check(d, offset, (uint64_t)*line * *h, 0))
-        return 0;
-    size_t row = (size_t)*w * (*bpp / 8), n = row * (*h);
-    if (n > cap)
-        return 0;
-    for (uint32_t y = 0; y < *h; y++)
-        memcpy(out + y * row, d->vram + offset + (size_t)y * (*line), row);
+    enter(d);
+    size_t n = 0;
+    if (scanout_mode(d, w, h, bpp, line, &offset) && !own_check(d, offset, (uint64_t)*line * *h, 0)) {
+        size_t row = (size_t)*w * (*bpp / 8), total = row * (*h);
+        if (total <= cap) {
+            for (uint32_t y = 0; y < *h; y++)
+                memcpy(out + y * row, d->vram + offset + (size_t)y * (*line), row);
+            n = total;
+        }
+    }
+    leave(d);
     return n;
 }
 unsigned optics_frontend_cpu_view_xor(const PtRadeon *d) {

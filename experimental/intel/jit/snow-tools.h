@@ -33,8 +33,8 @@ static uint8_t *probe_volume(const char *path,bool tools)
     dir[58]=2;
     memcpy(dir+60,&size,4);
     if (tools) {
-        // Optional resource beside the sharing helper. Installation is
-        // explicit and per-user, independent of automatic clipboard setup.
+        // Login.command installs this optional resource for the current
+        // guest user only when no component is already present.
         const char *slash=strrchr(path,'/');
         char video[4096];
         uint32_t zip=0;
@@ -87,6 +87,10 @@ static uint8_t *probe_volume(const char *path,bool tools)
             "</array></dict></plist>\n"
             "PLIST\n"
             "launchctl load \"$plist\"\n"
+            "video=\"$HOME/Library/QuickTime/Ptolemy Video.component\"\n"
+            "if [ -f \"${0%/*}/PTVIDEO.ZIP\" ] && [ ! -e \"$video\" ] && [ ! -L \"$video\" ]; then\n"
+            "    /bin/sh \"${0%/*}/Video.command\" || echo 'Video setup failed. Run Video.command to retry.'\n"
+            "fi\n"
             "echo 'Sharing enabled for this user at login. You can close this window.'\n",
             "#!/bin/sh\n"
             "set -eu\n"

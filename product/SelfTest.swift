@@ -116,14 +116,54 @@ func productSelfTest() throws {
               && machines[0].network == "nat" && machines[0].keepChanges == nil && machines[0].sharing
               && machines[0].name == "Snow Leopard" && SnowLibrary.active(machines, in: scratch) == 0, "Earlier Snow Leopard settings become a machine")
     #if SNOW_PRIMARY
+    // A launch can discover the default file, recover an older VM's selection,
+    // or use a process override without changing the shared preference.
+    let missingSMC = root.appendingPathComponent("missing-smc")
+    let otherSMC = root.appendingPathComponent("other-smc")
+    try fm.copyItem(at: localKey, to: otherSMC)
+    try check(NativeSnow.resolveSMC(in: scratch, override: nil, fallback: localKey) == localKey,
+              "A fresh launcher discovers the default AppleSMC file")
+    var oldMachines = [machines[0], SnowMachine()]
+    oldMachines[0].smc = missingSMC.path
+    oldMachines[1].smc = localKey.path
+    scratch.set(missingSMC, forKey: NativeSnow.smcKey)
+    SnowLibrary.save(oldMachines, to: scratch)
+    let migrated = SnowLibrary.load(from: scratch)
+    try check(migrated.allSatisfy { $0.smc == nil } && migrated.map(\.id) == oldMachines.map(\.id)
+              && scratch.url(forKey: NativeSnow.smcKey) == localKey,
+              "Recover a valid AppleSMC selection from an inactive machine")
+    try check(NativeSnow.resolveSMC(in: scratch, override: otherSMC.path, fallback: missingSMC) == otherSMC
+              && NativeSnow.resolveSMC(in: scratch, override: missingSMC.path, fallback: otherSMC) == localKey,
+              "Only a valid process override takes precedence, without persisting")
+    scratch.set(otherSMC, forKey: NativeSnow.smcKey)
+    SnowLibrary.save(oldMachines, to: scratch)
+    _ = SnowLibrary.load(from: scratch)
+    SnowLibrary.activate(migrated[1], in: scratch)
+    SnowLibrary.activate(migrated[0], in: scratch)
+    try check(scratch.url(forKey: NativeSnow.smcKey) == otherSMC,
+              "A shared AppleSMC selection survives migration and machine switches")
+    try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: otherSMC.path)
+    try check(NativeSnow.resolveSMC(in: scratch, override: nil, fallback: localKey) == localKey,
+              "An invalid saved file falls back to the private default file")
+    scratch.set(localKey, forKey: NativeSnow.smcKey)
+    SnowLibrary.save(machines, to: scratch)
+    try check(NativeSnow.savesChanges(in: scratch), "A machine without a session preference saves changes")
+    var temporary = machines[0]
+    temporary.keepChanges = false
+    SnowLibrary.activate(temporary, in: scratch)
+    try check(!NativeSnow.savesChanges(in: scratch), "Explicit temporary sessions stay temporary")
     var template = machines[0]
     template.bootFiles = "/previous/system"
     template.installer = "/previous/installer.dmg"
-    template.keepChanges = true
+    template.keepChanges = false
     let freshSnow = template.newMachine(for: intelDisk)
     try check(freshSnow.id != template.id && freshSnow.processors == template.processors && freshSnow.panel == template.panel &&
               freshSnow.network == SnowNetwork.off.rawValue && freshSnow.disk == nil && freshSnow.keepChanges == nil && freshSnow.installer == nil && freshSnow.bootFiles == SnowSetup.noFolder.path,
               "A new Snow Leopard machine inherits hardware settings without another machine’s media")
+    SnowLibrary.activate(freshSnow, in: scratch)
+    try check(scratch.url(forKey: NativeSnow.smcKey) == localKey, "New machines share AppleSMC")
+    try check(NativeSnow.savesChanges(in: scratch), "New disks default to saving even after a temporary machine")
+    SnowLibrary.activate(machines[0], in: scratch)
     try check(NativeSnow.speedEnvironment(100)["PT_CPU_SPEED"] == nil && NativeSnow.speedEnvironment(100)["PT_CPU_STEPS"]?.isEmpty == false &&
               NativeSnow.speedEnvironment(45)["PT_CPU_SPEED"] == "45" && NativeSnow.speedEnvironment(45, check: true).isEmpty &&
               NativeSnow.windowCommands.contains("cpu-speed"),
@@ -139,7 +179,7 @@ func productSelfTest() throws {
     try check(NativeSnow.scale(nil) == "1" && NativeSnow.scale("3") == "1" &&
               NativeSnow.scale("1.5") == "1.5", "Snow Leopard defaults to native 3D resolution")
     second.web = SnowWeb.gateway.rawValue
-    try check(NativeSnow.vram(96) == 64 && NativeSnow.vram(128) == 128 &&
+    try check(NativeSnow.vram(96) == 256 && NativeSnow.vram(128) == 128 &&
               SnowWeb.modern.environment(.nat)["PT_ANTIKYTHERA"] == "1" &&
               SnowWeb.gateway.environment(.nat)["PT_ANTIKYTHERA"] == "0" &&
               SnowWeb.direct.environment(.nat)["PT_WEB"] == "0" &&

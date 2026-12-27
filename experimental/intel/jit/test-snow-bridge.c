@@ -17,12 +17,46 @@ static bool copy_chunk(void *ctx,uint64_t addr,uint8_t *bytes,unsigned count,boo
     else memcpy(bytes,ctx,count);
     return true;
 }
+// Exercise both directions of the helper's bulk clipboard path, including
+// an empty baseline, a trailing partial chunk and the exact text limit.
+static void clipboard_round_trip(unsigned length)
+{
+    unsigned n;
+    void *bytes;
+    uint8_t *original=malloc(length ? length : 1), *guest=malloc(length ? length : 1);
+    assert(original && guest);
+    for (unsigned i=0;i<length;i++) original[i]=(uint8_t)('A'+i%26);
+    assert(sb_begin(SB_SEND,original,length));
+    unsigned id=request(SB_POLL,SB_TREE64,1,SB_CHUNK).b;
+    for (unsigned i=0;i<length;i+=SB_CHUNK) {
+        unsigned count=length-i<SB_CHUNK ? length-i : SB_CHUNK;
+        assert(sb_bulk((SBRegs){SB_MAGIC+SB_BULK_READ,id,0x1234,1},copy_chunk,guest+i).c==count);
+    }
+    assert(request(SB_DONE,id,0,0).a && sb_finish(&bytes,&n)==1);
+    assert(!memcmp(guest,original,length));
+    assert(sb_begin(SB_GET,NULL,0));
+    id=request(SB_POLL,SB_TREE64,1,SB_CHUNK).b;
+    assert(request(SB_SIZE,id,length,0).a);
+    for (unsigned i=0;i<length;i+=SB_CHUNK) {
+        unsigned count=length-i<SB_CHUNK ? length-i : SB_CHUNK;
+        assert(sb_bulk((SBRegs){SB_MAGIC+SB_BULK_WRITE,id,0x1234,1},copy_chunk,guest+i).c==count);
+    }
+    assert(request(SB_DONE,id,0,0).a && sb_finish(&bytes,&n)==1);
+    assert(n==length && !memcmp(bytes,original,n));
+    free(bytes);
+    free(guest);
+    free(original);
+}
 int main(void)
 {
     unsigned n;
     void *bytes;
     assert(!request(SB_POLL,0,0,0).a);
     sb_enable();
+    clipboard_round_trip(0);
+    clipboard_round_trip(SB_CHUNK+3);
+    clipboard_round_trip(SB_TEXT_MAX);
+    puts("PASS bulk clipboard round trips, empty through 1 MiB");
     assert(!request(SB_POLL,0,0,0).d);
     assert(!sb_begin(SB_SEND,"",SB_TEXT_MAX+1));
     assert(!sb_begin(SB_FILE,"",SB_MAX+1));
@@ -82,7 +116,14 @@ int main(void)
     assert(request(SB_DONE,stop.b,0,0).a);
     assert(!request(SB_POLL,0,0,0).d && sb_finish(&bytes,&n)==1 && !bytes && !n);
     assert(!sb_updated() && !sb_modes());
-    assert(request(SB_CAPS,0,0,0).c==SB_CHUNK);
+    SBRegs caps=request(SB_CAPS,0,0,0);
+    assert(caps.c==SB_CHUNK && caps.d==SB_VERSION_TAG);
+    request(SB_POLL,SB_TREE64,SB_VERSION_TAG|(9<<8)|1,SB_CHUNK|3);
+    assert(sb_system()==9 && sb_status()==2 && sb_wide() && sb_modes()==3);
+    request(SB_POLL,SB_TREE64,SB_VERSION_TAG|(1<<8),SB_CHUNK);
+    assert(sb_system()==1 && sb_status()==1);
+    request(SB_POLL,SB_TREE64,1,SB_CHUNK);
+    assert(!sb_system() && sb_status()==2);
     request(SB_POLL,0,1,SB_CHUNK|4);
     assert(sb_updated() && sb_modes()==4);
     unsigned mode=(1280u<<16)|720;

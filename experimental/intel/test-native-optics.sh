@@ -10,6 +10,9 @@ clang -O2 -Wall -Wextra -Werror jit/test-xnu-optics.c "$tmp/liboptics.a" \
 clang -O2 -Wall -Wextra -Werror -DPT_XNU_PRIMARY jit/test-xnu-optics.c "$tmp/liboptics.a" \
     -framework Foundation -framework Metal -lc++ -o "$tmp/test-primary"
 op=../../src/optics
+clang -O2 -Wall -Wextra -Werror -I"$op" -I../../include jit/test-snow-pacing.c "$tmp/liboptics.a" \
+    -framework Foundation -framework Metal -lc++ -o "$tmp/test-pacing"
+"$tmp/test-pacing"
 clang -O2 -Wall -Werror -I"$op" -I../../include optics/test-r500.c "$op/r300_state.c" \
     "$op/foundation/pm4.c" "$op/foundation/shader_decode.c" "$op/foundation/shader_eval.c" \
     "$op/foundation/shader_msl.c" -o "$tmp/test-r500"

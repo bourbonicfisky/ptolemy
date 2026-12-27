@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "../optics/pci-core.h"
+#include "snow-cursor.h"
 #include "xnu-image.h"
+#if defined(PT_XNU_PRIMARY) && defined(PT_X86_HVF)
+#include "x86-dbt.h"
+#endif
 #include <os/lock.h>
 #include <string.h>
 // Set while a hang is traced: every guest register read (xnu-run.c).
@@ -33,7 +37,10 @@ typedef struct {
 #ifdef PT_XNU_PROFILE
     uint32_t cursor_mode, cursor_addr, cursor_size;
 #endif
-    uint32_t scan_width, scan_height, scan_pitch;
+    uint32_t scan_width, scan_height, scan_pitch, scan_offset;
+    uint32_t cur_mode, cur_addr, cur_size, cur_pos, cur_hot;
+    bool cur_dirty, cur_has_opaque;
+    SnowCursorState cursor;
 #endif
     unsigned probes, registers, pixels, kicks, errors;
 } SnowGPU;
@@ -99,6 +106,43 @@ static inline void snow_gpu_ram_written(void *opaque, uint64_t pa, size_t len)
     if (g->ram_written) g->ram_written(g->ram_written_ctx,pa,len);
 }
 
+#if defined(PT_XNU_PRIMARY) && defined(PT_X86_HVF)
+static inline void snow_cursor_note_vram_cb(void *opaque, uint64_t off, uint64_t n)
+{
+    SnowGPU *g=opaque;
+    uint32_t base=__atomic_load_n(&g->mc[4],__ATOMIC_RELAXED)<<16;
+    uint32_t addr=__atomic_load_n(&g->cur_addr,__ATOMIC_RELAXED);
+    if (addr>=base && addr-base<=g->vram_bytes-16384) {
+        uint64_t cur=addr-base;
+        if (off<cur+16384 && off+n>cur) __atomic_store_n(&g->cur_dirty,true,__ATOMIC_RELEASE);
+    }
+}
+
+static inline void snow_direct_map(void *opaque, uint8_t *ptr, size_t n, int enable)
+{
+    SnowGPU *g=opaque;
+    if (!enable || !ptr || !n) {
+        x86_hvf_vram_map(NULL,0,0);
+        return;
+    }
+    uint64_t fb=(uint64_t)(__atomic_load_n(&g->pci[4],__ATOMIC_RELAXED)&~15u)+(enable==3 ? n : 0);
+    x86_hvf_vram_map(ptr,fb,n);
+}
+
+static inline int snow_vram_protect(void *opaque, uint64_t off, uint64_t n, unsigned prot)
+{
+    (void)opaque;
+    return x86_hvf_vram_protect(off,n,prot);
+}
+
+static inline void snow_vram_guard(void *opaque,
+                                   int (*fault)(void *, uint64_t, uint64_t, int, uint64_t, uint32_t),
+                                   void *device)
+{
+    x86_hvf_vram_guard(fault,device,fault ? snow_cursor_note_vram_cb : NULL,opaque);
+}
+#endif
+
 static inline bool snow_gpu_open_ex(SnowGPU *g, X86Memory *mem, X86Bus *bus, bool async_cp)
 {
     // System Profiler looks for a VGA-class primary display. Keep the
@@ -115,9 +159,15 @@ static inline bool snow_gpu_open_ex(SnowGPU *g, X86Memory *mem, X86Bus *bus, boo
         .bus=bus,.ram_size=mem->size>XNU_DESKTOP_RAM ? mem->size : mem->size<X86_VIDEO_BASE ? mem->size : X86_VIDEO_BASE,
         .irq_lock=OS_UNFAIR_LOCK_INIT,.async_cp=async_cp};
     if (!pt_optics_has_metal()) return false;
+#if defined(PT_XNU_PRIMARY) && defined(PT_X86_HVF)
+    const PtOpticsDirect direct={snow_direct_map,snow_vram_protect,snow_vram_guard};
+    g->card=pt_optics_new_direct(1,async_cp ? 1 : 0,mem->ram,g->ram_size,snow_page,g,
+                                 snow_gpu_irq,snow_gpu_ram_written,&direct);
+#else
     g->card=async_cp
         ? pt_optics_new_async(1,mem->ram,g->ram_size,snow_page,g,snow_gpu_irq,snow_gpu_ram_written)
         : pt_optics_new(1,mem->ram,g->ram_size,snow_page,g,snow_gpu_irq,snow_gpu_ram_written);
+#endif
     if (!g->card) return false;
     pt_optics_config(g->card,(uint8_t *)g->pci);
     // The shared PPC frontend resets aperture zero to big-endian lanes.
@@ -141,6 +191,11 @@ static inline bool snow_gpu_open_ex(SnowGPU *g, X86Memory *mem, X86Bus *bus, boo
     };
     for (unsigned i=0;i<sizeof initial/sizeof *initial;i++)
         if (pt_radeon_mmio(g->card,initial[i][0],(uint8_t *)&initial[i][1],4,1)) return false;
+    g->scan_width=w;
+    g->scan_height=y;
+    g->scan_pitch=w;
+    g->scan_offset=0x8000;
+    g->cursor.lock=OS_UNFAIR_LOCK_INIT;
 #endif
     return !pt_radeon_mmio(g->card,0x148,(uint8_t *)&g->mc[4],4,1);
 }
@@ -165,6 +220,100 @@ static inline bool snow_gpu_config(SnowGPU *g, unsigned a, unsigned n, uint64_t 
     } else *v=(g->pci[i]>>shift)&mask;
     return true;
 }
+
+#ifdef PT_XNU_PRIMARY
+static inline bool snow_surface(SnowGPU *g,uint32_t *width,uint32_t *height,uint32_t *stride,uint32_t *offset)
+{
+    uint32_t addr=0,pitch=0,format=0;
+    if (pt_radeon_mmio(g->card,0x6110,(uint8_t *)&addr,4,0) ||
+        pt_radeon_mmio(g->card,0x6120,(uint8_t *)&pitch,4,0) ||
+        pt_radeon_mmio(g->card,0x6104,(uint8_t *)&format,4,0)) return false;
+    uint32_t base=g->mc[4]<<16;
+    uint32_t w=0,h=0;
+    if (pt_radeon_mmio(g->card,0x6134,(uint8_t *)&w,4,0) ||
+        pt_radeon_mmio(g->card,0x6138,(uint8_t *)&h,4,0)) return false;
+    // A game can replace the boot panel with a smaller, padded surface.
+    // The scanout copy is tightly packed. Reject partially programmed modes.
+    if (!w || !h || w>4096 || h>4096 || (w&7) || (pitch&7) ||
+        pitch<w || pitch>0x7ff*8 || addr<base || (format&~0x300000u)!=2 ||
+        (uint64_t)w*h*4>X86_VIDEO_SIZE ||
+        (uint64_t)(addr-base)+(uint64_t)pitch*h*4>g->vram_bytes) return false;
+    *width=w;
+    *height=h;
+    *stride=pitch;
+    *offset=addr-base;
+    return true;
+}
+
+static inline void snow_cursor_publish_pos(SnowGPU *g)
+{
+    unsigned fmt=(g->cur_mode>>8)&3;
+    bool enabled=(g->cur_mode&1) && (fmt==2 || fmt==3);
+    bool premult=fmt==2;
+    int left=(int)((g->cur_pos>>16)&8191)-(int)((g->cur_hot>>16)&63);
+    int top=(int)(g->cur_pos&8191)-(int)(g->cur_hot&63);
+    bool shown=enabled && g->cur_has_opaque &&
+               left<(int)g->scan_width && top<(int)g->scan_height;
+    atomic_store_explicit(&g->cursor.pos,snow_cursor_pack(left,top,shown,premult),memory_order_release);
+    g->cursor_shown=shown;
+}
+
+static inline void snow_cursor_sync(SnowGPU *g)
+{
+    g->cur_dirty=false;
+    unsigned fmt=(g->cur_mode>>8)&3;
+    bool enabled=(g->cur_mode&1) && (fmt==2 || fmt==3);
+    uint32_t base=g->mc[4]<<16;
+    unsigned width=(g->cur_size>>16)+1, height=(g->cur_size&65535)+1;
+    uint8_t pixels[64*64*4];
+    bool valid=enabled && width<=64 && height<=64 &&
+               g->cur_addr>=base && g->cur_addr-base<=g->vram_bytes-16384 &&
+               !pt_radeon_vram(g->card,g->cur_addr-base,pixels,256*height,0);
+    bool opaque=false;
+    for (unsigned i=3;valid && !opaque && i<256*height;i+=4) opaque=pixels[i]!=0;
+    g->cur_has_opaque=opaque;
+    if (valid) {
+        os_unfair_lock_lock(&g->cursor.lock);
+        g->cursor.width=width;
+        g->cursor.height=height;
+        memcpy(g->cursor.pixels,pixels,256*height);
+        if (height<64) memset(g->cursor.pixels+256*height,0,256*(64-height));
+        g->cursor.gen++;
+        os_unfair_lock_unlock(&g->cursor.lock);
+    }
+    snow_cursor_publish_pos(g);
+}
+
+static inline void snow_cursor_note_vram(SnowGPU *g, uint64_t off, uint64_t n)
+{
+    uint32_t base=g->mc[4]<<16;
+    if (g->cur_addr>=base && g->cur_addr-base<=g->vram_bytes-16384) {
+        uint64_t cur=g->cur_addr-base;
+        if (off<cur+16384 && off+n>cur) g->cur_dirty=true;
+    }
+}
+
+static inline bool snow_sync_crtc(SnowGPU *g)
+{
+    uint32_t w,h,pitch,offset;
+    if (!snow_surface(g,&w,&h,&pitch,&offset)) return false;
+    if (g->scan_width!=w || g->scan_height!=h || g->scan_pitch!=pitch) {
+        uint32_t horizontal=(w/8-1)<<16,vertical=(h-1)<<16,stride=pitch/8;
+        if (pt_radeon_mmio(g->card,0x200,(uint8_t *)&horizontal,4,1) ||
+            pt_radeon_mmio(g->card,0x208,(uint8_t *)&vertical,4,1) ||
+            pt_radeon_mmio(g->card,0x22c,(uint8_t *)&stride,4,1)) return false;
+        g->scan_width=w;
+        g->scan_height=h;
+        g->scan_pitch=pitch;
+        snow_cursor_publish_pos(g);
+    }
+    if (g->scan_offset!=offset) {
+        if (pt_radeon_mmio(g->card,0x224,(uint8_t *)&offset,4,1)) return false;
+        g->scan_offset=offset;
+    }
+    return true;
+}
+#endif
 
 static inline bool snow_gpu_access(SnowGPU *g, uint64_t pa, unsigned n, uint64_t *v, bool store)
 {
@@ -227,8 +376,13 @@ static inline bool snow_gpu_access(SnowGPU *g, uint64_t pa, unsigned n, uint64_t
                 uint32_t tmp=*reg;
                 memcpy((uint8_t *)&tmp+(a&3),v,n);
                 __atomic_store_n(reg,tmp,__ATOMIC_RELEASE);
-                if (reg==g->mc+4 || reg==g->mc+5)
-                    return !pt_radeon_mmio(g->card,reg==g->mc+4 ? 0x148 : 0x14c,(uint8_t *)&tmp,4,1);
+                if (reg==g->mc+4 || reg==g->mc+5) {
+                    if (pt_radeon_mmio(g->card,reg==g->mc+4 ? 0x148 : 0x14c,(uint8_t *)&tmp,4,1)) return false;
+#ifdef PT_XNU_PRIMARY
+                    if (reg==g->mc+4) { snow_sync_crtc(g); g->cur_dirty=true; }
+#endif
+                    return true;
+                }
             }
             return true;
         }
@@ -237,6 +391,34 @@ static inline bool snow_gpu_access(SnowGPU *g, uint64_t pa, unsigned n, uint64_t
         if (pt_radeon_mmio(g->card,a,(uint8_t *)v,n,store)) return false;
         if (xnu_gpu_read_probe && !store) xnu_gpu_read_probe(a,n==4 ? *v : 0);
 #ifdef PT_XNU_PRIMARY
+        if (store && n==4) {
+            switch (a) {
+            case 0x6104: case 0x6110: case 0x6120: case 0x6134: case 0x6138:
+                snow_sync_crtc(g);
+                break;
+            case 0x6400:
+                g->cur_mode=(uint32_t)*v;
+                if (g->cur_mode&1) snow_cursor_sync(g);
+                else { g->cur_dirty=true; snow_cursor_publish_pos(g); }
+                break;
+            case 0x6408:
+                g->cur_addr=(uint32_t)*v;
+                g->cur_dirty=true;
+                break;
+            case 0x6410:
+                g->cur_size=(uint32_t)*v;
+                g->cur_dirty=true;
+                break;
+            case 0x6414:
+                g->cur_pos=(uint32_t)*v;
+                snow_cursor_publish_pos(g);
+                break;
+            case 0x6418:
+                g->cur_hot=(uint32_t)*v;
+                snow_cursor_publish_pos(g);
+                break;
+            }
+        }
         if (!store && g->blank) {
             if (a==0x7edc) *v|=16;
             if (a==0x6534 || a==0x44) *v|=1;
@@ -251,7 +433,11 @@ static inline bool snow_gpu_access(SnowGPU *g, uint64_t pa, unsigned n, uint64_t
     }
     if (fb && fb<0xf8000000 && pa-fb<2*g->vram_bytes) {
         g->pixels++;
-        return !pt_radeon_vram(g->card,pa-fb,(uint8_t *)v,n,store);
+        if (pt_radeon_vram(g->card,pa-fb,(uint8_t *)v,n,store)) return false;
+#ifdef PT_XNU_PRIMARY
+        if (store) snow_cursor_note_vram(g,pa-fb,n);
+#endif
+        return true;
     }
     return false;
 }
@@ -331,45 +517,11 @@ static inline bool snow_refresh_ready(SnowGPU *g)
     return true;
 }
 
-static inline bool snow_surface(SnowGPU *g,uint32_t *width,uint32_t *height,uint32_t *stride,uint32_t *offset)
-{
-    uint32_t addr=0,pitch=0,format=0;
-    if (pt_radeon_mmio(g->card,0x6110,(uint8_t *)&addr,4,0) ||
-        pt_radeon_mmio(g->card,0x6120,(uint8_t *)&pitch,4,0) ||
-        pt_radeon_mmio(g->card,0x6104,(uint8_t *)&format,4,0)) return false;
-    uint32_t base=g->mc[4]<<16;
-    uint32_t w=0,h=0;
-    if (pt_radeon_mmio(g->card,0x6134,(uint8_t *)&w,4,0) ||
-        pt_radeon_mmio(g->card,0x6138,(uint8_t *)&h,4,0)) return false;
-    // A game can replace the boot panel with a smaller, padded surface.
-    // The scanout copy is tightly packed. Reject partially programmed modes.
-    if (!w || !h || w>4096 || h>4096 || (w&7) || (pitch&7) ||
-        pitch<w || pitch>0x7ff*8 || addr<base || (format&~0x300000u)!=2 ||
-        (uint64_t)w*h*4>X86_VIDEO_SIZE ||
-        (uint64_t)(addr-base)+(uint64_t)pitch*h*4>g->vram_bytes) return false;
-    *width=w;
-    *height=h;
-    *stride=pitch;
-    *offset=addr-base;
-    return true;
-}
-
 static inline bool snow_scan(SnowGPU *g,uint8_t *frame)
 {
-    uint32_t w,h,pitch,offset;
-    if (!snow_surface(g,&w,&h,&pitch,&offset)) return false;
-    if (g->scan_width!=w || g->scan_height!=h || g->scan_pitch!=pitch) {
-        uint32_t horizontal=(w/8-1)<<16,vertical=(h-1)<<16,stride=pitch/8;
-        if (pt_radeon_mmio(g->card,0x200,(uint8_t *)&horizontal,4,1) ||
-            pt_radeon_mmio(g->card,0x208,(uint8_t *)&vertical,4,1) ||
-            pt_radeon_mmio(g->card,0x22c,(uint8_t *)&stride,4,1)) return false;
-    }
-    if (pt_radeon_mmio(g->card,0x224,(uint8_t *)&offset,4,1)) return false;
+    if (!snow_sync_crtc(g)) return false;
     if (g->async_cp) pt_optics_drain_at(g->card,g->guest_ns);
-    if (!pt_optics_scan(g->card,frame,w,h)) return false;
-    g->scan_width=w;
-    g->scan_height=h;
-    g->scan_pitch=pitch;
+    if (!pt_optics_scan(g->card,frame,g->scan_width,g->scan_height)) return false;
     snow_cursor(g,frame,g->mc[4]<<16);
     return true;
 }

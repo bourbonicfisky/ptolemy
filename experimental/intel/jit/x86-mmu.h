@@ -114,4 +114,5 @@ bool x86_peek(X86Memory *, uint64_t linear, void *out, unsigned bytes, bool user
 
 #ifdef PT_XNU_PRIMARY
 X86Walk x86_video_walk(X86Memory *,uint64_t,X86Access,bool);
+X86Walk x86_video_walk_traced(X86Memory *,uint64_t,X86Access,bool,X86Path *);
 #endif

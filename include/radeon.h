@@ -40,6 +40,9 @@ typedef struct {
     /* Optional synchronous PCIe aperture. Return 0 outside, -1 on fault,
      * 1 for a mapped 4 KiB page in ram. Called under the frontend lock. */
     int (*pcie_page)(void *, const uint8_t *vram, size_t bytes, uint64_t gpu, int write, uint64_t *offset);
+    /* A presenter that redraws the hardware cursor independently can reuse
+     * the previous immutable 32-bit CPU frame when every pixel matches. */
+    int reuse_static_scanout;
 } PtRadeonConfig;
 typedef struct {
     void *metal_buffer;
@@ -59,8 +62,8 @@ void pt_radeon_config(PtRadeon *, const uint8_t pci[256], const PtAgp *);
 int pt_radeon_mmio(PtRadeon *, uint32_t offset, uint8_t *, unsigned, int write);
 int pt_radeon_vram(PtRadeon *, uint32_t offset, uint8_t *, unsigned, int write);
 int pt_radeon_port(PtRadeon *, unsigned port, uint8_t *, unsigned, int write);
-/* Returns when the next call is due, guest time: in a millisecond while the CP has work or waits, or a frame is to be
- * published; otherwise at the next 60 Hz event (vertical blank, scanout publication). */
+/* Next service deadline in guest time. Check pending work in 1 ms. Otherwise
+ * poll scanout up to four times per 60 Hz refresh, including vertical blank. */
 uint64_t pt_radeon_service(PtRadeon *, uint64_t guest_ns);
 /* CPU owner: one line of executed/refused work, fences, frames and failures (at exit). */
 void pt_radeon_stats(PtRadeon *, FILE *);

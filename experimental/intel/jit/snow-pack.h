@@ -11,10 +11,10 @@
 
 // Snapshot selections in a private, unlinked file. Keep a bounded buffer
 // while packing, then lend a read-only mapping to the bulk bridge.
-typedef struct { int fd; uint64_t length,limit; uint8_t buffer[SB_CHUNK]; } SnowPack;
+typedef struct { int fd; uint64_t length,limit; __unsafe_unretained NSProgress *operation; uint8_t buffer[SB_CHUNK]; } SnowPack;
 static BOOL packWrite(SnowPack *out,const void *src,size_t n)
 {
-    if (n>out->limit-out->length) return NO;
+    if (out->operation.cancelled || n>out->limit-out->length) return NO;
     while (n) {
         ssize_t part=write(out->fd,src,n);
         if (part<0 && errno==EINTR) continue;
@@ -68,6 +68,7 @@ static BOOL packNode(SnowPack *out,int parent,const char *path,NSString *leaf,
             DIR *dir=fdopendir(fd);
             if (dir) {
                 for (;;) {
+                    if (out->operation.cancelled) break;
                     errno=0;
                     struct dirent *entry=readdir(dir);
                     if (!entry) { ok=!errno && packEnd(out); break; }
@@ -125,11 +126,11 @@ static BOOL packSelections(SnowPack *out,NSArray<NSURL *> *urls)
     if (urls.count>1 && !packEnd(out)) return NO;
     return YES;
 }
-static NSData *packDrop(NSArray<NSURL *> *urls,uint64_t limit)
+static NSData *packDropOperation(NSArray<NSURL *> *urls,uint64_t limit,NSProgress *operation)
 {
     FILE *file=tmpfile();
     if (!file) return nil;
-    SnowPack out={.fd=fileno(file),.limit=MIN(limit,SB_TREE_MAX)};
+    SnowPack out={.fd=fileno(file),.operation=operation,.limit=MIN(limit,SB_TREE_MAX)};
     void *bytes=MAP_FAILED;
     if (fcntl(out.fd,F_SETFD,FD_CLOEXEC)==0 && packSelections(&out,urls))
         bytes=mmap(NULL,out.length,PROT_READ,MAP_PRIVATE,out.fd,0);
@@ -138,4 +139,9 @@ static NSData *packDrop(NSArray<NSURL *> *urls,uint64_t limit)
     return [[NSData alloc] initWithBytesNoCopy:bytes length:out.length deallocator:^(void *p,NSUInteger n) {
         munmap(p,n);
     }];
+}
+
+static inline NSData *packDrop(NSArray<NSURL *> *urls,uint64_t limit)
+{
+    return packDropOperation(urls,limit,nil);
 }

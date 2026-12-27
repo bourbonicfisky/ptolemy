@@ -56,3 +56,11 @@ unsigned x86_dbt_run(X86DBT *, X86Memory *, X86System *, unsigned budget,
 // Both paths respect the same event and privilege checks.
 unsigned x86_dbt_dispatch(X86DBT *,X86Memory *,X86System *,unsigned budget,
                           const uint8_t watch[65536]);
+
+#ifdef PT_X86_HVF
+// Guarded direct VRAM stage-2 mapping for Optics fast CPU view.
+void x86_hvf_vram_map(uint8_t *host, uint64_t ipa, size_t size);
+int x86_hvf_vram_protect(uint64_t off, uint64_t n, unsigned prot);
+void x86_hvf_vram_guard(int (*fault)(void *, uint64_t, uint64_t, int, uint64_t, uint32_t), void *device,
+                        void (*note_write)(void *, uint64_t, uint64_t), void *note_ctx);
+#endif

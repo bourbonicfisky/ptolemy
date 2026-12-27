@@ -3758,6 +3758,44 @@ static void hvf_user64_paths(void)
         assert(*(int32_t *)(hram+0x123e4)==4);
         assert(!memcmp(hram+0x123d0,hram+0x123f0,10));
     }
+    // Test 7: 64-bit HVF 32-bit variable shifts with zero count must preserve upper 32 bits
+    // and memory INC/DEC with live CF must not leave stale e->nzcv=3.
+    {
+        const uint8_t code[]={
+            0xd3,0xe0,                         // shl eax,cl  (flags dead -> !preserve; cl&31==0 must preserve RAX[63:32])
+            0xd3,0xea,                         // shr edx,cl
+            0xd3,0xfe,                         // sar esi,cl
+            0xd3,0xc7,                         // rol edi,cl
+            0xd3,0xcf,                         // ror edi,cl
+            0x48,0x83,0xc3,0x00,               // add rbx,0   (kills flags of preceding shifts)
+            0xff,0x03,                         // inc dword [rbx] (inc_keep_cf, followed by dec/je)
+            0xff,0x4b,0x04,                    // dec dword [rbx+4]
+            0x74,0x01,                         // je +1 (jumps past 0xcc to 0x90; b->count=9)
+            0xcc,
+            0x90,
+            0xcc
+        };
+        memcpy(hram+0x10000,code,sizeof code);
+        uint32_t m0=0xffffffffu, m1=1u;
+        memcpy(hram+0x12000,&m0,4);
+        memcpy(hram+0x12004,&m1,4);
+        uint64_t before_steps=0, after_steps=0;
+        assert(x86_dbt_hvf_stats(hjit,&before_steps,NULL,NULL,NULL,NULL));
+        uint32_t counts[3]={0u, 32u, 3u};
+        for (unsigned ci=0;ci<3;ci++) {
+            X86System s7=base;
+            s7.frame.gpr[0]=UINT64_C(0xdeadbeef12345678);
+            s7.frame.gpr[1]=counts[ci];
+            s7.frame.gpr[2]=UINT64_C(0xcafebabe87654321);
+            s7.frame.gpr[6]=UINT64_C(0xfeedface80000001);
+            s7.frame.gpr[7]=UINT64_C(0x0123456789abcdef);
+            s7.frame.rflags|=1u; // CF=1
+            x86_dbt_flush(hjit);
+            hvf_compare(hjit,&hm,&rm,s7,9,false);
+        }
+        assert(x86_dbt_hvf_stats(hjit,&after_steps,NULL,NULL,NULL,NULL));
+        assert(after_steps>=before_steps+27);
+    }
 
     uint64_t hsteps=0, hentries=0, hfilled=0, hexits=0, hflushes=0;
     assert(x86_dbt_hvf_stats(hjit,&hsteps,&hentries,&hfilled,&hexits,&hflushes));

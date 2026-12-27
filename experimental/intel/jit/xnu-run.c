@@ -1012,7 +1012,7 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
         }
     }
 #endif
-#if defined(PT_XNU_WINDOW) && defined(PT_XNU_PRIMARY)
+#if defined(PT_XNU_WINDOW) && defined(PT_XNU_PRIMARY) && !defined(PT_XNU_OPTICS)
     uint64_t next_present=0, last_panel_ticks=0;
 #endif
     unsigned colorful=0;
@@ -1058,7 +1058,13 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
         }
 #ifdef PT_XNU_WINDOW
         snow_pause_point(s->smp);
-#ifdef PT_XNU_PRIMARY
+#if defined(PT_XNU_PRIMARY) && defined(PT_XNU_OPTICS)
+        // Zero-copy Metal CAMetalLayer presenter reads published GPU textures
+        // on host VSync without draining the CP or stalling the vCPU thread.
+        if (board && (!(i & 0xfffff) || input_due)) {
+            if (pt_xnu_window_closed()) return 5;
+        }
+#elif defined(PT_XNU_PRIMARY)
         // Poll on a 1 ms guest interval even when CPU 0 is mostly idle.
         if (board && (!(i & 0xfffff) || s->ticks-last_panel_ticks>=2000000ull)) {
             last_panel_ticks=s->ticks;
@@ -1087,21 +1093,14 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
             // Allow the login agent to report itself before offering installation.
             static int tools_auto=-1;
             static uint64_t tools_since;
-            static bool tools_online;
             if (tools_auto<0) tools_auto=getenv("PT_SNOW_TOOLS") && getenv("PT_SNOW_TOOLS_AUTO");
-            if (!tools_online && sb_status()) {
-                tools_online=true;
-                if (sb_updated()) {
-                    atomic_store(&xnu_tools_pending,false);
-                    tools_auto=0;
-                    puts("Sharing helper online");
-                } else {
-                    puts("Sharing helper outdated; will upgrade from PTTOOLS");
-                }
-            } else if (tools_online && tools_auto>0 && sb_updated()) {
+            // Never borrow the keyboard to replace a working login agent.
+            // The viewer offers manual upgrades for older helpers. Even a
+            // current helper's initial probe has no version information.
+            if (tools_auto>0 && sb_status()) {
                 atomic_store(&xnu_tools_pending,false);
                 tools_auto=0;
-                puts("Sharing helper upgraded");
+                puts("Sharing helper online");
             }
             if (tools_auto>0) {
                 if (!pt_xnu_desktop()) {
@@ -1112,7 +1111,7 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
                     atomic_store(&xnu_tools_pending,true);
                 } else if (s->ticks-tools_since>=UINT64_C(12000000000)) {
                     tools_auto=0;
-                    printf("Sharing helper absent: installing from PTTOOLS %s\n",
+                    printf("Sharing helper not ready: installing from PTTOOLS %s\n",
                            snow_type_start(&xnu_type,SNOW_TOOLS_SCRIPT) ? "started" : "skipped");
                     atomic_store(&xnu_tools_pending,false);
                 }
@@ -2309,6 +2308,9 @@ int main(int argc, char **argv)
 #endif
 #ifdef PT_XNU_WINDOW
         pt_xnu_input(machine.hid);
+#if defined(PT_XNU_PRIMARY) && defined(PT_XNU_OPTICS)
+        if (valid && machine.gpu.card) pt_xnu_attach_gpu(machine.gpu.card,&machine.gpu.cursor);
+#endif
 #endif
         if (valid) {
             puts(overlay ? "Read-only SATA base with persistent changes." :
@@ -2487,8 +2489,14 @@ int main(int argc, char **argv)
     }
 #ifdef PT_XNU_WINDOW
     pt_xnu_input(NULL);
+#if defined(PT_XNU_PRIMARY) && defined(PT_XNU_OPTICS)
+    pt_xnu_detach_gpu();
+#endif
     if (valid && disk && status != 5) {
-#ifdef PT_XNU_PRIMARY
+#if defined(PT_XNU_PRIMARY) && defined(PT_XNU_OPTICS)
+        if (desktop)
+            pt_xnu_present(mem.ram+X86_VIDEO_BASE,UINT64_MAX,machine.gpu.scan_width,machine.gpu.scan_height);
+#elif defined(PT_XNU_PRIMARY)
         pt_xnu_present(mem.ram+X86_VIDEO_BASE,UINT64_MAX,machine.gpu.scan_width,machine.gpu.scan_height);
 #else
         pt_xnu_present(mem.ram+X86_VIDEO_BASE,UINT64_MAX,XNU_FB_WIDTH,XNU_FB_HEIGHT);

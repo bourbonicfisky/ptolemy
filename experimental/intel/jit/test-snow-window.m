@@ -11,6 +11,7 @@ static bool paused;
 const PtPanelMode *xnu_panel;
 bool xnu_select_panel(const char *mode) { (void)mode; return false; }
 int pt_xnu_run(int argc,char **argv) { (void)argc; (void)argv; abort(); }
+unsigned pt_xnu_cpu_speed(unsigned percent) { return percent; }
 void pt_xnu_pause(bool pause) { paused=pause; }
 static bool resets;
 void pt_xnu_reset(void) { resets=true; }
@@ -50,7 +51,7 @@ static void replyClipboard(unsigned kind,const char *text)
         uint32_t words[2]={0};
         memcpy(words,text,strlen(text));
         assert(sb_call((SBRegs){SB_MAGIC+SB_SIZE,job.b,(unsigned)strlen(text),0}).a);
-        assert(sb_call((SBRegs){SB_MAGIC+SB_WRITE,job.b,words[0],words[1]}).a);
+        if (*text) assert(sb_call((SBRegs){SB_MAGIC+SB_WRITE,job.b,words[0],words[1]}).a);
     } else {
         SBRegs bytes=sb_call((SBRegs){SB_MAGIC+SB_READ,job.b,0,0});
         uint32_t words[]={bytes.c,bytes.d};
@@ -60,9 +61,13 @@ static void replyClipboard(unsigned kind,const char *text)
 }
 static void finishClipboard(GuestView *v)
 {
-    for (int i=0;i<100 && v.transferActive && !pollClipboard().d;i++)
+    // transferActive intentionally excludes background sync and control
+    // requests. Wait for their timers too, stopping at a queued follow-up.
+    for (int i=0;i<100;i++) {
+        if (![[v valueForKey:@"sharingBusy"] boolValue] || pollClipboard().d) return;
         [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
-    assert(!v.transferActive || pollClipboard().d);
+    }
+    assert(0 && "viewer never consumed the bridge reply");
 }
 static void checkClipboard(void)
 {
@@ -125,9 +130,125 @@ static void checkClipboard(void)
     assert([pb setString:@"newer" forType:NSPasteboardTypeString]);
     [v syncClipboard:NO];
     assert(!v.transferActive && [[pb stringForType:NSPasteboardTypeString] isEqual:@"newer"]);
+    // A fast switch away queues the read before the helper finishes the send.
+    [v syncClipboard:YES];
+    SBRegs first=pollClipboard();
+    [v syncClipboard:YES];
+    assert(first.d==SB_SEND && first.b==pollClipboard().b);
+    [v syncClipboard:NO];
+    replyClipboard(SB_SEND,"newer");
+    finishClipboard(v);
+    replyClipboard(SB_GET,"fresh");
+    finishClipboard(v);
+    assert([[pb stringForType:NSPasteboardTypeString] isEqual:@"fresh"]);
+    [v syncClipboard:YES];
+    assert(!pollClipboard().d);
+
+    // Copy while the window stays key, then paste before the guest polls.
+    PtHid devices[3];
+    for (unsigned i=0;i<3;i++) pt_hid_init(devices+i,i);
+    pt_xnu_input(devices);
+    PtHid *kb=devices+PT_HID_KEYBOARD;
+    NSEvent *paste=[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:0 context:nil
+        characters:@"v" charactersIgnoringModifiers:@"v" isARepeat:NO keyCode:0x09];
+    [pb clearContents];
+    assert([pb setString:@"café" forType:NSPasteboardTypeString]);
+    [v flagsChanged:modifier(0x37,NSEventModifierFlagCommand)];
+    [v keyDown:paste];
+    [v keyUp:paste];
+    [v flagsChanged:modifier(0x37,0)];
+    assert(kb->count==2 && !kb->down[0x19]);
+    replyClipboard(SB_SEND,"café");
+    finishClipboard(v);
+    assert(kb->count==6 && kb->events[3].keys[0]==8 && kb->events[3].keys[2]==0x19);
+    assert(!kb->down[227] && !kb->down[0x19]);
+    // Neither a focus switch nor a newer copy can deliver a late shortcut.
+    [pb clearContents];
+    assert([pb setString:@"next" forType:NSPasteboardTypeString]);
+    [v keyDown:paste];
+    [v syncClipboard:NO];
+    replyClipboard(SB_SEND,"next");
+    finishClipboard(v);
+    replyClipboard(SB_GET,"next");
+    finishClipboard(v);
+    assert(kb->count==6);
+    [pb clearContents];
+    assert([pb setString:@"old" forType:NSPasteboardTypeString]);
+    [v syncClipboard:YES];
+    [v keyDown:paste];
+    [pb clearContents];
+    assert([pb setString:@"latest" forType:NSPasteboardTypeString]);
+    replyClipboard(SB_SEND,"old");
+    finishClipboard(v);
+    assert(kb->count==6 && [[pb stringForType:NSPasteboardTypeString] isEqual:@"latest"]);
+    [v syncClipboard:YES];
+    replyClipboard(SB_SEND,"latest");
+    finishClipboard(v);
+    assert(!pollClipboard().d && !v.transferActive);
+    // A held Command key stays pressed, and a second paste uses the guest
+    // clipboard immediately without resending unchanged Mac text.
+    [pb clearContents];
+    assert([pb setString:@"held" forType:NSPasteboardTypeString]);
+    [v flagsChanged:modifier(0x37,NSEventModifierFlagCommand)];
+    [v keyDown:paste];
+    [v keyUp:paste];
+    replyClipboard(SB_SEND,"held");
+    finishClipboard(v);
+    assert(kb->count==9 && kb->down[227] && !kb->down[0x19]);
+    [v keyDown:paste];
+    assert(!pollClipboard().d && kb->down[0x19]);
+    [v keyUp:paste];
+    [v flagsChanged:modifier(0x37,0)];
+    assert(!kb->down[227] && !kb->down[0x19]);
+    [pb clearContents];
+    assert([pb setData:file forType:format]);
+    [v syncClipboard:YES];
+    replyClipboard(SB_GET,"");
+    finishClipboard(v);
+    [v syncClipboard:NO];
+    replyClipboard(SB_GET,"copied");
+    finishClipboard(v);
+    assert([[pb stringForType:NSPasteboardTypeString] isEqual:@"copied"]);
+    pt_xnu_input(NULL);
+    for (unsigned i=0;i<3;i++) pt_hid_destroy(devices+i);
+    puts("PASS fast focus changes, coalesced entry, immediate Unicode paste and stale shortcut cancellation");
     [pb releaseGlobally];
     puts("PASS non-text clipboard survives an unchanged guest and accepts a fresh guest copy");
     puts("PASS private clipboard round trip, superseded reads, queued focus and disabling sync");
+}
+static void checkTransfers(GuestView *v)
+{
+    NSURL *file=[NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString]];
+    assert([@"one" writeToURL:file atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
+    NSURL *image=[file URLByAppendingPathExtension:@"DMG"];
+    v.insertImage=^(NSString *path){ (void)path; abort(); };
+    assert(([v isDiskDrop:@[image]] && ![v isDiskDrop:@[file]] && ![v isDiskDrop:@[file,image]]));
+    // Cancel during packing and enqueue again before the cancelled worker returns.
+    assert([v sendFileURLs:@[file]]);
+    [v cancelTransfers:nil];
+    assert(!v.transferActive && [v sendFileURLs:@[file]] && [v sendFileURLs:@[file]]);
+    finishClipboard(v);
+    SBRegs first=pollClipboard();
+    assert(first.d==SB_TREE && v.transferActive);
+    for (unsigned pos=0;pos<first.c;pos+=8)
+        assert(sb_call((SBRegs){SB_MAGIC+SB_READ,first.b,0,0}).a);
+    assert(sb_call((SBRegs){SB_MAGIC+SB_DONE,first.b,0,0}).a);
+    finishClipboard(v);
+    SBRegs second=pollClipboard();
+    assert(second.d==SB_TREE && second.b!=first.b && v.transferActive);
+    assert([v sendFileURLs:@[file]]);
+    [v cancelTransfers:nil];
+    assert(!v.transferActive && !pollClipboard().d);
+    assert(!sb_call((SBRegs){SB_MAGIC+SB_DONE,second.b,0,0}).a);
+    assert([v sendPayload:nil kind:SB_SHUTDOWN]);
+    SBRegs shutdown=pollClipboard();
+    assert(shutdown.d==SB_SHUTDOWN);
+    assert(sb_call((SBRegs){SB_MAGIC+SB_DONE,shutdown.b,0,0}).a);
+    finishClipboard(v);
+    assert(!pollClipboard().d);
+    assert([NSFileManager.defaultManager removeItemAtURL:file error:NULL]);
+    puts("PASS disk image recognition, queued drops, cancellation during packing and sending, subsequent shutdown");
 }
 int main(void)
 {
@@ -138,6 +259,11 @@ int main(void)
         ConsoleDelegate *controller=[ConsoleDelegate new];
         view=[[GuestView alloc] initWithFrame:NSMakeRect(0,0,900,700)];
         view.image=[[NSImage alloc] initWithSize:NSMakeSize(800,600)];
+        checkTransfers(view);
+        NSApplicationPresentationOptions options=[controller window:[NSWindow new]
+            willUseFullScreenPresentationOptions:NSApplicationPresentationFullScreen|NSApplicationPresentationAutoHideMenuBar];
+        assert((options & NSApplicationPresentationHideMenuBar) && (options & NSApplicationPresentationHideDock) &&
+               !(options & NSApplicationPresentationAutoHideMenuBar));
         [controller installWindowMenu];
         NSMenu *machine=[NSApp.mainMenu itemWithTitle:@"Machine"].submenu;
         NSMenu *display=[NSApp.mainMenu itemWithTitle:@"View"].submenu;

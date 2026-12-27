@@ -3922,7 +3922,7 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
             if (i->dst!=prev_tlb_base) { e->tlb_live=prev_tlb; e->tlb_base=prev_tlb_base; }
             return;
         }
-        if (i->variable && (w==8 || e->hvf) && k>=SHL && k<=ROR) {
+        if (i->variable && (w==8 || (e->hvf && !e->hvf_wide)) && k>=SHL && k<=ROR) {
             uint32_t sf=w==8 ? 0x80000000u : 0;
             unsigned cnt=22u; // ECX/RCX in w22/x22; ARM64 LSLV/LSRV/ASRV/RORV masks count automatically
             if (k==ROL) {
@@ -4437,8 +4437,6 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
                             else if (imm<4096u) word(e,sf | (is_add ? 0x3100003fu : 0x7100003fu) | ((uint32_t)imm<<10));
                             else word(e,sf | (is_add ? 0x2b02003fu : 0x6b02003fu));
                             e->nzcv=(k==INC || k==DEC) ? 3 : is_add ? 2 : 1;
-                        } else if (inc_keep_cf) {
-                            e->nzcv=3;
                         }
                         emit_lazy_res_op(e,3,cls,wc);
                     }
@@ -7997,19 +7995,19 @@ static unsigned run_string(X86DBT *c,const Block *b, StringEntry entry, X86Memor
                         if (vw.status==X86_MAPPED) {
                             if ((fl&BF_COPY) && !src) src=x86_block_ram(m,s,src_va,rep,false);
                             if (!(fl&BF_COPY) || src) {
-                                uint8_t fill[16];
+                                uint8_t fill[4096];
                                 if (!(fl&BF_COPY)) {
                                     uint64_t v=g[0];
-                                    for (unsigned o=0;o<16;o+=rep) memcpy(fill+o,&v,rep);
+                                    unsigned max_b=n*rep;
+                                    if (max_b>sizeof fill) max_b=sizeof fill;
+                                    for (unsigned o=0;o<max_b;o+=rep) memcpy(fill+o,&v,rep);
                                 }
-                                unsigned per=16u/rep, done_e=0;
+                                unsigned per=(unsigned)(sizeof fill)/rep, done_e=0;
                                 while (done_e<n) {
                                     unsigned step=n-done_e;
                                     if (step>per) step=per;
                                     unsigned cb=step*rep;
-                                    uint8_t chunk[16];
-                                    if (fl&BF_COPY) memcpy(chunk,src+done_e*rep,cb);
-                                    else memcpy(chunk,fill,cb);
+                                    uint8_t *chunk=(fl&BF_COPY) ? (uint8_t *)(src+done_e*rep) : fill;
                                     if (!dbt_bus_video(s,vw.physical+done_e*rep,chunk,cb,true)) break;
                                     done_e+=step;
                                 }
@@ -10340,6 +10338,13 @@ static unsigned run_blocks_hvf(X86DBT *c, X86Memory *mem, X86System *s, unsigned
             uint64_t syn=h->exit->exception.syndrome;
             uint32_t ec=(uint32_t)(syn>>26);
             uint32_t imm=(uint32_t)(syn&0xffffu);
+#ifdef PT_XNU_PRIMARY
+            if (ec==0x24u) {
+                uint64_t ipa=h->exit->exception.physical_address;
+                bool wnr=((syn>>6)&1u)!=0;
+                if (hvf_vram_handle_fault(ipa,wnr)) continue;
+            }
+#endif
             if (ec==0x3cu && imm==0u) {
                 *s=*hsys;
                 if (!wide) s->frame.rip=(uint32_t)s->frame.rip;
@@ -10536,6 +10541,30 @@ static unsigned run_blocks_hvf(X86DBT *c, X86Memory *mem, X86System *s, unsigned
                     }
 #ifdef PT_XNU_PRIMARY
                     else if (dw.status==X86_FALLBACK && s->bus && s->bus->video) {
+                        X86Path vpath;
+                        X86Walk vwd;
+                        for (unsigned tries=0;;tries++) {
+                            vwd=x86_video_walk_traced(mem,gva,wnr ? X86_WRITE : X86_READ,true,&vpath);
+                            if (vwd.status!=X86_MAPPED || tries==7 || !hvf_smp_track_path(c,h,si,&vpath)) break;
+                        }
+                        if (vwd.status==X86_MAPPED && hvf_vram_contains(vwd.physical)) {
+                            bool pt_conflict=mark_pt_path(c,&vpath);
+                            bool map_rw=wnr ? true : (vwd.writable && vwd.dirty);
+                            unsigned prev_asid=sl->asid;
+                            if (pt_conflict || h->pt_dirty) hvf_flush_all_pt_now(h);
+                            int mres=hvf_map_page(h,sl,gva,vwd.physical,map_rw);
+                            if (mres==2 || sl->asid!=prev_asid) {
+                                ttbr=hvf_eng_ipa(h,hvf_slot_l0(h,si)) | ((uint64_t)sl->asid<<48);
+                                hv_vcpu_set_sys_reg(h->vcpu,HV_SYS_REG_TTBR0_EL1,ttbr);
+                                h->last_ttbr=ttbr;
+                            } else if (mres==1) {
+                                hvf_tlbi_va(h,sl->asid,gva,wide);
+                            }
+                            h->stats_faults_filled++;
+                            hv_vcpu_set_reg(h->vcpu,HV_REG_PC,elr);
+                            hv_vcpu_set_reg(h->vcpu,HV_REG_CPSR,spsr);
+                            continue;
+                        }
                         uint64_t cva=HVF_ENG_VA+HVF_O_CODE;
                         if (elr>=cva && elr<cva+(uint64_t)h->code_used*4u) {
                             uint32_t insn=h->code[(elr-cva)>>2];

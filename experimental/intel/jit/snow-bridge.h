@@ -19,6 +19,10 @@ enum { SB_PATH_MAX=4096, SB_TEXT_MAX=1024*1024, SB_MAX=0x7fffffff, SB_CHUNK=6553
 typedef struct { uint32_t a,b,c,d; } SBRegs;
 typedef bool (*SBMove)(void *,uint64_t,uint8_t *,unsigned,bool);
 SBRegs sb_bulk(SBRegs,SBMove,void *);
+// New hosts accept the 10.6 patch level in POLL.c alongside the sleep flag.
+// Zero is a legacy helper, 1..9 mean 10.6.0..8, 255 is unrecognized.
+#define SB_VERSION_TAG 0x50540000u
+unsigned sb_system(void);
 bool sb_updated(void);
 unsigned sb_modes(void);
 // Borrow only an immutable tree. Its owner must retain it until finish or cancel.

@@ -10,6 +10,9 @@
 #include "xnu-pointer.h"
 #ifdef PT_XNU_PRIMARY
 #include "snow-upscale.h"
+#ifdef PT_XNU_OPTICS
+#include "snow-metal-presenter.h"
+#endif
 #endif
 #include "../../../include/pointer_math.h"
 #ifdef PT_XNU_PRIMARY
@@ -45,18 +48,48 @@ static void release_input(void)
 
 static BOOL guestPaused; // AppKit thread only
 static atomic_bool guestCursorShown=true;
+static atomic_bool closing, queued;
+static bool hasPixels;
+static NSProgressIndicator *bootSpinner;
+static NSWindow *screen;
+static NSString *sessionTitle(void)
+{
+    return getenv("PT_XNU_OVERLAY") ? PTL(@"Saved changes") : PTL(@"Temporary session");
+}
 void pt_xnu_cursor(bool shown) { atomic_store_explicit(&guestCursorShown,shown,memory_order_relaxed); }
 static NSString *const autoCaptureKey=@"SnowAutoCaptureMouse";
 static NSString *const upscaleKey=@"SnowSmoothScaling";
+static NSCursor *snow_blank_cursor(void)
+{
+    static NSCursor *blank;
+    if (!blank)
+        blank=[[NSCursor alloc] initWithImage:[NSImage imageWithSize:NSMakeSize(16,16) flipped:NO
+                                                      drawingHandler:^BOOL(NSRect r) { (void)r; return YES; }]
+                                      hotSpot:NSZeroPoint];
+    return blank;
+}
 @interface GuestView : NSImageView
 @property(nonatomic) int scaleMode;
+#ifdef PT_SNOW_BRIDGE
+@property(nonatomic,copy) void (^insertImage)(NSString *);
+- (void)startNextDrop;
+- (BOOL)sendFileURLs:(NSArray<NSURL *> *)urls;
+#endif
 @property(nonatomic,readonly) BOOL captured;
 @property(nonatomic,weak) NSMenuItem *captureItem;
 #ifdef PT_XNU_PRIMARY
 - (void)showFrame:(NSData *)frame width:(unsigned)width height:(unsigned)height;
 - (void)toggleUpscale:(NSMenuItem *)sender;
 - (void)refreshUpscale;
+#ifdef PT_XNU_OPTICS
+@property(nonatomic,readonly) SnowMetalPresenter *metalPresenter;
+- (void)installMetalPresenter;
+- (void)syncMetalViewport;
 #endif
+#endif
+- (void)resizeWindowToWidth:(unsigned)w height:(unsigned)h;
+- (void)applyPendingWindowResize;
+- (void)updateHostCursor;
 - (void)releaseGuestInput;
 - (void)chord:(NSArray<NSNumber *> *)usages;
 - (void)toggleCapture:(NSMenuItem *)sender;
@@ -71,20 +104,34 @@ static NSString *const upscaleKey=@"SnowSmoothScaling";
     double wheelX,wheelY,dx,dy;
     CGPoint cursorOrigin;
     BOOL previousCoalescing, autoCaptured;
+    BOOL dragUncoalesced, dragPrevCoalescing;
+    NSTrackingArea *cursorTracking;
     XnuAutoCapture autoState;
+    unsigned shownWidth, shownHeight;
+    BOOL pendingWindowResize;
 #ifdef PT_XNU_PRIMARY
     SnowUpscaler *upscaler;
     CALayer *upscaled;
     NSData *shownFrame;
-    unsigned shownWidth, shownHeight;
+#ifdef PT_XNU_OPTICS
+    SnowMetalPresenter *metalPresenter;
+    CAMetalLayer *metalLayer;
+#endif
 #endif
 #ifdef PT_SNOW_BRIDGE
     BOOL sharingBusy, activeTransferIsUser, clipboardFocused, clipboardPending, clipboardAligned;
     NSTimer *autoClipboardTimer;
+    BOOL clipboardSending;
+    NSTimeInterval pasteDeadline;
     NSUInteger clipboardGeneration;
     NSInteger clipboardRequested, clipboardChange;
     NSString *clipboardBaseline;
     NSData *outgoingTree;
+    NSMutableArray<NSArray<NSURL *> *> *dropQueue;
+    NSProgress *packing;
+    NSTimer *fileTimer;
+    NSURLSessionDownloadTask *updateDownload;
+    BOOL offeredUpdate;
     NSUInteger resizeGeneration;
 #endif
 }
@@ -100,8 +147,64 @@ static NSString *const upscaleKey=@"SnowSmoothScaling";
     BOOL on=![NSUserDefaults.standardUserDefaults boolForKey:upscaleKey];
     [NSUserDefaults.standardUserDefaults setBool:on forKey:upscaleKey];
     sender.state=on ? NSControlStateValueOn : NSControlStateValueOff;
+#ifdef PT_XNU_OPTICS
+    if (metalPresenter) { [self syncMetalViewport]; return; }
+#endif
     [self refreshUpscale];
 }
+#ifdef PT_XNU_OPTICS
+- (SnowMetalPresenter *)metalPresenter { return metalPresenter; }
+- (void)installMetalPresenter
+{
+    self.wantsLayer=YES;
+    metalLayer=[CAMetalLayer layer];
+    metalLayer.frame=self.bounds;
+    [self.layer insertSublayer:metalLayer atIndex:0];
+    __weak GuestView *weakSelf=self;
+    metalPresenter=[[SnowMetalPresenter alloc] initWithLayer:metalLayer onResize:^(unsigned w,unsigned h,BOOL hp) {
+        GuestView *strongSelf=weakSelf;
+        if (!strongSelf || atomic_load(&closing)) return;
+        BOOL resized=strongSelf->shownWidth!=w || strongSelf->shownHeight!=h;
+        strongSelf->shownWidth=w;
+        strongSelf->shownHeight=h;
+        if (resized) {
+            screen.title=[NSString stringWithFormat:@"Ptolemy • Snow Leopard • %u×%u • %@",
+                          w,h,sessionTitle()];
+            [strongSelf resizeWindowToWidth:w height:h];
+        }
+        if (hp && !hasPixels) {
+            hasPixels=true;
+            [bootSpinner stopAnimation:nil];
+            [bootSpinner removeFromSuperview];
+            bootSpinner=nil;
+        }
+        [strongSelf syncMetalViewport];
+        [strongSelf.window invalidateCursorRectsForView:strongSelf];
+        [strongSelf updateHostCursor];
+    }];
+    [self syncMetalViewport];
+}
+- (void)syncMetalViewport
+{
+    if (!metalPresenter || !metalLayer) return;
+    CGFloat scale=self.window.backingScaleFactor;
+    if (scale<=0) scale=1;
+    CGSize ds=CGSizeMake(fmax(1,fmin(16384,NSWidth(self.bounds)*scale)),
+                         fmax(1,fmin(16384,NSHeight(self.bounds)*scale)));
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    metalLayer.frame=self.bounds;
+    metalLayer.contentsScale=scale;
+    metalLayer.drawableSize=ds;
+    [CATransaction commit];
+    BOOL active=(NSApp.active && self.window.keyWindow) || _captured;
+    BOOL upscale=[NSUserDefaults.standardUserDefaults boolForKey:upscaleKey];
+    [metalPresenter updateViewport:ds scale:scale scaleMode:self.scaleMode
+                           upscale:upscale inLiveResize:self.inLiveResize active:active];
+    NSNumber *screenNum=self.window.screen.deviceDescription[@"NSScreenNumber"];
+    if (screenNum) [metalPresenter updateDisplayID:(CGDirectDisplayID)screenNum.unsignedIntValue];
+}
+#endif
 - (void)showFrame:(NSData *)frame width:(unsigned)width height:(unsigned)height
 {
     shownFrame=frame; shownWidth=width; shownHeight=height;
@@ -144,6 +247,9 @@ static NSString *const upscaleKey=@"SnowSmoothScaling";
 - (void)setFrameSize:(NSSize)size
 {
     [super setFrameSize:size];
+#ifdef PT_XNU_OPTICS
+    if (metalPresenter) [self syncMetalViewport];
+#endif
     if (shownFrame) [self refreshUpscale];
 }
 #ifdef PT_SNOW_BRIDGE
@@ -164,7 +270,10 @@ static NSString *const upscaleKey=@"SnowSmoothScaling";
     if (i>=SNOW_MODE_COUNT || !(sb_modes()&(1u<<i))) return;
     ++resizeGeneration; // An explicit choice supersedes a pending window resize.
     uint32_t mode=(snow_live_modes[i].width<<16)|snow_live_modes[i].height;
-    if (shownWidth==(mode>>16) && shownHeight==(mode&65535)) return;
+    if (shownWidth==(mode>>16) && shownHeight==(mode&65535)) {
+        if (sender.menu) [self resizeWindowToWidth:shownWidth height:shownHeight];
+        return;
+    }
     [self sendPayload:[NSData dataWithBytes:&mode length:4] kind:SB_DISPLAY];
 }
 - (void)fitDesktop
@@ -190,6 +299,8 @@ static NSString *const upscaleKey=@"SnowSmoothScaling";
 }
 - (BOOL)validateMenuItem:(NSMenuItem *)item
 {
+    if (item.action==@selector(cancelTransfers:)) return packing || fileTimer || dropQueue.count || updateDownload;
+    if (item.action==@selector(downloadUpdate:)) return !updateDownload && !guestPaused;
     if (item.action==@selector(setDesktopMode:)) {
         unsigned i=(unsigned)item.tag;
         if (i>=SNOW_MODE_COUNT) return NO;
@@ -201,18 +312,140 @@ static NSString *const upscaleKey=@"SnowSmoothScaling";
 #endif
 - (void)viewDidEndLiveResize
 {
+    pendingWindowResize=NO;
 #ifdef PT_SNOW_BRIDGE
     [self fitDesktop];
 #endif
     [super viewDidEndLiveResize];
+#ifdef PT_XNU_OPTICS
+    if (metalPresenter) [self syncMetalViewport];
+#endif
     if (shownFrame) [self refreshUpscale];
 }
 - (void)viewDidChangeBackingProperties
 {
     [super viewDidChangeBackingProperties];
+#ifdef PT_XNU_OPTICS
+    if (metalPresenter) [self syncMetalViewport];
+#endif
     if (shownFrame) [self refreshUpscale];
 }
 #endif
+- (void)resizeWindowToWidth:(unsigned)w height:(unsigned)h
+{
+    shownWidth=w;
+    shownHeight=h;
+    NSWindow *win=self.window;
+    if (!win || !w || !h || atomic_load(&closing)) return;
+    if (NSApp.activationPolicy!=NSApplicationActivationPolicyRegular) return;
+    if ((win.styleMask & NSWindowStyleMaskFullScreen) || self.inLiveResize) {
+        pendingWindowResize=YES;
+        return;
+    }
+    pendingWindowResize=NO;
+    NSRect visible=win.screen.visibleFrame;
+    if (NSIsEmptyRect(visible)) visible=NSScreen.mainScreen.visibleFrame;
+    NSRect curFrame=win.frame;
+    NSRect curContent=[win contentRectForFrameRect:curFrame];
+    CGFloat title=NSHeight(curFrame)-NSHeight(curContent);
+    CGFloat targetW=(CGFloat)w, targetH=(CGFloat)h;
+    if (!NSIsEmptyRect(visible)) {
+        CGFloat maxW=NSWidth(visible), maxH=NSHeight(visible)-title;
+        if (maxW>0 && maxH>0) {
+            CGFloat fit=fmin(1.0,fmin(maxW/targetW,maxH/targetH));
+            targetW=floor(targetW*fit);
+            targetH=floor(targetH*fit);
+        }
+    }
+#ifndef PT_SNOW_BRIDGE
+    win.contentAspectRatio=NSMakeSize(w,h);
+#endif
+    if (fabs(NSWidth(curContent)-targetW)<1 && fabs(NSHeight(curContent)-targetH)<1) return;
+    NSRect target=[win frameRectForContentRect:NSMakeRect(0,0,targetW,targetH)];
+    target.origin=NSMakePoint(round(NSMidX(curFrame)-NSWidth(target)/2),
+                              round(NSMidY(curFrame)-NSHeight(target)/2));
+    if (!NSIsEmptyRect(visible)) {
+        if (NSMaxX(target)>NSMaxX(visible)) target.origin.x=NSMaxX(visible)-NSWidth(target);
+        if (NSMinX(target)<NSMinX(visible)) target.origin.x=NSMinX(visible);
+        if (NSMinY(target)<NSMinY(visible)) target.origin.y=NSMinY(visible);
+        if (NSMaxY(target)>NSMaxY(visible)) target.origin.y=NSMaxY(visible)-NSHeight(target);
+    }
+    [win setFrame:target display:YES];
+}
+- (void)applyPendingWindowResize
+{
+    if (pendingWindowResize && shownWidth && shownHeight)
+        [self resizeWindowToWidth:shownWidth height:shownHeight];
+}
+- (void)updateTrackingAreas
+{
+    if (cursorTracking) [self removeTrackingArea:cursorTracking];
+    cursorTracking=[[NSTrackingArea alloc] initWithRect:NSZeroRect
+        options:NSTrackingMouseEnteredAndExited|NSTrackingActiveInKeyWindow|NSTrackingInVisibleRect
+        owner:self userInfo:nil];
+    [self addTrackingArea:cursorTracking];
+    [super updateTrackingAreas];
+}
+- (BOOL)hostCursorBlank
+{
+    static int keepHost=-1;
+    if (keepHost<0) {
+        const char *v=getenv("PT_HOST_CURSOR");
+        keepHost=v && atoi(v)!=0;
+    }
+    if (keepHost || _captured || guestPaused) return NO;
+    return NSApp.active && self.window.keyWindow && !self.window.attachedSheet && !NSApp.modalWindow &&
+           atomic_load_explicit(&guestCursorShown,memory_order_relaxed);
+}
+- (void)updateHostCursor
+{
+    if (_captured || !self.window) return;
+    NSCursor *blank=snow_blank_cursor();
+    BOOL hide=NO;
+    if ([self hostCursorBlank]) {
+        NSPoint loc=NSEvent.mouseLocation;
+        BOOL inWin=(self.window.styleMask & NSWindowStyleMaskFullScreen)
+            ? NSPointInRect(loc,self.window.screen.frame)
+            : [NSWindow windowNumberAtPoint:loc belowWindowWithWindowNumber:0]==self.window.windowNumber;
+        NSPoint p=[self convertPoint:self.window.mouseLocationOutsideOfEventStream fromView:nil];
+        hide=(inWin && NSPointInRect(p,[self imageRect])) || buttons!=0;
+    }
+    if (hide) {
+        if (NSCursor.currentCursor!=blank) [blank set];
+    } else if (NSCursor.currentCursor==blank) {
+        [NSCursor.arrowCursor set];
+    }
+}
+- (void)resetCursorRects
+{
+    if ([self hostCursorBlank]) {
+        NSRect r=[self imageRect];
+        if (!NSIsEmptyRect(r)) [self addCursorRect:r cursor:snow_blank_cursor()];
+    }
+}
+- (void)mouseEntered:(NSEvent *)event
+{
+    (void)event;
+    [self updateHostCursor];
+#ifdef PT_SNOW_BRIDGE
+    if (self.window.keyWindow && !self.window.attachedSheet && !NSApp.modalWindow)
+        [self syncClipboard:YES];
+#endif
+}
+- (void)mouseExited:(NSEvent *)event { (void)event; [self updateHostCursor]; }
+- (void)setDragUncoalesced:(BOOL)on
+{
+    if (on) {
+        if (!dragUncoalesced && !_captured) {
+            dragPrevCoalescing=NSEvent.mouseCoalescingEnabled;
+            NSEvent.mouseCoalescingEnabled=NO;
+            dragUncoalesced=YES;
+        }
+    } else if (dragUncoalesced) {
+        NSEvent.mouseCoalescingEnabled=dragPrevCoalescing;
+        dragUncoalesced=NO;
+    }
+}
 - (BOOL)acceptsFirstResponder { return YES; }
 // Press USB keyboard usages together and let go a moment later.
 - (void)chord:(NSArray<NSNumber *> *)usages
@@ -240,8 +473,12 @@ static NSString *const upscaleKey=@"SnowSmoothScaling";
 }
 - (BOOL)captureAllowed
 {
+    BOOL hasFrame=self.image!=nil;
+#ifdef PT_XNU_PRIMARY
+    hasFrame=hasFrame || (shownWidth && shownHeight);
+#endif
     return !guestPaused && NSApp.active && self.window.keyWindow && !self.window.attachedSheet &&
-        !NSApp.modalWindow && self.image;
+        !NSApp.modalWindow && hasFrame;
 }
 - (void)toggleAutoCapture:(NSMenuItem *)sender
 {
@@ -263,6 +500,7 @@ static NSString *const upscaleKey=@"SnowSmoothScaling";
     case XNU_AUTO_RELEASE: [self releaseGuestInput]; break;
     default: break;
     }
+    [self updateHostCursor];
 }
 - (BOOL)beginCapture:(BOOL)announce
 {
@@ -286,10 +524,17 @@ static NSString *const upscaleKey=@"SnowSmoothScaling";
     _captured=YES;
     [NSCursor hide];
     self.captureItem.title=PTL(@"Release Mouse (Control-Option)");
+#if defined(PT_XNU_PRIMARY) && defined(PT_XNU_OPTICS)
+    [self syncMetalViewport];
+#endif
     return YES;
 }
 - (void)releaseGuestInput
 {
+#ifdef PT_SNOW_BRIDGE
+    pasteDeadline=0;
+#endif
+    [self setDragUncoalesced:NO];
     if (_captured) {
         CGAssociateMouseAndMouseCursorPosition(true);
         NSEvent.mouseCoalescingEnabled=previousCoalescing;
@@ -298,6 +543,9 @@ static NSString *const upscaleKey=@"SnowSmoothScaling";
         _captured=NO;
         autoCaptured=NO;
         self.captureItem.title=PTL(@"Capture Mouse");
+#if defined(PT_XNU_PRIMARY) && defined(PT_XNU_OPTICS)
+        [self syncMetalViewport];
+#endif
     }
     dx=dy=0;
     buttons=0;
@@ -306,6 +554,7 @@ static NSString *const upscaleKey=@"SnowSmoothScaling";
                                               NSEventModifierFlagShift|NSEventModifierFlagCommand);
     wheelX=wheelY=0;
     release_input();
+    [self updateHostCursor];
 }
 - (void)sendUsage:(unsigned)usage pressed:(BOOL)pressed
 {
@@ -319,7 +568,18 @@ static NSString *const upscaleKey=@"SnowSmoothScaling";
 {
     if (event.keyCode<256) [self sendUsage:mac_to_usb[event.keyCode] pressed:pressed];
 }
-- (void)keyDown:(NSEvent *)event { if (!event.isARepeat) [self sendKey:event pressed:YES]; }
+- (void)keyDown:(NSEvent *)event
+{
+    if (event.isARepeat) return;
+#ifdef PT_SNOW_BRIDGE
+    pasteDeadline=0;
+    NSEventModifierFlags shortcuts=NSEventModifierFlagCommand|NSEventModifierFlagOption|
+                                  NSEventModifierFlagControl|NSEventModifierFlagShift;
+    if (event.keyCode==0x09 && (event.modifierFlags&shortcuts)==NSEventModifierFlagCommand &&
+        !pt_xnu_typing() && [self deferClipboardPaste]) return;
+#endif
+    [self sendKey:event pressed:YES];
+}
 - (void)keyUp:(NSEvent *)event { [self sendKey:event pressed:NO]; }
 - (void)flagsChanged:(NSEvent *)event
 {
@@ -358,6 +618,9 @@ static NSString *const upscaleKey=@"SnowSmoothScaling";
 {
     NSRect b=self.bounds;
     NSSize size=self.image.size;
+#ifdef PT_XNU_PRIMARY
+    if (shownWidth && shownHeight) size=NSMakeSize(shownWidth,shownHeight);
+#endif
     XnuViewport v=xnu_viewport(self.scaleMode,NSWidth(b),NSHeight(b),size.width,size.height,
                                self.window.backingScaleFactor);
     return NSMakeRect(NSMidX(b)-v.width/2,NSMidY(b)-v.height/2,v.width,v.height);
@@ -415,17 +678,27 @@ static NSString *const upscaleKey=@"SnowSmoothScaling";
     if (pressed) {
         if (![self overGuest:event]) return;
         if (pt_xnu_typing()) return;
+#ifdef PT_SNOW_BRIDGE
+        pasteDeadline=0;
+#endif
         buttons|=bit;
+        [self setDragUncoalesced:YES];
     } else {
         if (!(buttons&bit)) return;
         buttons&=~bit;
+        if (!buttons) [self setDragUncoalesced:NO];
     }
     [self point:event];
+    [self updateHostCursor];
 }
-- (void)mouseMoved:(NSEvent *)event { if (self.window.isKeyWindow && [self overGuest:event]) [self point:event]; }
-- (void)mouseDragged:(NSEvent *)event { if (buttons&1) [self point:event]; }
-- (void)rightMouseDragged:(NSEvent *)event { if (buttons&2) [self point:event]; }
-- (void)otherMouseDragged:(NSEvent *)event { if (buttons&4) [self point:event]; }
+- (void)mouseMoved:(NSEvent *)event
+{
+    [self updateHostCursor];
+    if (self.window.isKeyWindow && [self overGuest:event]) [self point:event];
+}
+- (void)mouseDragged:(NSEvent *)event { if (buttons&1) { [self point:event]; [self updateHostCursor]; } }
+- (void)rightMouseDragged:(NSEvent *)event { if (buttons&2) { [self point:event]; [self updateHostCursor]; } }
+- (void)otherMouseDragged:(NSEvent *)event { if (buttons&4) { [self point:event]; [self updateHostCursor]; } }
 - (void)mouseDown:(NSEvent *)event { [self button:1 event:event pressed:YES]; }
 - (void)mouseUp:(NSEvent *)event { [self button:1 event:event pressed:NO]; }
 - (void)rightMouseDown:(NSEvent *)event { [self button:2 event:event pressed:YES]; }
@@ -448,22 +721,34 @@ static NSString *const upscaleKey=@"SnowSmoothScaling";
 
 // All device access and framebuffer copies happen on the CPU thread.
 // AppKit owns an immutable snapshot and never reads live guest RAM.
-static atomic_bool closing, queued;
-static bool hasPixels;
-static NSProgressIndicator *bootSpinner;
-static NSWindow *screen;
 static GuestView *view;
+
+bool pt_xnu_window_closed(void)
+{
+    return atomic_load(&closing);
+}
+
+#if defined(PT_XNU_PRIMARY) && defined(PT_XNU_OPTICS)
+void pt_xnu_attach_gpu(PtRadeon *card, SnowCursorState *cursor)
+{
+    GuestView *v=view;
+    if (!v || !v.metalPresenter) return;
+    [v.metalPresenter attachCard:card cursor:cursor];
+    dispatch_async(dispatch_get_main_queue(), ^{ [v syncMetalViewport]; });
+}
+
+void pt_xnu_detach_gpu(void)
+{
+    GuestView *v=view;
+    if (v && v.metalPresenter) [v.metalPresenter detach];
+}
+#endif
 
 // A pending AppKit frame would be discarded by pt_xnu_present anyway.
 // Keep checking for closure even if the main queue stops servicing frames.
 bool pt_xnu_frame_pending(void)
 {
     return atomic_load(&queued) && !atomic_load(&closing);
-}
-
-static NSString *sessionTitle(void)
-{
-    return getenv("PT_XNU_OVERLAY") ? PTL(@"Saved changes") : PTL(@"Temporary session");
 }
 
 bool pt_xnu_present(const uint8_t *pixels, uint64_t steps, unsigned width, unsigned height)
@@ -492,6 +777,7 @@ bool pt_xnu_present(const uint8_t *pixels, uint64_t steps, unsigned width, unsig
                 if (title)
                     screen.title = [NSString stringWithFormat:@"Ptolemy • Snow Leopard • %u×%u • %@",
                                     width,height,sessionTitle()];
+                if (resized) [view resizeWindowToWidth:width height:height];
                 if (changed) {
                     if (!hasPixels) {
                         const uint8_t *rgbx=frame.bytes;
@@ -558,6 +844,10 @@ static void rememberImage(NSString *path)
 @interface ConsoleDelegate : NSObject <NSWindowDelegate, NSApplicationDelegate, NSMenuDelegate>
 @end
 @implementation ConsoleDelegate {
+    id menuMonitor;
+    BOOL revealingMenu;
+    NSUInteger displayCount;
+    NSTextField *hint;
     NSMenu *soundMenu;
     NSInteger volume;
     BOOL muted;
@@ -666,7 +956,13 @@ static void rememberImage(NSString *path)
     view.scaleMode=(int)sender.tag;
     view.imageScaling=sender.tag==XNU_STRETCH ? NSImageScaleAxesIndependently : NSImageScaleProportionallyUpOrDown;
     view.needsDisplay=YES;
+#ifdef PT_XNU_OPTICS
+    if (view.metalPresenter) [view syncMetalViewport];
+    else
+#endif
     [view refreshUpscale]; // the upscaled layer follows the mode
+    [view.window invalidateCursorRectsForView:view];
+    [view updateHostCursor];
     for (NSMenuItem *item in sender.menu.itemArray)
         if (item.action==@selector(scaling:)) item.state=item==sender ? NSControlStateValueOn : NSControlStateValueOff;
 }
@@ -680,6 +976,7 @@ static void rememberImage(NSString *path)
         [app.submenu addItemWithTitle:PTL(@"Quit Ptolemy Viewer") action:@selector(terminate:) keyEquivalent:@""];
         NSApp.mainMenu=bar;
     }
+    displayCount=NSScreen.screens.count;
     NSMenu *menu=[[NSMenu alloc] initWithTitle:PTL(@"Machine")];
     [bar addItemWithTitle:PTL(@"Machine") action:nil keyEquivalent:@""].submenu=menu;
     NSMutableArray *commands=[NSMutableArray arrayWithObject:@[PTL(@"Pause"),@"pause"]];
@@ -922,7 +1219,7 @@ static void rememberImage(NSString *path)
         BOOL helper=NO;
 #ifdef PT_SNOW_BRIDGE
         if ([view transferActive]) {
-            [view sharingNotice:PTL(@"Wait for the current transfer to finish, then try again.")];
+            [view sharingNotice:PTL(@"Wait for the transfer to finish or choose Sharing → Cancel All Transfers, then try again.")];
             return;
         }
         [view cancelAutoClipboard];
@@ -1002,9 +1299,18 @@ static void rememberImage(NSString *path)
                                   round(NSMidY(visible)-NSHeight(target)/2));
         [screen setFrame:target display:YES];
     } else if ([command isEqualToString:@"screenshot"]) {
-        CGImageRef image=[view.image CGImageForProposedRect:NULL context:nil hints:nil];
+        CGImageRef image=NULL;
+        BOOL releaseImage=NO;
+#ifdef PT_XNU_OPTICS
+        if (view.metalPresenter) {
+            image=[view.metalPresenter copySnapshotImage];
+            releaseImage=image!=NULL;
+        }
+#endif
+        if (!image) image=[view.image CGImageForProposedRect:NULL context:nil hints:nil];
         if (!image) { NSBeep(); return; }
         NSBitmapImageRep *snapshot=[[NSBitmapImageRep alloc] initWithCGImage:image];
+        if (releaseImage) CGImageRelease(image);
         NSSavePanel *panel=NSSavePanel.savePanel;
         panel.nameFieldStringValue=@"Snow Leopard.png";
         [panel beginSheetModalForWindow:screen completionHandler:^(NSModalResponse response) {
@@ -1040,36 +1346,155 @@ static void rememberImage(NSString *path)
     if (!atomic_load(&closing)) [screen performClose:nil];
     return NSTerminateCancel;
 }
+- (void)showHint:(NSString *)message
+{
+    if (!screen.visible || screen.attachedSheet || atomic_load(&closing)) return;
+    [hint removeFromSuperview];
+    hint=[NSTextField labelWithString:message];
+    hint.textColor=NSColor.whiteColor;
+    hint.drawsBackground=YES;
+    hint.backgroundColor=[NSColor colorWithWhite:0 alpha:0.8];
+    hint.alignment=NSTextAlignmentCenter;
+    [hint sizeToFit];
+    CGFloat w=MIN(NSWidth(view.bounds),NSWidth(hint.frame)+24);
+    hint.frame=NSMakeRect((NSWidth(view.bounds)-w)/2,32,w,NSHeight(hint.frame)+4);
+    hint.autoresizingMask=NSViewMinXMargin|NSViewMaxXMargin|NSViewMaxYMargin;
+    [view addSubview:hint];
+    NSTextField *label=hint;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,4*NSEC_PER_SEC),dispatch_get_main_queue(), ^{
+        [label removeFromSuperview];
+    });
+}
+- (void)applicationDidChangeScreenParameters:(NSNotification *)notification
+{
+    (void)notification;
+    NSArray<NSScreen *> *all=NSScreen.screens;
+    if (displayCount && all.count>displayCount)
+        [self showHint:[NSString stringWithFormat:PTL(@"%@ connected · View › Move to Other Display"),all.lastObject.localizedName]];
+    displayCount=all.count;
+}
+// Keep both edges available to the guest. Option temporarily gives the
+// host its auto-hiding menu and Dock, matching the PowerPC viewer.
+- (NSApplicationPresentationOptions)window:(NSWindow *)window
+    willUseFullScreenPresentationOptions:(NSApplicationPresentationOptions)options
+{
+    (void)window;
+    return (options & ~(NSApplicationPresentationAutoHideDock | NSApplicationPresentationAutoHideMenuBar)) |
+        NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar;
+}
+- (void)menuReveal:(NSEvent *)event
+{
+    if (!screen.keyWindow || !(screen.styleMask & NSWindowStyleMaskFullScreen)) return;
+    BOOL option=(event.modifierFlags & NSEventModifierFlagOption)!=0;
+    if (revealingMenu==option || (!option && (event.type!=NSEventTypeMouseMoved ||
+        NSEvent.mouseLocation.y>=NSMaxY(screen.screen.frame)-40))) return;
+    NSApplicationPresentationOptions hide=NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar;
+    NSApplicationPresentationOptions show=NSApplicationPresentationAutoHideDock | NSApplicationPresentationAutoHideMenuBar;
+    @try {
+        NSApp.presentationOptions=(NSApp.presentationOptions & ~(hide | show)) | (option ? show : hide);
+        revealingMenu=option;
+    } @catch (NSException *error) { (void)error; revealingMenu=NO; }
+}
+- (void)stopMenuMonitor
+{
+    if (menuMonitor) [NSEvent removeMonitor:menuMonitor];
+    menuMonitor=nil;
+    revealingMenu=NO;
+}
+- (void)windowDidEnterFullScreen:(NSNotification *)notification
+{
+    (void)notification;
+    [self stopMenuMonitor];
+    __weak ConsoleDelegate *owner=self;
+    menuMonitor=[NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskFlagsChanged|NSEventMaskMouseMoved
+        handler:^NSEvent *(NSEvent *e) { [owner menuReveal:e]; return e; }];
+    [screen makeFirstResponder:view];
+    [self showHint:PTL(@"Hold ⌥ Option at the top edge for the Mac menu bar · ⌃⌘F leaves full screen")];
 #if defined(PT_XNU_PRIMARY) && defined(PT_SNOW_BRIDGE)
-- (void)windowDidEnterFullScreen:(NSNotification *)notification { [view fitDesktop]; }
-- (void)windowDidExitFullScreen:(NSNotification *)notification { [view fitDesktop]; }
+    [view fitDesktop];
 #endif
+}
+- (void)windowDidExitFullScreen:(NSNotification *)notification
+{
+    [self stopMenuMonitor];
+    (void)notification;
+#if defined(PT_XNU_PRIMARY) && defined(PT_SNOW_BRIDGE)
+    if ([view resizeDesktop] && view.scaleMode==XNU_FIT && !view.captured &&
+        !guestPaused && sb_status() && sb_updated() && pt_xnu_desktop()) {
+        [view fitDesktop];
+        return;
+    }
+#endif
+    [view applyPendingWindowResize];
+}
 - (void)windowWillBeginSheet:(NSNotification *)notification
 {
     if (view.captured) [view releaseGuestInput];
+    [view updateHostCursor];
+}
+- (void)windowDidEndSheet:(NSNotification *)notification
+{
+    (void)notification;
+    [view updateHostCursor];
+}
+- (void)applicationDidBecomeActive:(NSNotification *)notification
+{
+    (void)notification;
+#if defined(PT_XNU_PRIMARY) && defined(PT_XNU_OPTICS)
+    [view syncMetalViewport];
+#endif
+    [view updateHostCursor];
 }
 - (void)applicationWillResignActive:(NSNotification *)notification
 {
     if (view.captured) [view releaseGuestInput];
+#if defined(PT_XNU_PRIMARY) && defined(PT_XNU_OPTICS)
+    [view syncMetalViewport];
+#endif
+    [view updateHostCursor];
+}
+- (void)windowDidChangeScreen:(NSNotification *)notification
+{
+    (void)notification;
+#if defined(PT_XNU_PRIMARY) && defined(PT_XNU_OPTICS)
+    [view syncMetalViewport];
+#endif
 }
 - (void)windowDidResignKey:(NSNotification *)notification
 {
     [view releaseGuestInput];
+#if defined(PT_XNU_PRIMARY) && defined(PT_XNU_OPTICS)
+    [view syncMetalViewport];
+#endif
 #ifdef PT_SNOW_BRIDGE
     [view syncClipboard:NO];
 #endif
 }
-#ifdef PT_SNOW_BRIDGE
 - (void)windowDidBecomeKey:(NSNotification *)notification
 {
-    [view syncClipboard:YES];
-}
+    (void)notification;
+#if defined(PT_XNU_PRIMARY) && defined(PT_XNU_OPTICS)
+    [view syncMetalViewport];
 #endif
+    [view.window invalidateCursorRectsForView:view];
+    [view updateHostCursor];
+#ifdef PT_SNOW_BRIDGE
+    [view syncClipboard:YES];
+#endif
+}
 - (void)windowWillClose:(NSNotification *)notification
 {
     [view releaseGuestInput];
     [NSDistributedNotificationCenter.defaultCenter removeObserver:self];
     atomic_store(&closing,true);
+    [self stopMenuMonitor];
+#ifdef PT_SNOW_BRIDGE
+    [view cancelAutoClipboard];
+    [view cancelTransfers:nil];
+#endif
+#if defined(PT_XNU_PRIMARY) && defined(PT_XNU_OPTICS)
+    [view.metalPresenter detach];
+#endif
     pt_xnu_pause(false);
     [NSApp stop:nil];
     // A programmatic close from a dispatch block may leave run waiting for an event.
@@ -1150,6 +1575,9 @@ int main(int argc, char **argv)
         view = [[GuestView alloc] initWithFrame:rect];
         view.imageScaling = NSImageScaleProportionallyUpOrDown;
         screen.contentView = view;
+#if defined(PT_XNU_PRIMARY) && defined(PT_XNU_OPTICS)
+        [view installMetalPresenter];
+#endif
 #ifdef PT_SNOW_BRIDGE
         if (!check && getenv("PT_XNU_VERBOSE") && !strcmp(getenv("PT_XNU_VERBOSE"),"0")) {
             bootSpinner=[[NSProgressIndicator alloc] initWithFrame:
@@ -1172,6 +1600,10 @@ int main(int argc, char **argv)
         if (!check) {
 #ifdef PT_XNU_PRIMARY
             [delegate installWindowMenu];
+#if defined(PT_SNOW_MEDIA) && defined(PT_SNOW_BRIDGE)
+            view.insertImage=^(NSString *path) { [delegate insertPath:path]; };
+            [view registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
+#endif
             NSTimer *follow=[NSTimer timerWithTimeInterval:0.1 target:view selector:@selector(autoCaptureTick)
                                                   userInfo:nil repeats:YES];
             [NSRunLoop.mainRunLoop addTimer:follow forMode:NSRunLoopCommonModes];

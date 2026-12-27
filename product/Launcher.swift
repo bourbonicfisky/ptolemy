@@ -1327,6 +1327,8 @@ func mainMenu(target: AnyObject) -> NSMenu {
                 item(PT("Show All"), #selector(NSApplication.unhideAllApplications(_:))), .separator(),
                 item(PT("Quit Ptolemy"), #selector(NSApplication.terminate(_:)), "q"),
             ]))
+    bar.items.first?.submenu?.insertItem(
+        item(PT("Choose AppleSMC File…"), #selector(PtolemyApp.chooseSnowSMC), to: target), at: 3)
     bar.addItem(
         menu(
             PT("File"),
@@ -1376,7 +1378,7 @@ func mainMenu(target: AnyObject) -> NSMenu {
     let machine = bar.item(withTitle: PT("Machine"))?.submenu
     machine?.insertItem(menu(PT("Snow Leopard Resolution"), choices), at: 2)
     machine?.insertItem(item(PT("Snow Leopard Setup…"), #selector(PtolemyApp.setupSnow), to: target), at: 2)
-    let save = item(PT("Keep Snow Leopard Changes"), #selector(PtolemyApp.toggleSnowChanges(_:)), to: target)
+    let save = item(PT("Allow Snow Leopard Changes"), #selector(PtolemyApp.toggleSnowChanges(_:)), to: target)
     save.state = NativeSnow.keepChanges ? .on : .off
     machine?.insertItem(save, at: 4)
     let sharing = item(PT("Enable Snow Leopard Sharing Tools"), #selector(PtolemyApp.toggleSharing(_:)), to: target)
@@ -1469,7 +1471,7 @@ enum NativeSnow {
     static var renderScale: String { scale(UserDefaults.standard.string(forKey: scaleKey)) }
     static let vramKey = "NativeSnowVRAM"
     static let vramChoices = [64, 128, 256]
-    static func vram(_ value: Int) -> Int { vramChoices.contains(value) ? value : 64 }
+    static func vram(_ value: Int) -> Int { vramChoices.contains(value) ? value : 256 }
     static var videoMemory: Int { vram(UserDefaults.standard.integer(forKey: vramKey)) }
     static let diskKey = "NativeSnowDisk"
     #if SNOW_PRIMARY
@@ -1561,18 +1563,19 @@ enum NativeSnow {
     static let saveKey = "NativeSnowKeepChanges"
     static let sharingKey = "SnowSharingTools"
     static var sharing: Bool { UserDefaults.standard.bool(forKey: sharingKey) }
-    static var keepChanges: Bool { UserDefaults.standard.bool(forKey: saveKey) }
-    static var note: String {
+    static func savesChanges(in defaults: UserDefaults) -> Bool {
         #if SNOW_PRIMARY
-        if !hasSessionChoice { return PT("Choose whether to keep changes when you first start Snow Leopard.") }
-        if keepChanges {
-            return PT("Changes are saved beside the disk. Shut down from the guest Apple menu before closing.")
-        }
+        return defaults.object(forKey: saveKey) as? Bool ?? true
+        #else
+        return false
         #endif
-        return PT("Temporary session. Closing the guest window discards changes. Saved overlays are not loaded.")
+    }
+    static var keepChanges: Bool { savesChanges(in: .standard) }
+    static var note: String {
+        keepChanges ? PT("Changes are saved automatically.") :
+            PT("Starts from the original disk without loading saved changes. All changes in this session will be discarded.")
     }
     static let fm = FileManager.default
-    static var hasSessionChoice: Bool { UserDefaults.standard.object(forKey: saveKey) != nil }
     // Only the explicit test environment may supply a development disk.
     static var testRoot: URL? {
         guard let path = ProcessInfo.processInfo.environment["PT_NATIVE_SNOW_ROOT"], !path.isEmpty else { return nil }
@@ -1644,16 +1647,15 @@ enum NativeSnow {
     // installation the entire boot volume can live in the overlay.
     static func validateTemporarySession(_ disk: URL) throws {
         guard isBlank(disk, includingSavedChanges: false) else { return }
-        let reason = isBlank(disk) ? "Installing needs a session that keeps changes." :
-            "This disk is blank without its saved changes."
-        throw InstallError(reason + " Choose “Keep changes beside the disk” in the machine’s settings.")
+        throw InstallError(isBlank(disk) ? PT("Turn on “Allow changes” to install Snow Leopard.") :
+            PT("Turn on “Allow changes” to start from the saved installation."))
     }
 
     static func validateSaveLocation(_ disk: URL) throws {
         let save = overlay(disk)
         guard fm.isWritableFile(atPath: save.deletingLastPathComponent().path),
               !fm.fileExists(atPath: save.path) || fm.isWritableFile(atPath: save.path) else {
-            throw InstallError("Cannot save changes beside this disk. Choose a writable location or a temporary session.")
+            throw InstallError(PT("Ptolemy can’t save changes here. Choose a writable folder for the disk."))
         }
     }
 
@@ -1681,12 +1683,20 @@ enum NativeSnow {
                 folder.appendingPathComponent("Extensions.mkext")]
     }
 
+    // Shared by every machine. An environment override lasts only for this process.
+    static let smcKey = "NativeSnowSMC"
+    static let defaultSMC = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Ptolemy/AppleSMC.txt")
     static var smc: URL {
-        if let path = ProcessInfo.processInfo.environment["PT_OSK_FILE"], !path.isEmpty {
-            return URL(fileURLWithPath: path)
+        resolveSMC(in: .standard, override: ProcessInfo.processInfo.environment["PT_OSK_FILE"], fallback: defaultSMC)
+    }
+
+    static func resolveSMC(in defaults: UserDefaults, override: String?, fallback: URL) -> URL {
+        if let override, !override.isEmpty {
+            let url = URL(fileURLWithPath: override)
+            if validKey(url) { return url }
         }
-        return UserDefaults.standard.url(forKey: "NativeSnowSMC") ??
-            fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Ptolemy/AppleSMC.txt")
+        if let saved = defaults.url(forKey: smcKey), validKey(saved) { return saved }
+        return fallback
     }
 
     static func validate(_ url: URL) throws {
@@ -1736,6 +1746,7 @@ enum NativeSnow {
         child.executableURL = viewer
         child.arguments = [check ? "--check-desktop" : "--disk", disk.path] + files.map { $0.path }
         child.environment = ["PT_OSK_FILE": key.path, "PT_GUEST_SYSTEM": "Snow Leopard",
+                             "PT_POINTER_V2": ProcessInfo.processInfo.environment["PT_POINTER_V2"] ?? "1",
                              "HOME": fm.homeDirectoryForCurrentUser.path,
                              "TMPDIR": fm.temporaryDirectory.path, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
         #if SNOW_PRIMARY
@@ -1828,7 +1839,7 @@ struct SnowMachine: Codable, Equatable {
     var disk: String?
     var bootFiles: String?
     var installer: String?  // an installer image left in the machine's drive
-    var smc: String?
+    var smc: String?       // Legacy only. SnowLibrary migrates this on load.
     var panel = "auto"
     var processors = 1
     var cpuSpeed: Int?      // 1..100%; nil: 100 (unrestricted)
@@ -1836,7 +1847,7 @@ struct SnowMachine: Codable, Equatable {
     var renderScale: String?
     var web: String?
     var memory: Int?        // GB; nil in a list from before the choice: 1
-    var keepChanges: Bool?  // nil: not chosen yet
+    var keepChanges: Bool?  // nil uses the default for this build
     var sharing = true
     var adaptiveAudio = false
     var network = SnowNetwork.off.rawValue
@@ -1868,7 +1879,6 @@ enum SnowLibrary {
         machine.disk = d.url(forKey: NativeSnow.diskKey)?.path
         machine.bootFiles = d.url(forKey: "NativeSnowBootFiles")?.path
         machine.installer = d.url(forKey: NativeSnow.installerKey)?.path
-        machine.smc = d.url(forKey: "NativeSnowSMC")?.path
         machine.panel = d.string(forKey: "NativeSnowPanel") ?? "auto"
         machine.processors = d.integer(forKey: "NativeSnowProcessors") == 2 ? 2 : 1
         let spd = d.integer(forKey: "NativeSnowCPUSpeed")
@@ -1890,7 +1900,6 @@ enum SnowLibrary {
         url(machine.disk, NativeSnow.diskKey)
         url(machine.bootFiles, "NativeSnowBootFiles")
         url(machine.installer, NativeSnow.installerKey)
-        url(machine.smc, "NativeSnowSMC")
         d.set(machine.panel, forKey: "NativeSnowPanel")
         d.set(machine.processors, forKey: "NativeSnowProcessors")
         if let spd = machine.cpuSpeed, (1...99).contains(spd) { d.set(spd, forKey: "NativeSnowCPUSpeed") } else { d.removeObject(forKey: "NativeSnowCPUSpeed") }
@@ -1898,7 +1907,7 @@ enum SnowLibrary {
         if let keep = machine.keepChanges { d.set(keep, forKey: NativeSnow.saveKey) } else { d.removeObject(forKey: NativeSnow.saveKey) }
         d.set(machine.sharing, forKey: NativeSnow.sharingKey)
         d.set(machine.adaptiveAudio, forKey: "NativeSnowAdaptiveAudio")
-        d.set(NativeSnow.vram(machine.videoMemory ?? 64), forKey: NativeSnow.vramKey)
+        d.set(NativeSnow.vram(machine.videoMemory ?? 256), forKey: NativeSnow.vramKey)
         d.set(machine.renderScale, forKey: NativeSnow.scaleKey)
         d.set(machine.web ?? SnowWeb.modern.rawValue, forKey: SnowWeb.key)
         d.set(machine.network, forKey: SnowNetwork.preferenceKey)
@@ -1908,7 +1917,21 @@ enum SnowLibrary {
     /// Never empty: the settings of a launcher from before there was a list
     /// become the first machine, with or without a disk.
     static func load(from d: UserDefaults) -> [SnowMachine] {
-        if let data = d.data(forKey: key), let list = try? JSONDecoder().decode([SnowMachine].self, from: data), !list.isEmpty {
+        if let data = d.data(forKey: key), var list = try? JSONDecoder().decode([SnowMachine].self, from: data), !list.isEmpty {
+            // Older versions mirrored the active machine's path into NativeSnowSMC.
+            // Recover a usable selection from the list if that path is missing or stale.
+            if list.contains(where: { $0.smc != nil }) {
+                let saved = d.url(forKey: NativeSnow.smcKey)
+                if saved.map(NativeSnow.validKey) != true {
+                    let paths = ([list[active(list, in: d)].smc] + list.map(\.smc))
+                        .compactMap { $0 }.filter { !$0.isEmpty }.map { URL(fileURLWithPath: $0) }
+                    if let url = paths.first(where: NativeSnow.validKey) ?? saved ?? paths.first {
+                        d.set(url, forKey: NativeSnow.smcKey)
+                    }
+                }
+                for i in list.indices { list[i].smc = nil }
+                save(list, to: d)
+            }
             return list
         }
         var first = SnowMachine()
@@ -2058,9 +2081,8 @@ enum SnowLibrary {
 final class SnowSetup: NSObject {
     var disk: URL?
     var folder: URL
-    var key: URL
     var installer: URL?
-    private let paths = (0..<4).map { _ in NSTextField(labelWithString: "") }
+    private let paths = (0..<3).map { _ in NSTextField(labelWithString: "") }
     private let video = NSPopUpButton(frame: .zero, pullsDown: false)
     private let graphics = NSPopUpButton(frame: .zero, pullsDown: false)
     private let webMode = NSPopUpButton(frame: .zero, pullsDown: false)
@@ -2070,10 +2092,11 @@ final class SnowSetup: NSObject {
     private let ethernet = NSPopUpButton(frame: .zero, pullsDown: false)
     private let netHint = NSTextField(wrappingLabelWithString: "")
     var network: SnowNetwork { SnowNetwork.allCases[ethernet.indexOfSelectedItem] }
-    private let mode = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let allowChanges = NSButton(checkboxWithTitle: PT("Allow changes"), target: nil, action: nil)
+    private let advanced = NSAlert()
     private let detail = NSTextField(wrappingLabelWithString: "")
     private let alert = NSAlert()
-    var save: Bool { mode.indexOfSelectedItem == 1 }
+    var save: Bool { allowChanges.state == .on }
     // The rest of the machine's settings, in the same sheet.
     private let nameField = NSTextField(string: "")
     private let panel = NSPopUpButton(frame: .zero, pullsDown: false)
@@ -2096,14 +2119,13 @@ final class SnowSetup: NSObject {
     /// Cancel, save the settings, or save them and start.
     enum Choice { case cancel, save, start }
 
-    init(disk: URL?, folder: URL, key: URL, installer: URL? = nil, machine: SnowMachine? = nil, canStart: Bool = true) {
+    init(disk: URL?, folder: URL, installer: URL? = nil, machine: SnowMachine? = nil, canStart: Bool = true) {
         self.disk = disk
         self.folder = folder
-        self.key = key
         self.installer = installer
         super.init()
         alert.messageText = machine == nil ? PT("Set up Snow Leopard") : PT("Snow Leopard Settings")
-        alert.informativeText = PT("Choose an installed QCOW2 disk, or make a new disk and choose your Snow Leopard installer image, and your own AppleSMC file.")
+        alert.informativeText = PT("Choose an existing disk or create a new disk and select a Snow Leopard installer.")
         alert.addButton(withTitle: PT("Start"))
         alert.addButton(withTitle: PT("Cancel"))
         alert.addButton(withTitle: PT("Save"))
@@ -2143,29 +2165,38 @@ final class SnowSetup: NSObject {
         audio.toolTip = PT("Adjust playback timing to reduce crackling. May change how music sounds.")
         var rows = [[NSView]]()
         rows.append([NSTextField(labelWithString: PT("Name")), nameField, NSGridCell.emptyContentView])
-        for (i, name) in [PT("Disk"), PT("Boot files"), "AppleSMC", PT("Installer")].enumerated() {
+        func fileRow(_ i: Int, _ name: String) -> [NSView] {
             let button = NSButton(title: PT("Choose…"), target: self, action: #selector(pick(_:)))
             button.tag = i
             button.setAccessibilityLabel(PT("Choose %@", name))
             paths[i].lineBreakMode = .byTruncatingMiddle
             paths[i].setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             // A second button: a new blank disk, or no boot files or installer image at all.
-            var buttons: [NSView] = [button]
-            if i != 2 {
-                let other = NSButton(title: i == 0 ? PT("New…") : PT("None"), target: self, action: i == 0 ? #selector(newDisk) : #selector(clear(_:)))
-                other.tag = i
-                other.setAccessibilityLabel(i == 0 ? PT("New Disk") : PT("No %@", name))
-                buttons.append(other)
-            }
-            let pair = NSStackView(views: buttons)
+            let other = NSButton(title: i == 0 ? PT("New…") : PT("None"), target: self, action: i == 0 ? #selector(newDisk) : #selector(clear(_:)))
+            other.tag = i
+            other.setAccessibilityLabel(i == 0 ? PT("New Disk") : PT("No %@", name))
+            let pair = NSStackView(views: [button, other])
             pair.spacing = 6
-            rows.append([NSTextField(labelWithString: name), paths[i], pair])
+            return [NSTextField(labelWithString: name), paths[i], pair]
         }
-        mode.addItems(withTitles: [PT("Choose a session…"), PT("Keep changes beside the disk"), PT("Temporary session")])
-        mode.selectItem(at: NativeSnow.hasSessionChoice ? (NativeSnow.keepChanges ? 1 : 2) : 0)
-        mode.target = self
-        mode.action = #selector(update)
-        rows.append([NSTextField(labelWithString: PT("Session")), mode, NSGridCell.emptyContentView])
+        rows.append(fileRow(0, PT("Disk")))
+        rows.append(fileRow(2, PT("Installer")))
+        let advancedGrid = NSGridView(views: [fileRow(1, PT("Boot files"))])
+        advancedGrid.column(at: 1).width = 245
+        advancedGrid.rowAlignment = .firstBaseline
+        advancedGrid.frame.size = advancedGrid.fittingSize
+        advanced.accessoryView = advancedGrid
+        advanced.messageText = PT("Advanced Settings")
+        advanced.informativeText = PT("The kernel and driver cache are read from the disk’s own system, or from the installer image while it has none.")
+        advanced.addButton(withTitle: PT("Done"))
+        advanced.addButton(withTitle: PT("Cancel"))
+
+        let keep = machine.map { $0.keepChanges ?? true } ?? NativeSnow.keepChanges
+        allowChanges.state = keep ? .on : .off
+        allowChanges.target = self
+        allowChanges.action = #selector(update)
+        let more = NSButton(title: PT("Advanced…"), target: self, action: #selector(showAdvanced))
+        rows.append([NSTextField(labelWithString: PT("Session")), allowChanges, more])
         ethernet.addItems(withTitles: SnowNetwork.allCases.map { $0.title })
         ethernet.selectItem(withTitle: (machine.flatMap { SnowNetwork(rawValue: $0.network) } ?? SnowNetwork.remembered(for: disk)).title)
         webMode.addItems(withTitles: SnowWeb.allCases.map { $0.title })
@@ -2213,13 +2244,20 @@ final class SnowSetup: NSObject {
         alert.accessoryView = stack
     }
 
+    @objc private func showAdvanced() {
+        let originalFolder = folder
+        if advanced.runModal() != .alertFirstButtonReturn {
+            folder = originalFolder
+        }
+        update()
+    }
+
     @objc private func pick(_ button: NSButton) {
         let picker = NSOpenPanel()
         picker.canChooseDirectories = button.tag == 1
         picker.canChooseFiles = button.tag != 1
         picker.message = [PT("Choose a Snow Leopard disk (.qcow2)."),
                           PT("Choose a folder with mach_kernel and Extensions.mkext, to start from those instead of the disk’s own."),
-                          PT("Choose your owner-only 64-byte AppleSMC file."),
                           PT("Choose a Snow Leopard installer image (.dmg, .iso, .cdr or .toast).")][button.tag]
         guard picker.runModal() == .OK, let url = picker.url else { return }
         switch button.tag {
@@ -2227,8 +2265,7 @@ final class SnowSetup: NSObject {
             disk = url
             ethernet.selectItem(withTitle: SnowNetwork.remembered(for: url).title)
         case 1: folder = url
-        case 3: installer = url
-        default: key = url
+        default: installer = url
         }
         update()
     }
@@ -2259,14 +2296,14 @@ final class SnowSetup: NSObject {
         do {
             try NativeSnow.createDisk(at: url, gigabytes: sizes.selectedTag())
             disk = url
-            mode.selectItem(at: 1)
+            allowChanges.state = .on
         } catch { detail.stringValue = error.localizedDescription; return }
         update()
     }
 
     @objc private func update() {
         let ownFiles = NativeSnow.bootFiles(folder).allSatisfy { FileManager.default.isReadableFile(atPath: $0.path) }
-        for (i, (field, path)) in zip(paths, [disk, folder, key, installer]).enumerated() {
+        for (i, (field, path)) in zip(paths, [disk, folder, installer]).enumerated() {
             field.stringValue = path?.path ?? (i == 0 ? PT("Choose or make a disk") : PT("None"))
             field.toolTip = path?.path
         }
@@ -2291,8 +2328,6 @@ final class SnowSetup: NSObject {
             if let installer { try regular(installer) }
             let blank = NativeSnow.isBlank(disk)
             guard !blank || installer != nil else { throw InstallError(PT("This disk is blank. Choose a Snow Leopard installer image to install from.")) }
-            guard NativeSnow.validKey(key) else { throw InstallError(PT("Choose your own 64-byte AppleSMC file with owner-only permissions.")) }
-            guard mode.indexOfSelectedItem > 0 else { throw InstallError(PT("Choose whether to keep changes. Your original disk stays read-only.")) }
             if !save { try NativeSnow.validateTemporarySession(disk) }
             if save && blank {
                 try NativeSnow.validateSaveLocation(disk)
@@ -2300,7 +2335,7 @@ final class SnowSetup: NSObject {
                 detail.toolTip = NativeSnow.overlay(disk).path
             } else if save {
                 try NativeSnow.validateSaveLocation(disk)
-                detail.stringValue = PT("Changes are saved in %@ beside your original disk.", NativeSnow.overlay(disk).lastPathComponent)
+                detail.stringValue = PT("Changes are saved automatically.")
                 detail.toolTip = NativeSnow.overlay(disk).path
             } else {
                 detail.stringValue = PT("Starts from the original disk without loading saved changes. All changes in this session will be discarded.")

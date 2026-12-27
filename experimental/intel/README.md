@@ -283,12 +283,22 @@ capture. Desktop pointing uses the absolute USB tablet by default. Clicks
 and scrolling in the black margins are ignored. A drag that starts inside
 the guest still releases when you let go outside the picture.
 
+In full screen, hold Option and move to the top edge to reveal the Mac
+menu bar. Control-Command-F leaves full screen. When you attach a display,
+the viewer points you to **View → Move to Other Display**.
+
+For large 32-bit CPU framebuffers, the Intel viewer can reuse the last
+published frame when all visible pixels match. Changed frames still follow
+the normal display cadence. A low frame count on an idle desktop is expected.
+
 1. With the guest stopped, select **Machine → Enable Snow Leopard Sharing Tools**
    or tick **Sharing tools** in the machine's settings. A new machine has
    it on.
 2. Start Snow Leopard and log in normally. Once Finder and the Dock
    start, the viewer waits six guest seconds for an existing helper.
-   If absent, it opens PTTOOLS in Finder and runs **Login.command**.
+   If absent, the viewer tries to open **Login.command** on PTTOOLS
+   in Finder. A working older helper stays active until you upgrade it.
+   If Finder only opens the volume, double-click **Login.command**.
    During installation, key presses and clicks are reserved for the
    installer. Wait for **Sharing ready**. You can close the finished
    Terminal window. A saved session keeps the login agent across boots.
@@ -302,14 +312,19 @@ the guest still releases when you let go outside the picture.
      Control-C stops it. Stop it before switching to automatic sharing.
    * **Clear.command** unloads and removes the login helper. It leaves any
      files you have transferred on the Desktop.
-3. Wait for **Sharing ready**. Copied text then follows you, as on the
-   PowerPC machines: the Mac's clipboard goes to Snow Leopard when its
-   window becomes the active one, and Snow Leopard's comes back when you
-   switch away. A newer Mac copy or focus change takes precedence over a
-   late guest reply. An unchanged guest clipboard leaves files and images
-   copied on the Mac in place. **Sharing → Share Clipboard Automatically**
-   turns sync off. The two manual clipboard commands remain available. Plain
-   UTF-8 text up to 1 MiB. Any guest process can access data you send.
+3. Wait for **Sharing ready**. Ptolemy sends changed Mac text when the
+   Snow Leopard window becomes active, when the pointer re-enters the active
+   window, or when you press Command-V. If the guest is still receiving the
+   text, Ptolemy waits up to one second for its confirmation before sending
+   the shortcut. Switching away or copying something newer cancels a pending
+   paste. When you switch away, guest text comes back to the Mac. Late
+   replies cannot overwrite a newer Mac copy. An unchanged guest clipboard
+   leaves Mac files and images in place.
+   **Sharing → Share Clipboard Automatically** turns sync off. Both manual
+   clipboard commands remain available. Sharing supports plain UTF-8 text
+   up to 1 MiB. Any guest process can access data you send.
+   Existing helpers still work. Run **Login.command** on **PTTOOLS** once
+   to update an older installed helper for faster polling and 64 KiB transfers.
 4. Drop files and folders from Finder onto the viewer, or use **Send Files
    to the Machine…** from the viewer's **Sharing** menu or the launcher's
    **Machine** menu. Choose files in the viewer's sheet. A single item
@@ -328,13 +343,25 @@ the guest still releases when you let go outside the picture.
    (`0700`) on unpack. Existing guest destinations, hidden selections,
    names with colons and symbolic links remain unsupported. Only the data
    fork, executable bit and name transfer.
-   A dropped disk image arrives as a file and does not mount.
+   Successive drops and sends queue in order. Choose **Sharing → Cancel All
+   Transfers** to clear pending sends and stop active file preparation,
+   bridge transfers or the update download. Completed copies are kept.
+   When you drop a single supported disk image, choose **Insert** for a
+   read-only disk or **Copy File** for a desktop copy. Without a connected
+   sharing helper, the viewer tries insertion directly.
 
 5. To copy out, choose **Sharing → Get Files from the Machine…**.
    Enter the guest path, for example `~/Desktop/Notes.txt`, then choose
    a destination folder on the Mac. Files are copied as data forks.
    Folders arrive as ZIP archives, including their contents. Keep the file
    or resulting archive under 2 GiB including framing. Existing files are never replaced.
+
+**Sharing → Snow Leopard 10.6.8 Update…** offers Apple's Combo Update.
+In a saved session with NAT, the viewer also offers it when the helper
+reports 10.6 through 10.6.7. Choose **Download** to save the 1.09 GB image
+in the Mac's Downloads folder and queue a copy to the guest desktop.
+Open the image and run the installer yourself in Snow Leopard. Choosing
+**Do Not Ask Again** leaves the menu command available.
 
 Choose **Machine → Shut Down…** to shut Snow Leopard down normally. Background
 automatic clipboard sync is cancelled before shutdown, restart, pause, display
@@ -404,14 +431,25 @@ overlays.
 
 ## Installing Snow Leopard from retail media
 
-A machine needs only a disk and your AppleSMC file. The viewer does what a
+After one-time AppleSMC setup, a machine needs only a disk. The viewer does what a
 Mac's firmware does: it reads `mach_kernel` and the driver cache
 (`/System/Library/Caches/com.apple.kext.caches/Startup/Extensions.mkext`)
 from the HFS+ volume of the machine's disk, through its saved changes, and
 starts that system. `jit/snow-hfs.h` is the reader: partition maps, the
 catalog and extents trees, read-only, on the host. A folder of separate
 boot files is still accepted (`--disk disk.qcow2 mach_kernel
-Extensions.mkext`, or **Boot files** in the settings) and then wins.
+Extensions.mkext`, or **Advanced… → Boot files** in Settings). The installer
+always uses its own files.
+
+Ptolemy uses one AppleSMC file for all Snow Leopard machines. On the first
+launch that needs it, choose a local, owner-only 64-byte file. Change it
+later under **Ptolemy → Choose AppleSMC File…**. The app remembers the
+path, so leave the file in place. Existing installations reuse the saved
+selection or recover a valid path from the old machine list. If the saved
+file is missing or invalid, the launcher checks
+`~/Library/Application Support/Ptolemy/AppleSMC.txt` before prompting.
+A valid `PT_OSK_FILE` overrides the selection for the current process only.
+Saving machine settings requires no AppleSMC file.
 
 To install:
 
@@ -469,10 +507,11 @@ before running the build. The optional i386 component requires an i386-capable
 `ld-classic`. The SDK stays on the build machine. Without it the build omits
 the component. The host uses the shared VideoToolbox decoder.
 
-Enable **Machine → Enable Snow Leopard Sharing Tools**, start a saved
-session and run **Video.command** on the **PTTOOLS** volume inside Snow
-Leopard. Quit and reopen 32-bit QuickTime 7 applications. This installs
-`~/Library/QuickTime/Ptolemy Video.component` for that guest user only.
+Enable **Machine → Enable Snow Leopard Sharing Tools** and start a saved
+session. When the component is bundled, **Login.command** installs it at
+`~/Library/QuickTime/Ptolemy Video.component` if absent. To install it
+manually, run **Video.command** on **PTTOOLS** in Snow Leopard. Quit and
+reopen 32-bit QuickTime 7 applications.
 Move that component out of the folder and reopen applications to uninstall.
 Applications using QuickTime X or a private codec do not use this path.
 
@@ -598,7 +637,7 @@ What the suite found and what was done:
 ## Snow Leopard machines in the launcher
 
 The launcher lists any number of Snow Leopard machines after the PowerPC
-ones. Each has a name, a disk, an optional installer image, its AppleSMC file, and its
+ones. Each has a name, a disk, an optional installer image, and its
 own session, network, display, processor, sharing and sound settings.
 **Machine → Open Snow Leopard…**, or a .qcow2 dropped on the window, adds a
 machine for a disk no machine has yet and selects the existing one
@@ -636,9 +675,8 @@ Open [Ptolemy Native 144](../../../VM-Tests/work/optics/Ptolemy-Native-144.app)
 with the guest stopped. **Fit to Display** now includes 1920×1080.
 Choose **Machine → Snow Leopard Resolution** for a fixed size at next boot.
 
-Sessions are temporary by default. Turn on **Machine → Keep Snow Leopard
-Changes** before starting to store writes in a separate file beside the
-selected disk. For example, Snow.qcow2 gets Snow.qcow2.ptolemy.sqlite.
+**Allow changes** is on by default for new machines. Ptolemy saves writes
+in a separate file next to the disk. For example, Snow.qcow2 gets Snow.qcow2.ptolemy.sqlite.
 This setting applies to subsequent Snow Leopard launches. Each disk has
 its own saved state. The original disk stays read-only. Turning the setting
 off starts a temporary session from the original disk, leaving the saved

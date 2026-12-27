@@ -1,9 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "xnu-image.h"
+#include "snow-cursor.h"
+#ifdef PT_XNU_OPTICS
+#include "../optics/pci-core.h"
+#endif
 int pt_xnu_run(int argc, char **argv);
 bool pt_xnu_frame_pending(void);
 bool pt_xnu_present(const uint8_t *pixels, uint64_t steps, unsigned width, unsigned height);
+bool pt_xnu_window_closed(void);
+#if defined(PT_XNU_PRIMARY) && defined(PT_XNU_OPTICS)
+void pt_xnu_attach_gpu(PtRadeon *card, SnowCursorState *cursor);
+void pt_xnu_detach_gpu(void);
+#endif
 #include "../../../include/hid.h"
 void pt_xnu_pause(bool pause);
 // Target CPU speed in percent (1..100). Pass 0 to query the current speed.

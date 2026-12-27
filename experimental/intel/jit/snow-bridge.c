@@ -22,6 +22,14 @@ void sb_enable(void) { pthread_mutex_lock(&lock); enabled=true; pthread_mutex_un
 static unsigned serial;
 static uint64_t last_poll;
 static int helper;
+static unsigned systemVersion;
+unsigned sb_system(void)
+{
+    pthread_mutex_lock(&lock);
+    unsigned version=systemVersion;
+    pthread_mutex_unlock(&lock);
+    return version;
+}
 static bool updated,wide;
 bool sb_wide(void)
 {
@@ -119,13 +127,14 @@ static SBRegs exchange(SBRegs r)
 {
     SBRegs out={SB_MAGIC,job.id,(uint32_t)job.size,job.kind};
     if (job.kind==SB_TREE64) out.d|=(uint32_t)(job.size>>32)<<8;
-    if (r.a==SB_MAGIC+SB_CAPS) return (SBRegs){SB_MAGIC,0,SB_CHUNK,0};
+    if (r.a==SB_MAGIC+SB_CAPS) return (SBRegs){SB_MAGIC,0,SB_CHUNK,SB_VERSION_TAG};
     if (r.a==SB_MAGIC+SB_POLL) {
         updated=(r.d&0xffff0000u)==SB_CHUNK;
         wide=updated && r.b==SB_TREE64;
         modes=updated ? r.d&65535 : 0;
         last_poll=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1000000000ull;
-        helper=r.c==1 ? 2 : 1;
+        systemVersion=(r.c&0xffff0000u)==SB_VERSION_TAG ? (r.c>>8)&255 : 0;
+        helper=(r.c&255)==1 ? 2 : 1;
         return job.result || (job.kind==SB_TREE64 && !wide) ? (SBRegs){SB_MAGIC,0,0,0} : out;
     }
     if (!job.kind || job.id!=r.b || job.result) return (SBRegs){0};
