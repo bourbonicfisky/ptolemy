@@ -30,6 +30,10 @@ clang -arch arm64 -std=c11 -O2 -Wall -Wextra -Werror jit/test-snow-type.c -o "$w
 "$work/test-type"
 clang -arch arm64 -std=c11 -O2 -Wall -Wextra -Werror jit/test-snow-frame-pace.c -o "$work/test-frame-pace"
 "$work/test-frame-pace"
+clang -arch arm64 -std=c11 -O2 -Wall -Wextra -Werror jit/test-snow-pointer-lead.c -o "$work/test-pointer-lead"
+"$work/test-pointer-lead"
+clang -arch arm64 -std=c11 -O2 -Wall -Wextra -Werror jit/test-snow-beam.c -o "$work/test-beam"
+"$work/test-beam"
 # The host's reader for boot files, against volumes made by this Mac: a
 # GUID table and an Apple partition map, a directory large enough for index
 # nodes, and a file in more than eight pieces.
@@ -68,6 +72,64 @@ if [ -n "${PT_TEST_DESKTOP:-}" ]; then
             /mach_kernel -fragmented /System/Library/Missing -missing /System/Library/Many/Nothing -missing | sed "s/^PASS/PASS $layout/"
         rm -f "$work/mach_kernel" "$work/Other" "$work/File Number 777.txt" "$work/hfs-$layout.dmg" "$work/hfs-$layout.raw.cdr"
     done
+    # The host's writer for the sharing helper, on journaled volumes made by
+    # this Mac: checked by fsck_hfs after every round, then mounted and read.
+    clang -arch arm64 -std=c11 -O1 -g -fsanitize=address,undefined -Wall -Wextra -Werror jit/test-snow-hfs-write.c -o "$work/test-hfs-write"
+    hfs_make() { # name size, then a command run with the volume mounted
+        hdiutil create -quiet -size "$2" -fs HFS+J -layout GPTSPUD -volname "PtolemyWrite$$" "$work/$1.dmg"
+        mounted=$(hdiutil attach -nobrowse -noautoopen "$work/$1.dmg" 2>/dev/null)
+        device=$(printf '%s\n' "$mounted" | awk 'NR==1 {print $1}')
+        volume=$(printf '%s\n' "$mounted" | sed -n 's|.*\(/Volumes/PtolemyWrite.*\)$|\1|p' | head -1)
+        test -d "$volume"
+        mkdir -p "$volume/Library/Application Support" "$volume/Library/LaunchAgents" "$volume/Users/someone/Library/LaunchAgents"
+        if [ -n "${3:-}" ]; then eval "$3"; fi
+        hdiutil detach -quiet "$device"
+        hdiutil convert -quiet -format UDTO -o "$work/$1.raw" "$work/$1.dmg"
+        rm -f "$work/$1.dmg"
+    }
+    hfs_check() {
+        mounted=$(hdiutil attach -nomount -nobrowse -imagekey diskimage-class=CRawDiskImage "$work/$1.raw.cdr" 2>/dev/null)
+        device=$(printf '%s\n' "$mounted" | awk 'NR==1 {print $1}')
+        part=$(printf '%s\n' "$mounted" | awk '/Apple_HFS/ {print $1}')
+        if ! fsck_hfs -fn "$part" > "$work/fsck.log" 2>&1; then cat "$work/fsck.log"; hdiutil detach -quiet "$device"; exit 1; fi
+        hdiutil detach -quiet "$device"
+    }
+    hfs_mount() {
+        mounted=$(hdiutil attach -nobrowse -noautoopen -imagekey diskimage-class=CRawDiskImage "$work/$1.raw.cdr" 2>/dev/null)
+        device=$(printf '%s\n' "$mounted" | awk 'NR==1 {print $1}')
+        volume=$(printf '%s\n' "$mounted" | sed -n 's|.*\(/Volumes/PtolemyWrite.*\)$|\1|p' | head -1)
+        test -d "$volume"
+    }
+    # Enough names in one folder for leaf and index nodes to split.
+    hfs_make stress 400m 'i=0; while [ $i -lt 300 ]; do echo $i > "$volume/Library/LaunchAgents/com.example.agent-$i.plist"; i=$((i+1)); done'
+    round=1
+    while [ $round -le 24 ]; do
+        "$work/test-hfs-write" "$work/stress.raw.cdr" write $round 64
+        hfs_check stress
+        round=$((round+1))
+    done
+    hfs_mount stress
+    "$work/test-hfs-write" "$volume" verify 24 64
+    hdiutil detach -quiet "$device"
+    hfs_make tools 64m
+    "$work/test-hfs-write" "$work/tools.raw.cdr" tools 3 1   # placed
+    hfs_check tools
+    "$work/test-hfs-write" "$work/tools.raw.cdr" tools 2 1   # the bundled one is there
+    "$work/test-hfs-write" "$work/tools.raw.cdr" tools 3 2   # another replaces it
+    hfs_check tools
+    hfs_mount tools
+    "$work/test-hfs-write" "$volume" verify 2 0
+    plutil -lint "$volume/Library/LaunchAgents/org.ptolemy.SnowSharing.plist" >/dev/null
+    hdiutil detach -quiet "$device"
+    "$work/test-hfs-write" "$work/tools.raw.cdr" unclean 0 0
+    "$work/test-hfs-write" "$work/tools.raw.cdr" tools 2 2   # seen on a volume that will not be written
+    "$work/test-hfs-write" "$work/tools.raw.cdr" tools 0 3
+    hfs_make user 64m 'touch "$volume/Users/someone/Library/LaunchAgents/org.ptolemy.SnowSharing.plist"'
+    "$work/test-hfs-write" "$work/user.raw.cdr" tools 1 1    # a user's own
+    hfs_make bare 64m 'rmdir "$volume/Library/LaunchAgents"'
+    "$work/test-hfs-write" "$work/bare.raw.cdr" tools 0 1
+    rm -f "$work/stress.raw.cdr" "$work/tools.raw.cdr" "$work/user.raw.cdr" "$work/bare.raw.cdr"
+    echo "PASS sharing helper placement: placed, kept, replaced, a user's own left alone"
 fi
 if [ -n "${PT_TEST_DESKTOP:-}" ]; then
     clang -arch arm64 -std=c11 -O2 -Wall -Wextra -Werror -fobjc-arc -I../../include \

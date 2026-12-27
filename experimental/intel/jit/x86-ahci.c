@@ -489,6 +489,33 @@ bool snow_disk_read(SnowAHCI *a,uint64_t offset,void *buf,size_t n)
     return ok;
 }
 
+// Host writes before the first command, as one group: a saved session
+// commits them together or not at all.
+bool snow_disk_edit_begin(SnowAHCI *a)
+{
+    SnowDisk *d=a->disk;
+    if (!d || d->pending_header) return false;
+    return !d->saved.db || overlay_sql(&d->saved,"BEGIN IMMEDIATE");
+}
+
+bool snow_disk_write(SnowAHCI *a,uint64_t offset,const void *buf,size_t n)
+{
+    SnowDisk *d=a->disk;
+    if (!d || d->pending_header || !n || offset>d->size || n>d->size-offset) return false;
+    if (!d->saved.db && !prepare_write(d,offset,n)) return false;
+    return transfer(d,offset,(uint8_t *)(uintptr_t)buf,n,true);
+}
+
+bool snow_disk_edit_end(SnowAHCI *a,bool keep)
+{
+    SnowDisk *d=a->disk;
+    if (!d) return false;
+    if (!d->saved.db) return keep;
+    if (keep && overlay_sql(&d->saved,"COMMIT")) return true;
+    overlay_sql(&d->saved,"ROLLBACK");
+    return false;
+}
+
 bool snow_root_guid(SnowAHCI *a,uint8_t guid[16])
 {
     static const uint8_t hfs[16]={0,0x53,0x46,0x48,0,0,0xaa,0x11,

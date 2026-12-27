@@ -78,6 +78,7 @@ int pt_xnu_media_state(void)
 #endif
 #ifdef PT_SNOW_MEDIA
 #include "snow-hfs.h"
+#include "snow-tools-disk.h"
 #include "x86-ahci.h"
 #include <stdio.h>
 #include <sys/disk.h>
@@ -88,6 +89,12 @@ static bool xnu_hfs_disk(void *ctx,uint64_t offset,void *buf,size_t n)
 {
     return snow_disk_read(ctx,offset,buf,n);
 }
+static bool xnu_disk_put(void *ctx,uint64_t offset,const void *buf,size_t n) { return snow_disk_write(ctx,offset,buf,n); }
+static bool xnu_disk_begin(void *ctx) { return snow_disk_edit_begin(ctx); }
+static bool xnu_disk_end(void *ctx,bool keep) { return snow_disk_edit_end(ctx,keep); }
+// The sharing helper is on the startup volume (snow-tools-disk.h): it starts
+// at login, and nothing is typed into the guest to install it.
+static bool xnu_tools_on_disk;
 static bool xnu_hfs_fd(void *ctx,uint64_t offset,void *buf,size_t n)
 {
     // A raw device reads whole sectors: 2048 bytes for a disc.
@@ -131,10 +138,20 @@ void pt_xnu_reset(void) { atomic_store(&xnu_host_reset,true); snow_pause_set(fal
 #include "xnu-usb.h"
 #include "snow-type.h"
 #include "xnu-pointer.h"
+#include "snow-pointer-lead.h"
 // Only reserve the guest keyboard after a positive Finder login signal.
 // Login-window input must neither be blocked nor cancel installation.
 static SnowType xnu_type;
 static _Atomic bool xnu_desktop_up, xnu_tools_pending;
+#if defined(PT_XNU_OPTICS) && defined(PT_XNU_PRIMARY)
+// PT_SNOW_DISPLAY_LOCK=0 keeps the panel's own refresh rate.
+void pt_xnu_display_period(uint64_t picoseconds)
+{
+    static int lock=-1;
+    if (lock<0) { const char *v=getenv("PT_SNOW_DISPLAY_LOCK"); lock=!v || atoi(v)!=0; }
+    atomic_store_explicit(&snow_beam_frame_ps,lock ? picoseconds : 0,memory_order_relaxed);
+}
+#endif
 bool pt_xnu_desktop(void) { return atomic_load_explicit(&xnu_desktop_up,memory_order_relaxed); }
 bool pt_xnu_typing(void)
 {
@@ -1125,8 +1142,9 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
 #ifdef PT_SNOW_BRIDGE
             // Allow the login agent to report itself before offering installation.
             // A helper that can replace itself is brought up to date over the
-            // bridge (sb_offer). The keyboard installs where there is none, and
-            // once replaces an older one in a session that keeps its changes.
+            // bridge (sb_offer). Where the helper could not be put on the disk
+            // before the start (xnu_tools_on_disk), the keyboard installs it,
+            // and once replaces an older one in a session that keeps its changes.
             static int tools_auto=-1;
             static uint64_t tools_since, tools_next, tools_online;
             static unsigned tools_tries;
@@ -1141,10 +1159,19 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
             // The helper names itself a moment after its first poll.
             // While it is replacing itself (3, 4) there is nothing to decide.
             bool settled=helper==2 || (helper==1 && s->ticks-tools_online>=UINT64_C(6000000000));
-            if (tools_auto>0 && settled && (helper==2 || !tools_keep || tools_tries==2)) {
+            if (tools_auto>0 && settled && (helper==2 || !tools_keep || tools_tries==2 || xnu_tools_on_disk)) {
                 atomic_store(&xnu_tools_pending,false);
                 tools_auto=0;
                 puts(helper==2 ? "Sharing helper online" : "Sharing helper online: an older one, left in place");
+            } else if (tools_auto>0 && xnu_tools_on_disk) {
+                // It starts with the user's session. Say so once if it has not.
+                static bool told;
+                if (!pt_xnu_desktop()) tools_since=0;
+                else if (!tools_since) tools_since=s->ticks ? s->ticks : 1;
+                else if (!helper && !told && s->ticks-tools_since>=UINT64_C(240000000000)) {
+                    told=true;
+                    puts("Sharing helper is on the disk but has not started: log out and in, or open Login.command on PTTOOLS");
+                }
             } else if (tools_auto>0 && (!helper || settled)) {
                 if (!pt_xnu_desktop()) {
                     if (tools_since) atomic_store(&xnu_tools_pending,false);
@@ -1437,6 +1464,14 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
                         at+=snprintf(line+at,sizeof line-(size_t)at," gpu asserted=%d blank=%d mask=%d",
                                      b->gpu.asserted,b->gpu.blank,b->gpu.mask);
                         if (s->smp) at+=snprintf(line+at,sizeof line-(size_t)at," route17=%#x",s->smp->routes[34]);
+                        {
+                            // The guest's cursor corner beside the pixel the last control
+                            // pointer report addressed (snow-pointer-lead.h).
+                            uint64_t cur=atomic_load_explicit(&b->gpu.cursor.pos,memory_order_acquire);
+                            at+=snprintf(line+at,sizeof line-(size_t)at," cursor=%d,%d pointer=%d,%d",(int16_t)(cur&0xffff),
+                                         (int16_t)(cur>>16&0xffff),snow_lead_pixel(control_x,XNU_FB_WIDTH),
+                                         snow_lead_pixel(control_y,XNU_FB_HEIGHT));
+                        }
 #endif
                         for (int k=0;k<16 && at>0 && (size_t)at<sizeof line-4;k++) {
                             uint8_t byte=0;
@@ -2296,6 +2331,34 @@ int main(int argc, char **argv)
     if (!valid && installer_source) snow_source_undo(installer_source);
 #endif
     if (!valid && board->disk) snow_detach(board);
+#if defined(PT_XNU_OPTICS) && defined(PT_XNU_PRIMARY)
+    // Without a window there is no display to follow: PT_XNU_DISPLAY_PERIOD_PS
+    // gives the frame time a viewer would ask for, in picoseconds.
+    const char *frame_ps=getenv("PT_XNU_DISPLAY_PERIOD_PS");
+    if (frame_ps) pt_xnu_display_period(strtoull(frame_ps,NULL,10));
+#endif
+#ifdef PT_SNOW_BRIDGE
+    // Before the guest starts: look for the sharing helper on its startup
+    // volume and put it there (PT_SNOW_TOOLS_DISK=0: leave the volume alone).
+    const char *place=getenv("PT_SNOW_TOOLS_DISK");
+    if (valid && disk && !check && getenv("PT_SNOW_TOOLS") && getenv("PT_SNOW_TOOLS_AUTO") &&
+        !getenv("PT_SNOW_INSTALLER") && !getenv("PT_XNU_LOAD_SNAPSHOT") && !(place && !strcmp(place,"0"))) {
+        FILE *f=fopen(getenv("PT_SNOW_TOOLS"),"rb");
+        uint8_t *helper=f ? malloc(1<<20) : NULL;
+        size_t length=helper ? fread(helper,1,1<<20,f) : 0;
+        bool whole=f && length && !ferror(f) && feof(f);
+        if (f) fclose(f);
+        SnowHfs volume;
+        const char *why="the startup volume was not found";
+        int found=whole && snow_hfs_open(&volume,xnu_hfs_disk,board,snow_disk_size(board))
+            ? snow_tools_place(&volume,helper,length,xnu_disk_put,xnu_disk_begin,xnu_disk_end,board,&why) : SNOW_TOOLS_ABSENT;
+        free(helper);
+        xnu_tools_on_disk=found!=SNOW_TOOLS_ABSENT;
+        if (found==SNOW_TOOLS_PLACED) puts("Sharing helper placed on the startup disk");
+        else if (found) printf("Sharing helper already on the startup disk%s\n",found==SNOW_TOOLS_USER ? ", installed by a user" : "");
+        else printf("Sharing helper not placed on the startup disk: %s\n",why);
+    }
+#endif
     if (valid && disk) {
         const char *async_commit=getenv("PT_XNU_ASYNC_COMMIT");
         bool use_worker=async_commit && !strcmp(async_commit,"1");

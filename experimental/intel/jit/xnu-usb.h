@@ -183,6 +183,9 @@ static inline bool snow_usb_tick(SnowBoard *b, uint64_t ticks)
             snow_gpu_irq_sync(g);
             SNOW_GPU_TRACE(g,'B',0);
         }
+        // After the comparison above, which used one rate for both times.
+        if (snow_beam_lock(&snow_beam,xnu_panel,ticks/2,atomic_load_explicit(&snow_beam_frame_ps,memory_order_relaxed)))
+            SNOW_GPU_TRACE(g,'L',(unsigned)(snow_beam.rate/1000000));
 #endif
         b->gpu.guest_ns=ticks/2;
         pt_radeon_service(b->gpu.card,b->gpu.guest_ns);

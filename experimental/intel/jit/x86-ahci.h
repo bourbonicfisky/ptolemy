@@ -36,6 +36,9 @@ bool snow_attach(SnowAHCI *, const char *);
 bool snow_root_guid(SnowAHCI *, uint8_t guid[16]);
 uint64_t snow_disk_size(SnowAHCI *);
 bool snow_disk_read(SnowAHCI *, uint64_t offset, void *buf, size_t n);
+bool snow_disk_edit_begin(SnowAHCI *);
+bool snow_disk_write(SnowAHCI *, uint64_t offset, const void *buf, size_t n);
+bool snow_disk_edit_end(SnowAHCI *, bool keep);
 bool snow_detach(SnowAHCI *);
 // A temporary session's changes across a guest restart. Export writes them to
 // a new unlinked file and returns its descriptor, or -1. Import reads such a

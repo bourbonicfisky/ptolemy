@@ -18,6 +18,7 @@
 #include "../optics/pci-core.h"
 #include "snow-cursor.h"
 #include "snow-frame-pace.h"
+#include "snow-pointer-lead.h"
 #include "snow-upscale.h"
 #include "xnu-pointer.h"
 
@@ -121,6 +122,11 @@ typedef struct {
                 active:(BOOL)active;
 - (void)updateDisplayID:(CGDirectDisplayID)displayID;
 - (void)refreshPeriod:(double)seconds;
+// Where the Mac's pointer is over the guest, as the tablet reports it
+// (xnu_tablet_axis), and whether it is hidden there with its reports going
+// to the guest: the cursor image is then drawn at that place.
+- (void)hostPointerX:(int32_t)x y:(int32_t)y;
+- (void)hostPointerLeads:(BOOL)leads;
 - (void)presentTick;
 - (CGImageRef)copySnapshotImage CF_RETURNS_RETAINED;
 @end
@@ -171,6 +177,11 @@ static CVReturn snow_display_link_cb(CVDisplayLinkRef link, const CVTimeStamp *n
     PtOpticsFrame _held;
     BOOL _hasHeld;
     _Atomic double _refresh; // seconds per display refresh, 0 unknown
+    _Atomic uint32_t _hostAt; // tablet x in the low half, y in the high
+    _Atomic bool _hostLeads;
+    double _refreshMean;
+    SnowPointerLead _lead;
+    uint32_t _curKey;
 }
 @synthesize layer = _layer;
 
@@ -343,6 +354,16 @@ static CVReturn snow_display_link_cb(CVDisplayLinkRef link, const CVTimeStamp *n
     return _fx != nil;
 }
 
+- (void)hostPointerX:(int32_t)x y:(int32_t)y
+{
+    atomic_store_explicit(&_hostAt, (uint32_t)(x & 0xffff) | (uint32_t)(y & 0xffff) << 16, memory_order_relaxed);
+}
+
+- (void)hostPointerLeads:(BOOL)leads
+{
+    atomic_store_explicit(&_hostLeads, leads, memory_order_relaxed);
+}
+
 - (void)refreshPeriod:(double)seconds
 {
     atomic_store_explicit(&_refresh, seconds, memory_order_relaxed);
@@ -370,7 +391,19 @@ static CVReturn snow_display_link_cb(CVDisplayLinkRef link, const CVTimeStamp *n
         // A display that refreshes several times per guest picture holds
         // each one for that many refreshes. One that refreshes once takes
         // the pictures in order instead of only the newest.
-        unsigned hold = snow_pace_hold(atomic_load_explicit(&_refresh, memory_order_relaxed));
+        double refresh = atomic_load_explicit(&_refresh, memory_order_relaxed);
+        unsigned hold = snow_pace_hold(refresh);
+        // One guest frame for every `hold` refreshes of this display: ask the
+        // guest's panel to run at exactly that rate (snow-beam.h). The
+        // measured period wanders by a few parts in a million from callback
+        // to callback, so smooth it.
+        if (refresh > 0.001) {
+            if (!(_refreshMean > 0) || fabs(refresh - _refreshMean) > 0.01 * _refreshMean) _refreshMean = refresh;
+            else _refreshMean += (refresh - _refreshMean) / 512;
+            pt_xnu_display_period((uint64_t)(hold * _refreshMean * 1e12));
+        } else {
+            pt_xnu_display_period(0);
+        }
         PtOpticsFrame rf = {0};
         if (hold == 1 && _hasHeld ? !pt_optics_frame_acquire_after(card, &_held, &rf) : !pt_optics_frame_acquire(card, &rf)) {
             os_unfair_lock_unlock(&_presentLock);
@@ -455,6 +488,9 @@ static CVReturn snow_display_link_cb(CVDisplayLinkRef link, const CVTimeStamp *n
                 _cursorBuf = [_dev newBufferWithBytes:cursor->pixels
                                                length:sizeof cursor->pixels
                                               options:MTLResourceStorageModeShared];
+                uint32_t key = 2166136261u ^ (_curW << 8 | _curH);
+                for (unsigned i = 0; i < 256 * (_curH < 64 ? _curH : 64); i++) key = (key ^ cursor->pixels[i]) * 16777619u;
+                _curKey = key;
             }
             os_unfair_lock_unlock(&cursor->lock);
         }
@@ -477,6 +513,20 @@ static CVReturn snow_display_link_cb(CVDisplayLinkRef link, const CVTimeStamp *n
         p.line = rf.line;
         p.cx = (int16_t)(cpos & 0xffffu);
         p.cy = (int16_t)((cpos >> 16) & 0xffffu);
+        {
+            // The cursor image where the Mac's pointer is (snow-pointer-lead.h).
+            static int lead = -1;
+            if (lead < 0) { const char *v = getenv("PT_SNOW_POINTER_LEAD"); lead = !v || atoi(v) != 0; }
+            uint32_t at = atomic_load_explicit(&_hostAt, memory_order_relaxed);
+            BOOL leads = lead && guestVisible && active && atomic_load_explicit(&_hostLeads, memory_order_relaxed);
+            int left, top;
+            if (snow_lead_place(&_lead, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), _curKey, leads,
+                                snow_lead_pixel((int32_t)(at & 0xffff), rf.width),
+                                snow_lead_pixel((int32_t)(at >> 16), rf.height), p.cx, p.cy, &left, &top)) {
+                p.cx = (int16_t)left;
+                p.cy = (int16_t)top;
+            }
+        }
         p.cw = _curW;
         p.ch = _curH;
         p.visible = guestVisible && active ? 1u : 0u;

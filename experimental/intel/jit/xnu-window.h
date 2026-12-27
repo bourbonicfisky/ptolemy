@@ -30,6 +30,9 @@ int pt_xnu_media_eject(bool force);
 int pt_xnu_media_state(void);
 // CPU thread, once per refresh: whether the guest's cursor is visible.
 void pt_xnu_cursor(bool shown);
+// The time one guest frame should last to match the Mac's display: a whole
+// number of its refreshes, in picoseconds. 0: the panel's own rate.
+void pt_xnu_display_period(uint64_t picoseconds);
 // Whether Finder, the Dock and the window server are running.
 bool pt_xnu_desktop(void);
 // Type the sharing tools installer into the guest, with Finder in front:

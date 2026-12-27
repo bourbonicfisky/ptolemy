@@ -2,6 +2,9 @@
 #pragma once
 #include "../optics/pci-core.h"
 #include "snow-cursor.h"
+#ifdef PT_XNU_PRIMARY
+#include "snow-beam.h"
+#endif
 #include "xnu-image.h"
 #if defined(PT_XNU_PRIMARY) && defined(PT_X86_HVF)
 #include "x86-dbt.h"
@@ -82,9 +85,14 @@ static inline int snow_page(void *opaque, const uint8_t *vram, size_t size,
 // 60A0h: it rises as the last visible line ends. A fixed 60.000 Hz beside a
 // panel of 59.81 Hz (1280x800) slipped a whole frame against the beam every
 // five seconds.
+//
+// The beam itself can follow the Mac's display (snow-beam.h): the viewer
+// stores the frame time it wants, and the device service applies it.
+static SnowBeam snow_beam;
+static _Atomic uint64_t snow_beam_frame_ps;
 static inline uint64_t snow_blank_count(const PtPanelMode *m, uint64_t guest_ns)
 {
-    uint64_t clocks=(uint64_t)((__uint128_t)guest_ns*m->khz/1000000);
+    uint64_t clocks=snow_beam_clocks(&snow_beam,m,guest_ns);
     return (clocks+(uint64_t)m->vfront*m->htotal)/((uint64_t)m->htotal*m->vtotal);
 }
 
@@ -92,7 +100,7 @@ static inline uint64_t snow_blank_count(const PtPanelMode *m, uint64_t guest_ns)
 static inline uint64_t snow_blank_next_ns(const PtPanelMode *m, uint64_t guest_ns)
 {
     uint64_t clocks=(snow_blank_count(m,guest_ns)+1)*((uint64_t)m->htotal*m->vtotal)-(uint64_t)m->vfront*m->htotal;
-    return (uint64_t)(((__uint128_t)clocks*1000000+m->khz-1)/m->khz);
+    return snow_beam_ns(&snow_beam,m,clocks);
 }
 #endif
 
@@ -369,7 +377,7 @@ static inline bool snow_gpu_access(SnowGPU *g, uint64_t pa, unsigned n, uint64_t
         }
         if (!store && n==4) {
             const PtPanelMode *m=xnu_panel;
-            uint64_t clocks=(__uint128_t)g->guest_ns*m->khz/1000000;
+            uint64_t clocks=snow_beam_clocks(&snow_beam,m,g->guest_ns);
             unsigned line=clocks/m->htotal%m->vtotal;
             unsigned end=m->vtotal-m->vfront;
             switch (a) {

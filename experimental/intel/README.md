@@ -17,11 +17,12 @@ For 1080p games with multisampling, use native resolution and 256 MiB
 graphics memory to reduce render target pressure. Reduce the game's
 sampling level if frame pacing suffers.
 
-For an existing guest, an outdated sharing helper is upgraded automatically
-after the desktop settles when automatic tools installation is enabled
-(`PT_SNOW_TOOLS_AUTO=1`). A current helper replaces itself over the sharing
-channel, without the keyboard or a Terminal window; an older one is replaced
-once through the guest keyboard, in a session that keeps its changes. You can
+With automatic tools installation (`PT_SNOW_TOOLS_AUTO=1`, the launcher's
+default) the viewer puts the sharing helper on the startup disk before Snow
+Leopard starts, and replaces an outdated one there, so nothing is typed into
+the guest. A helper a guest user installed replaces itself over the sharing
+channel. Only when the disk cannot be written from outside (it was not shut
+down cleanly) is the helper installed through the guest keyboard. You can
 also use **Sharing → Install Sharing Tools in Snow Leopard…** (or open
 **PTTOOLS → Login.command** inside the guest). Wait for **Sharing ready**.
 In **View → Fit**, **Resize Desktop with Window** asks Snow Leopard to
@@ -297,9 +298,24 @@ the normal display cadence. A low frame count on an idle desktop is expected.
 1. With the guest stopped, select **Machine → Enable Snow Leopard Sharing Tools**
    or tick **Sharing tools** in the machine's settings. A new machine has
    it on.
-2. Start Snow Leopard and log in normally. Once Finder and the Dock
-   start, the viewer waits six guest seconds for an existing helper.
-   If absent, the viewer opens the installer in PTTOOLS' **Install** folder
+2. Start Snow Leopard and log in normally. Before the guest starts, the
+   viewer looks on its startup disk for the helper: a login agent of any
+   user (from **Login.command**), or the machine's own copy in
+   `/Library/Application Support/Ptolemy` with its agent in
+   `/Library/LaunchAgents`. If neither is there it writes the machine's copy,
+   for every user, and it replaces that copy when the app bundles a different
+   helper. The files go into the session's changes like any guest write, all
+   or none of them. The session log says `Sharing helper placed on the
+   startup disk` or `already on the startup disk`, and from then on the
+   viewer only waits for the helper: it never types into the guest.
+   A disk is written only after a clean shutdown (unmounted, journal empty),
+   with free catalog nodes and a free run of blocks; otherwise the log says
+   why it was left alone (`not placed on the startup disk: ...`) and the
+   keyboard is used as before. `PT_SNOW_TOOLS_DISK=0` always leaves the disk
+   alone. To remove the machine's copy, delete those two files in the guest
+   as an administrator and turn sharing off for the machine.
+   With the keyboard: once Finder and the Dock start, the viewer waits for
+   an existing helper. If absent, it opens the installer in PTTOOLS' **Install** folder
    from Finder's menus: a new window, Go to Folder, as Icons, Select All,
    Open. It tries twice, 45 guest seconds apart. A helper installed by an
    older Ptolemy is replaced the same way, once, when the session keeps its
@@ -573,6 +589,27 @@ animation on a 120 Hz panel alternated between one and three refreshes
 whenever a frame arrived a millisecond late. The pointer still moves at
 every host refresh.
 
+The viewer also asks the guest's panel to refresh in step with the Mac's
+display: one guest frame for exactly four refreshes at 240 Hz, two at 120 Hz,
+one at 60 Hz ([snow-beam.h](jit/snow-beam.h)). The panel's pixel clock is
+bent by up to 1.5% for this (1280x800 runs at 59.81 Hz by itself), and the
+beam the guest reads never jumps when the rate changes. Before, the guest's
+frames slid past the display's refreshes and a steady animation hitched once
+every second or two. `PT_SNOW_DISPLAY_LOCK=0` keeps the panel's own rate; a
+headless run takes the frame time from `PT_XNU_DISPLAY_PERIOD_PS`.
+
+The guest's cursor image is drawn where the Mac's pointer is, not where the
+guest last placed it: a pointer report takes a USB poll, the guest's window
+server and a refresh to come back as a cursor position, and the image
+trailed the hand by that much. The offset between the image's corner and
+the point that follows the mouse is learned per image whenever hand and
+cursor have both come to rest ([snow-pointer-lead.h](jit/snow-pointer-lead.h)).
+An image not yet learned, a captured mouse, and a program that keeps the
+cursor somewhere else show the guest's own position.
+`PT_SNOW_POINTER_LEAD=0` always shows the guest's position.
+`PT_SNOW_PACE_TRACE=1` prints, every few seconds, how many refreshes the
+pictures stayed on screen.
+
 Translations of 32-bit programs under the hypervisor are discarded when
 the translator evicts the bank that tracks their pages. A desktop keeps
 more than the 64 banks busy, since each address space has kernel and user
@@ -586,7 +623,7 @@ it had translated before.
 `OPTICS_FRAME_TRACE=<file>` in a profile build writes one line per display
 event with host and guest microseconds: `B` interrupt raised, `R` status
 read, `C` acknowledged, `K` ring kick, `E` ring drained, `S` snapshot
-started, `F` frame published. `<file>.cpu` holds the boot processor's idle
+started, `F` frame published, `L` panel rate changed (kHz). `<file>.cpu` holds the boot processor's idle
 time, step count, translation time, flush counts and the causes of
 discarded translations at every device service.
 

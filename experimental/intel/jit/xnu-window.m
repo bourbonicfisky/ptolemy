@@ -399,6 +399,9 @@ static NSCursor *snow_blank_cursor(void)
 }
 - (void)updateHostCursor
 {
+#ifdef PT_XNU_OPTICS
+    if (_captured || !self.window) [metalPresenter hostPointerLeads:NO];
+#endif
     if (_captured || !self.window) return;
     NSCursor *blank=snow_blank_cursor();
     BOOL hide=NO;
@@ -410,6 +413,9 @@ static NSCursor *snow_blank_cursor(void)
         NSPoint p=[self convertPoint:self.window.mouseLocationOutsideOfEventStream fromView:nil];
         hide=(inWin && NSPointInRect(p,[self imageRect])) || buttons!=0;
     }
+#ifdef PT_XNU_OPTICS
+    [metalPresenter hostPointerLeads:hide];
+#endif
     if (hide) {
         if (NSCursor.currentCursor!=blank) [blank set];
     } else if (NSCursor.currentCursor==blank) {
@@ -669,6 +675,9 @@ static NSCursor *snow_blank_cursor(void)
     pthread_mutex_lock(&inputLock);
     if (inputs) pt_hid_pointer(inputs+PT_HID_TABLET,buttons,ax,ay,0);
     pthread_mutex_unlock(&inputLock);
+#ifdef PT_XNU_OPTICS
+    [metalPresenter hostPointerX:ax y:ay];
+#endif
 }
 // Hit-test a press once. A drag that started inside must finish even if
 // the pointer crosses a letterbox bar or leaves the window before mouseUp.
