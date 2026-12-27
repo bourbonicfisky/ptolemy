@@ -4,6 +4,8 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/file.h>
+#include <sys/stat.h>
+#include <mach-o/dyld.h>
 #include "jit/snow-unpack.h"
 #include "optics/rv-modes.h"
 extern int IOPMAssertionCreateWithName(CFStringRef,uint32_t,CFStringRef,uint32_t *);
@@ -17,14 +19,26 @@ static bool saveFile(uint8_t *data,unsigned n)
 {
     // A single UTF-8 leaf followed by NUL and the unmodified file contents.
     uint8_t *end=memchr(data,0,n);
-    if (!end || end==data || end-data>255 || *data=='.' ||
-        memchr(data,'/',end-data) || memchr(data,':',end-data)) return false;
+    if (!end || end==data || end-data>255 || !strcmp((char *)data,".") || !strcmp((char *)data,"..") ||
+        memchr(data,'/',end-data)) return false;
     NSString *name=[NSString stringWithUTF8String:(char *)data];
     if (!name) return false;
     NSString *dir=[NSSearchPathForDirectoriesInDomains(NSDesktopDirectory,NSUserDomainMask,YES) lastObject];
-    const char *path=[[dir stringByAppendingPathComponent:name] fileSystemRepresentation];
-    if (!path) return false;
-    int fd=open(path,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600);
+    // A taken name gets the next free number.
+    const char *path=NULL;
+    int fd=-1;
+    for (unsigned k=1;fd<0 && k<1000;k++) {
+        NSString *leaf=name;
+        if (k>1) {
+            NSString *ext=[name pathExtension];
+            leaf=[[name stringByDeletingPathExtension] stringByAppendingFormat:@" %u",k];
+            if ([ext length]) leaf=[leaf stringByAppendingPathExtension:ext];
+        }
+        path=[[dir stringByAppendingPathComponent:leaf] fileSystemRepresentation];
+        if (!path) return false;
+        fd=open(path,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600);
+        if (fd<0 && errno!=EEXIST) return false;
+    }
     if (fd<0) return false;
     unsigned at=(unsigned)(end-data)+1;
     while (at<n) {
@@ -134,6 +148,50 @@ static bool exportItem(unsigned id,NSData *request)
     return ok;
 }
 
+// The login agent replaces its own file with the host's bundled helper and
+// starts it. Only the copy Login.command installed is ever written: a
+// helper run from PTTOOLS is the bundled one already.
+static char selfPath[PATH_MAX];
+static bool installed;
+static uint32_t selfCRC(void)
+{
+    char raw[PATH_MAX];
+    uint32_t size=sizeof raw;
+    if (_NSGetExecutablePath(raw,&size) || !realpath(raw,selfPath)) { selfPath[0]=0; return 0; }
+    NSString *agent=[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/Ptolemy/SnowSharing"];
+    char want[PATH_MAX];
+    installed=agent.fileSystemRepresentation && realpath(agent.fileSystemRepresentation,want) && !strcmp(want,selfPath);
+    NSData *image=[NSData dataWithContentsOfFile:[NSString stringWithUTF8String:selfPath]];
+    return image.length ? sb_crc(image.bytes,image.length) : 0;
+}
+static bool replaceSelf(SBRegs job)
+{
+    if (!installed || !bulk || !job.c || job.c>(16u<<20)) return false;
+    char tmp[PATH_MAX];
+    if (snprintf(tmp,sizeof tmp,"%s.new",selfPath)>=(int)sizeof tmp) return false;
+    unlink(tmp);
+    int fd=open(tmp,O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW,0700);
+    if (fd<0) return false;
+    unsigned left=job.c;
+    bool ok=true;
+    while (ok && left) {
+        unsigned n=MIN(SB_CHUNK,left);
+        ok=chunk(SB_BULK_READ,job.b,n);
+        for (unsigned at=0;ok && at<n;) {
+            ssize_t count=write(fd,window+at,n-at);
+            if (count<0 && errno==EINTR) continue;
+            if (count<=0) ok=false;
+            else at+=(unsigned)count;
+        }
+        left-=n;
+    }
+    // A Mach-O for this processor, complete on the disk, before it takes the name.
+    uint32_t magic=0;
+    ok=ok && pread(fd,&magic,4,0)==4 && magic==0xfeedfacf && !fsync(fd);
+    ok=!close(fd) && ok && !rename(tmp,selfPath);
+    if (!ok) unlink(tmp);
+    return ok;
+}
 static unsigned desktopModes(void)
 {
     CFArrayRef modes=CGDisplayCopyAllDisplayModes(CGMainDisplayID(),NULL);
@@ -182,6 +240,7 @@ static bool transfer(SBRegs job)
             [NSSearchPathForDirectoriesInDomains(NSDesktopDirectory,NSUserDomainMask,YES) lastObject]);
     }
     if (job.d==SB_DISPLAY) return switchDisplay(job);
+    if (job.d==SB_UPDATE) return replaceSelf(job);
     if (job.d==SB_TREE && bulk && job.c<=SB_MAX)
         return unpackTree((SnowTree){.remaining=job.c,.id=job.b,.fill=fill},
             [NSSearchPathForDirectoriesInDomains(NSDesktopDirectory,NSUserDomainMask,YES) lastObject]);
@@ -192,6 +251,14 @@ static bool transfer(SBRegs job)
             job.d==SB_RESTART ? @"tell application \"System Events\" to restart" :
             @"tell application \"System Events\" to shut down"] autorelease];
         return [script executeAndReturnError:NULL]!=nil;
+    }
+    if (job.d==SB_PICK && !job.c) {
+        // What is selected in the Finder, for the host's Get Files sheet.
+        NSAppleScript *script=[[[NSAppleScript alloc] initWithSource:
+            @"tell application \"Finder\"\nset out to \"\"\nrepeat with i in (get selection as alias list)\n"
+            @"set out to out & POSIX path of i & linefeed\nend repeat\nreturn out\nend tell"] autorelease];
+        NSString *paths=[[script executeAndReturnError:NULL] stringValue];
+        return paths && reply(job.b,[paths dataUsingEncoding:NSUTF8StringEncoding]);
     }
     NSPasteboard *pb=[NSPasteboard generalPasteboard];
     if (job.d==SB_GET) {
@@ -230,10 +297,13 @@ int main(void)
     if (call(SB_POLL,0,0,0).a!=SB_MAGIC) return 0;
     NSAutoreleasePool *pool=[NSAutoreleasePool new];
     NSString *lock=[NSTemporaryDirectory() stringByAppendingPathComponent:@"pt-snow-share.lock"];
+    // Closed by exec, so a replacement can take the lock.
     int fd=open(lock.fileSystemRepresentation,O_CREAT|O_RDWR|O_NOFOLLOW,0600);
-    if (fd<0 || flock(fd,LOCK_EX|LOCK_NB)) return 1;
+    if (fd<0 || fcntl(fd,F_SETFD,FD_CLOEXEC) || flock(fd,LOCK_EX|LOCK_NB)) return 1;
     SBRegs host=call(SB_CAPS,0,0,0);
     bulk=host.c==SB_CHUNK;
+    uint32_t crc=selfCRC();
+    if (selfPath[0]) call(SB_CAPS,SB_HELPER_TAG,crc,SB_F_TREE|SB_F_PICK);
     unsigned version=0;
     if (host.d==SB_VERSION_TAG) {
         NSDictionary *info=[NSDictionary dictionaryWithContentsOfFile:@"/System/Library/CoreServices/SystemVersion.plist"];
@@ -260,6 +330,10 @@ int main(void)
             // Start.command runs inside Terminal. A live foreground task
             // can make Terminal ask before quitting during logout.
             if (ok && (job.d==SB_SHUTDOWN || job.d==SB_RESTART) && isatty(STDIN_FILENO)) return 0;
+            if (ok && job.d==SB_UPDATE) {
+                char *const args[]={selfPath,NULL};
+                execv(selfPath,args);
+            }
         }
         // Poll only the bridge. The pasteboard is read on a host request.
         usleep(50000);

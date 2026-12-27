@@ -8,10 +8,11 @@
 #include <unistd.h>
 #include <sys/mman.h>
 #include <stdio.h>
+#include <sys/xattr.h>
 
 // Snapshot selections in a private, unlinked file. Keep a bounded buffer
 // while packing, then lend a read-only mapping to the bulk bridge.
-typedef struct { int fd; uint64_t length,limit; __unsafe_unretained NSProgress *operation; uint8_t buffer[SB_CHUNK]; } SnowPack;
+typedef struct { int fd; uint64_t length,limit; unsigned features; __unsafe_unretained NSProgress *operation; uint8_t buffer[SB_CHUNK]; } SnowPack;
 static BOOL packWrite(SnowPack *out,const void *src,size_t n)
 {
     if (out->operation.cancelled || n>out->limit-out->length) return NO;
@@ -31,8 +32,9 @@ static BOOL packWrite(SnowPack *out,const void *src,size_t n)
 static BOOL packHeader(SnowPack *out,NSString *leaf,uint64_t size,BOOL exec)
 {
     NSData *name=[leaf dataUsingEncoding:NSUTF8StringEncoding];
-    if (!name.length || name.length>255 || [leaf hasPrefix:@"."] ||
-        [leaf containsString:@":"] || [leaf containsString:@"/"]) return NO;
+    BOOL plain=!(out->features&SB_F_TREE);
+    if (!name.length || name.length>255 || [leaf isEqualToString:@"."] || [leaf isEqualToString:@".."] ||
+        (plain && ([leaf hasPrefix:@"."] || [leaf containsString:@":"])) || [leaf containsString:@"/"]) return NO;
     uint32_t tag=size==UINT64_MAX ? SB_DIR : exec ? SB_EXEC : size>SB_MAX ? SB_WIDE : (uint32_t)size;
     return packWrite(out,&tag,4) && ((tag!=SB_WIDE && tag!=SB_EXEC) || packWrite(out,&size,8)) &&
            packWrite(out,name.bytes,name.length) && packWrite(out,"",1);
@@ -42,13 +44,45 @@ static BOOL packEnd(SnowPack *out)
     uint32_t end=SB_END;
     return packWrite(out,&end,4);
 }
+// The Finder information and the resource fork of the node just written,
+// for a helper that takes them. Other attributes stay on the Mac.
+static BOOL packAttributes(SnowPack *out,int fd,BOOL fork)
+{
+    if (!(out->features&SB_F_TREE)) return YES;
+    uint32_t tag=SB_ATTR;
+    uint8_t info[32];
+    if (fgetxattr(fd,XATTR_FINDERINFO_NAME,info,sizeof info,0,0)==sizeof info) {
+        uint64_t n=sizeof info;
+        if (!packWrite(out,&tag,4) || !packWrite(out,"\0",1) || !packWrite(out,&n,8) || !packWrite(out,info,sizeof info)) return NO;
+    }
+    ssize_t size=fork ? fgetxattr(fd,XATTR_RESOURCEFORK_NAME,NULL,0,0,0) : 0;
+    if (size<=0) return YES;
+    uint64_t n=(uint64_t)size;
+    if (!packWrite(out,&tag,4) || !packWrite(out,"\1",1) || !packWrite(out,&n,8)) return NO;
+    for (uint64_t at=0;at<n;) {
+        ssize_t got=fgetxattr(fd,XATTR_RESOURCEFORK_NAME,out->buffer,MIN(n-at,SB_CHUNK),(uint32_t)at,0);
+        if (got<=0 || !packWrite(out,out->buffer,got)) return NO;
+        at+=got;
+    }
+    return YES;
+}
 static BOOL packNode(SnowPack *out,int parent,const char *path,NSString *leaf,
                      unsigned depth,unsigned *count)
 {
     if (depth>SB_DEPTH || ++*count>SB_ITEMS || !path || !leaf) return NO;
     struct stat st;
-    if (fstatat(parent,path,&st,AT_SYMLINK_NOFOLLOW) ||
-        !(S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) return NO;
+    if (fstatat(parent,path,&st,AT_SYMLINK_NOFOLLOW)) return NO;
+    if (S_ISLNK(st.st_mode) && (out->features&SB_F_TREE)) {
+        // The link itself, never what it points to.
+        char target[SB_LINK_MAX+1];
+        ssize_t n=readlinkat(parent,path,target,sizeof target);
+        NSData *name=[leaf dataUsingEncoding:NSUTF8StringEncoding];
+        uint32_t tag=SB_LINK, length=(uint32_t)n;
+        return n>0 && n<=SB_LINK_MAX && name.length && name.length<=255 && ![leaf containsString:@"/"] &&
+            packWrite(out,&tag,4) && packWrite(out,name.bytes,name.length) && packWrite(out,"",1) &&
+            packWrite(out,&length,4) && packWrite(out,target,n);
+    }
+    if (!(S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) return NO;
     int fd=openat(parent,path,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
     if (fd<0) return NO;
     BOOL ok=NO;
@@ -63,7 +97,7 @@ static BOOL packNode(SnowPack *out,int parent,const char *path,NSString *leaf,
                 left-=n;
             }
             struct stat after;
-            ok=!left && !fstat(fd,&after) && after.st_size==st.st_size;
+            ok=!left && !fstat(fd,&after) && after.st_size==st.st_size && packAttributes(out,fd,YES);
         } else if (S_ISDIR(st.st_mode) && packHeader(out,leaf,UINT64_MAX,NO)) {
             DIR *dir=fdopendir(fd);
             if (dir) {
@@ -71,8 +105,9 @@ static BOOL packNode(SnowPack *out,int parent,const char *path,NSString *leaf,
                     if (out->operation.cancelled) break;
                     errno=0;
                     struct dirent *entry=readdir(dir);
-                    if (!entry) { ok=!errno && packEnd(out); break; }
-                    if (entry->d_name[0]=='.') continue;
+                    if (!entry) { ok=!errno && packEnd(out) && packAttributes(out,fd,NO); break; }
+                    if (!strcmp(entry->d_name,".") || !strcmp(entry->d_name,"..") || !strcmp(entry->d_name,".DS_Store") ||
+                        (entry->d_name[0]=='.' && !(out->features&SB_F_TREE))) continue;
                     NSString *name=[NSString stringWithUTF8String:entry->d_name];
                     if (!packNode(out,fd,entry->d_name,name,depth+1,count)) break;
                 }
@@ -95,7 +130,7 @@ static BOOL packSelections(SnowPack *out,NSArray<NSURL *> *urls)
     if (urls.count>1) {
         for (NSURL *url in urls) {
             NSString *leaf=url.lastPathComponent;
-            if (!url.isFileURL || !leaf.length || [leaf hasPrefix:@"."]) return NO;
+            if (!url.isFileURL || !leaf.length || ([leaf hasPrefix:@"."] && !(out->features&SB_F_TREE))) return NO;
             [reserved addObject:leaf.lowercaseString.precomposedStringWithCanonicalMapping];
         }
         count=1;
@@ -126,11 +161,11 @@ static BOOL packSelections(SnowPack *out,NSArray<NSURL *> *urls)
     if (urls.count>1 && !packEnd(out)) return NO;
     return YES;
 }
-static NSData *packDropOperation(NSArray<NSURL *> *urls,uint64_t limit,NSProgress *operation)
+static NSData *packDropOperation(NSArray<NSURL *> *urls,uint64_t limit,NSProgress *operation,unsigned features)
 {
     FILE *file=tmpfile();
     if (!file) return nil;
-    SnowPack out={.fd=fileno(file),.operation=operation,.limit=MIN(limit,SB_TREE_MAX)};
+    SnowPack out={.fd=fileno(file),.operation=operation,.limit=MIN(limit,SB_TREE_MAX),.features=features};
     void *bytes=MAP_FAILED;
     if (fcntl(out.fd,F_SETFD,FD_CLOEXEC)==0 && packSelections(&out,urls))
         bytes=mmap(NULL,out.length,PROT_READ,MAP_PRIVATE,out.fd,0);
@@ -143,5 +178,5 @@ static NSData *packDropOperation(NSArray<NSURL *> *urls,uint64_t limit,NSProgres
 
 static inline NSData *packDrop(NSArray<NSURL *> *urls,uint64_t limit)
 {
-    return packDropOperation(urls,limit,nil);
+    return packDropOperation(urls,limit,nil,0);
 }

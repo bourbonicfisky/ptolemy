@@ -34,6 +34,12 @@ int main(void)
     assert(snow_type_tick(&t,NULL,now+=300000000) && count==22 && !snow_type_busy(&t)); // finished exactly once
     assert(!snow_type_tick(&t,NULL,now+=300000000));
     assert(snow_type_start(&t,"a"));
+    // Command with a digit, and Escape.
+    SnowType u={0};
+    count=0;
+    assert(!snow_type_valid("^-") && snow_type_start(&u,"\033^1"));
+    assert(!snow_type_tick(&u,NULL,1) && count==2 && log_usage[0]==41 && log_down[0]==1 && !log_down[1]);
+    assert(!snow_type_tick(&u,NULL,300000001) && count==6 && log_usage[2]==227 && log_usage[3]==30 && log_usage[5]==227);
     puts("PASS keyboard script: modifiers, shifted characters, guest-time spacing and one script at a time");
     return 0;
 }

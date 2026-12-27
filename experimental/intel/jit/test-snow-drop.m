@@ -74,7 +74,6 @@ int main(void)
         assert(packet && !unpackDrop(packet.bytes,(unsigned)packet.length-1,desktop));
         assert([fm contentsOfDirectoryAtPath:desktop error:NULL].count==0);
         assert(unpackDrop(packet.bytes,(unsigned)packet.length,desktop));
-        assert(!unpackDrop(packet.bytes,(unsigned)packet.length,desktop));
         assert([data isEqual:[NSData dataWithContentsOfFile:[desktop stringByAppendingPathComponent:@"café/folder/file"]]]);
         NSData *multi=packDrop(@[url,[NSURL fileURLWithPath:file]],SB_TREE_MAX);
         assert(multi && unpackDrop(multi.bytes,(unsigned)multi.length,desktop));
@@ -124,6 +123,67 @@ int main(void)
         struct stat bst;
         assert(!stat([desktop stringByAppendingPathComponent:@"Sample.app/Contents/MacOS/Sample"].fileSystemRepresentation,&bst) && (bst.st_mode&0100));
         assert(!stat([desktop stringByAppendingPathComponent:@"café/folder/file"].fileSystemRepresentation,&bst) && !(bst.st_mode&0111));
+        // A taken name is numbered, never replaced or merged.
+        assert(unpackDrop(packet.bytes,(unsigned)packet.length,desktop) && unpackDrop(packet.bytes,(unsigned)packet.length,desktop));
+        assert([data isEqual:[NSData dataWithContentsOfFile:[desktop stringByAppendingPathComponent:@"café 3/folder/file"]]]);
+        NSData *single=packDrop(@[[NSURL fileURLWithPath:one]],SB_TREE_MAX);
+        assert(unpackDrop(single.bytes,(unsigned)single.length,desktop) && unpackDrop(single.bytes,(unsigned)single.length,desktop));
+        assert([data isEqual:[NSData dataWithContentsOfFile:[desktop stringByAppendingPathComponent:@"Note 2.txt"]]]);
+        puts("PASS a name taken on the Desktop gets the next number");
+        // For a helper that takes them: links as links, hidden names, a
+        // colon (the Finder's slash), Finder information and resource forks.
+        NSString *rich=[root stringByAppendingPathComponent:@"Rich"];
+        assert([fm createDirectoryAtPath:[rich stringByAppendingPathComponent:@"sub"] withIntermediateDirectories:YES attributes:nil error:NULL]);
+        NSString *forked=[rich stringByAppendingPathComponent:@"a:b"];
+        assert([data writeToFile:forked atomically:YES] && [data writeToFile:[rich stringByAppendingPathComponent:@".hidden"] atomically:YES]);
+        assert([data writeToFile:[rich stringByAppendingPathComponent:@".DS_Store"] atomically:YES]);
+        assert(!symlink("sub/../a:b",[rich stringByAppendingPathComponent:@"link"].fileSystemRepresentation));
+        assert(!symlink("/nowhere/at all",[rich stringByAppendingPathComponent:@"sub/dangling"].fileSystemRepresentation));
+        NSMutableData *fork=[NSMutableData dataWithLength:SB_CHUNK*2+17];
+        for (NSUInteger i=0;i<fork.length;i++) ((uint8_t *)fork.mutableBytes)[i]=(uint8_t)(i*13+i/251);
+        uint8_t info[32]={'T','E','X','T','t','t','x','t',1};
+        assert(!setxattr(forked.fileSystemRepresentation,XATTR_RESOURCEFORK_NAME,fork.bytes,fork.length,0,0));
+        assert(!setxattr(forked.fileSystemRepresentation,XATTR_FINDERINFO_NAME,info,32,0,0));
+        assert(!setxattr(forked.fileSystemRepresentation,"org.example.private","x",1,0,0));
+        uint8_t folderInfo[32]={0,0,0,0,0,0,0,0,0x04}; // a custom icon flag
+        assert(!setxattr(rich.fileSystemRepresentation,XATTR_FINDERINFO_NAME,folderInfo,32,0,0));
+        assert(!packDrop(@[[NSURL fileURLWithPath:rich]],SB_TREE_MAX)); // an older helper: refused as before
+        NSData *richPkt=packDropOperation(@[[NSURL fileURLWithPath:rich]],SB_TREE_MAX,nil,SB_F_TREE);
+        assert(richPkt);
+        for (unsigned cut=1;cut<richPkt.length;cut+=97) assert(!unpackDrop(richPkt.bytes,cut,desktop)); // every truncation fails whole
+        assert(unpackDrop(richPkt.bytes,(unsigned)richPkt.length,desktop));
+        NSString *got=[desktop stringByAppendingPathComponent:@"Rich"];
+        char target[64]={0};
+        assert(readlink([got stringByAppendingPathComponent:@"link"].fileSystemRepresentation,target,63)==10 && !strcmp(target,"sub/../a:b"));
+        memset(target,0,sizeof target);
+        assert(readlink([got stringByAppendingPathComponent:@"sub/dangling"].fileSystemRepresentation,target,63)==15);
+        assert([data isEqual:[NSData dataWithContentsOfFile:[got stringByAppendingPathComponent:@".hidden"]]]);
+        assert(![fm fileExistsAtPath:[got stringByAppendingPathComponent:@".DS_Store"]]);
+        const char *gf=[got stringByAppendingPathComponent:@"a:b"].fileSystemRepresentation;
+        NSMutableData *back=[NSMutableData dataWithLength:fork.length];
+        uint8_t backInfo[32];
+        assert(getxattr(gf,XATTR_RESOURCEFORK_NAME,back.mutableBytes,back.length,0,0)==(ssize_t)fork.length && [back isEqual:fork]);
+        assert(getxattr(gf,XATTR_FINDERINFO_NAME,backInfo,32,0,0)==32 && !memcmp(info,backInfo,32));
+        assert(getxattr(gf,"org.example.private",backInfo,32,0,0)<0);
+        assert(getxattr(got.fileSystemRepresentation,XATTR_FINDERINFO_NAME,backInfo,32,0,0)==32 && backInfo[8]==4);
+        assert([data isEqual:[NSData dataWithContentsOfFile:[NSString stringWithUTF8String:gf]]]);
+        // A selected link or hidden file on its own.
+        NSData *lone=packDropOperation(@[[NSURL fileURLWithPath:[rich stringByAppendingPathComponent:@"link"]]],SB_TREE_MAX,nil,SB_F_TREE);
+        assert(lone && unpackDrop(lone.bytes,(unsigned)lone.length,desktop));
+        struct stat lst;
+        assert(!lstat([desktop stringByAppendingPathComponent:@"link"].fileSystemRepresentation,&lst) && S_ISLNK(lst.st_mode));
+        // Nothing is written through a link, and an attribute needs its node.
+        uint8_t through[64]; uint32_t w=SB_DIR; unsigned q=0;
+        memcpy(through+q,&w,4); q+=4; memcpy(through+q,"d",2); q+=2;
+        w=SB_LINK; memcpy(through+q,&w,4); q+=4; memcpy(through+q,"l",2); q+=2; w=1; memcpy(through+q,&w,4); q+=4; through[q++]='/';
+        w=0; memcpy(through+q,&w,4); q+=4; memcpy(through+q,"l",2); q+=2; // a second node named as the link
+        w=SB_END; memcpy(through+q,&w,4); q+=4;
+        assert(!unpackDrop(through,q,desktop) && ![fm fileExistsAtPath:[desktop stringByAppendingPathComponent:@"d"]]);
+        uint8_t orphan[]={0xfa,0xff,0xff,0xff,0, 32,0,0,0,0,0,0,0};
+        assert(!unpackDrop(orphan,sizeof orphan,desktop));
+        const uint8_t dots[]={0,0,0,0,'.','.',0};
+        assert(!unpackDrop(dots,sizeof dots,desktop));
+        puts("PASS links kept as links, hidden names, colons, Finder information and resource forks");
         if (getenv("PT_TEST_DVD")) dvdDrop(root,desktop);
         assert([fm removeItemAtPath:root error:NULL]);
         puts("PASS nested, multiple, Unicode, binary, truncated, duplicate, traversal and symlink drops");

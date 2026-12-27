@@ -228,6 +228,27 @@ static OpticsStateResult r500_filter(const OpticsR300State *s, unsigned first, u
 
 #include "r500_lower.h"
 
+/* The instructions first..end for the decoder (PT_R2_R500_US), as they are but for the jump address of a flow
+ * control instruction (type 2; US_FC_ADDR 24:16, a code address while US_CODE_OFFSET is 0, which the callers
+ * require): it becomes the number of the instruction in this image, so that a program is the same program
+ * wherever the driver puts it. An address before the program has no such number and is refused here. */
+static OpticsStateResult r500_direct(const OpticsR300State *s, unsigned first, unsigned end, OpticsR300Program *out) {
+    memset(out, 0, sizeof *out);
+    out->words[0] = PT_R2_R500_US;
+    out->count = 3 + 6 * (end - first + 1);
+    memcpy(out->words + 3, s->code + first, (out->count - 3) * sizeof(uint32_t));
+    for (unsigned i = 0; i <= end - first; i++) {
+        uint32_t *v = out->words + 3 + 6 * i;
+        if ((v[0] & 3) != 2)
+            continue;
+        unsigned address = v[3] >> 16 & 511;
+        if (address < first)
+            return OPTICS_STATE_UNSUPPORTED;
+        v[3] = (v[3] & ~(511u << 16)) | (address - first) << 16;
+    }
+    return OPTICS_STATE_OK;
+}
+
 /* Lower straight-line single-target MAD with a zero addend and an
  * optional 2D LD or projected lookup to the shared shader decoder. */
 static OpticsStateResult r500_known(const OpticsR300State *s, OpticsR300Program *out) {
@@ -270,11 +291,7 @@ static OpticsStateResult r500_known(const OpticsR300State *s, OpticsR300Program 
         }
         if (reads < 2 && !projected && !single_mad)
             return result;
-        out->words[0] = PT_R2_R500_US;
-        out->words[1] = out->words[2] = 0;
-        out->count = 3 + 6 * (end - first + 1);
-        memcpy(out->words + 3, s->code + first, (out->count - 3) * sizeof(uint32_t));
-        return OPTICS_STATE_OK;
+        return r500_direct(s, first, end, out);
     }
     if (s->written[first] != 6 || s->written[end] != 6)
         return OPTICS_STATE_UNKNOWN;
@@ -356,8 +373,9 @@ static OpticsStateResult r500_known(const OpticsR300State *s, OpticsR300Program 
     return OPTICS_STATE_OK;
 }
 /* The program in the registers. The shapes r500_known recognizes keep their lowering to R300 banks; every other
- * straight-line program goes to the decoder as it is (PT_R2_R500_US and its instructions), which accepts what it
- * can express and refuses the rest: flow control, predication, several targets, depth output. The X1000 driver
+ * program goes to the decoder as it is (PT_R2_R500_US and its instructions), which accepts what it can express
+ * (depth output, an output target, IF/ELSE/ENDIF on the ALU result) and refuses the rest: loops, subroutine
+ * calls, predication, a lookup, derivative or depth output inside a conditional (shader_decode.c). The X1000 driver
  * compiles ARB fragment programs, GLSL and Core Image's kernels to such programs; before, a draw with one that
  * was not a known shape was refused (the graphics suite, guest-gfx.m: 14 of its 44 tests). */
 static OpticsStateResult r500_program(const OpticsR300State *s, OpticsR300Program *out) {
@@ -371,11 +389,7 @@ static OpticsStateResult r500_program(const OpticsR300State *s, OpticsR300Progra
     for (unsigned i = first; i <= end; i++)
         if (s->written[i] != 6)
             return OPTICS_STATE_UNKNOWN;
-    memset(out, 0, sizeof *out);
-    out->words[0] = PT_R2_R500_US;
-    out->count = 3 + 6 * (end - first + 1);
-    memcpy(out->words + 3, s->code + first, (out->count - 3) * sizeof(uint32_t));
-    return OPTICS_STATE_OK;
+    return r500_direct(s, first, end, out);
 }
 /* Applies a type-3 3D packet to the R300 state: register writes, vertex and index buffers, draws and the state
  * effects they have. */

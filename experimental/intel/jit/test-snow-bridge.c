@@ -161,5 +161,61 @@ int main(void)
     assert(request(SB_DONE,id,0,0).a && sb_finish(&bytes,&n)==1 && n==3 && !memcmp(bytes,chunk,3));
     free(bytes);
     puts("PASS sharing helper negotiation, borrowed tree, bulk retry, short tail and reverse copy");
+    // The helper's own replacement. Nothing is known to compare: current.
+    request(SB_CAPS,0,0,0);
+    request(SB_POLL,SB_TREE64,1,SB_CHUNK);
+    assert(sb_helper()==2 && !sb_upgrade());
+    static uint8_t image[SB_CHUNK+5];
+    for (unsigned i=0;i<sizeof image;i++) image[i]=(uint8_t)(i*7);
+    sb_offer(image,sizeof image,false);
+    // An older helper never says what it is, and is never sent anything.
+    assert(sb_helper()==1 && !sb_upgrade() && !request(SB_POLL,SB_TREE64,1,SB_CHUNK).d);
+    request(SB_CAPS,SB_HELPER_TAG,sb_crc(image,sizeof image),0);
+    assert(sb_helper()==2 && !sb_upgrade() && !request(SB_POLL,SB_TREE64,1,SB_CHUNK).d);
+    // A mode report is not a restart; a restart forgets the last helper.
+    request(SB_CAPS,1024,768,1);
+    assert(sb_helper()==2);
+    request(SB_CAPS,0,0,0);
+    assert(sb_helper()==1);
+    request(SB_CAPS,SB_HELPER_TAG,1,0);
+    assert(sb_helper()==3 && !request(SB_POLL,SB_TREE64,1,SB_CHUNK).d); // only on request
+    assert(sb_upgrade());
+    assert(!request(SB_POLL,0,0,0).d); // not on the probe a starting helper sends
+    SBRegs update=request(SB_POLL,SB_TREE64,1,SB_CHUNK);
+    assert(update.d==SB_UPDATE && update.c==sizeof image && sb_helper()==4);
+    // The viewer can neither take the job's result nor cancel or displace it.
+    assert(!sb_begin(SB_GET,NULL,0) && !sb_finish(&bytes,&n));
+    sb_cancel();
+    static uint8_t got[sizeof image];
+    read.b=update.b;
+    assert(sb_bulk(read,copy_chunk,got).c==SB_CHUNK && !request(SB_DONE,update.b,0,0).a);
+    assert(sb_bulk(read,copy_chunk,got+SB_CHUNK).c==5 && !memcmp(got,image,sizeof image));
+    assert(request(SB_DONE,update.b,0,0).a && !sb_finish(&bytes,&n) && sb_helper()==3);
+    assert(sb_begin(SB_GET,NULL,0)); // the bridge is free again
+    sb_cancel();
+    // The helper starts again as the bundled one.
+    request(SB_CAPS,0,0,0);
+    request(SB_CAPS,SB_HELPER_TAG,sb_crc(image,sizeof image),0);
+    assert(sb_helper()==2 && !request(SB_POLL,SB_TREE64,1,SB_CHUNK).d);
+    // Automatic: offered at once, twice at most when it does not take.
+    sb_offer(image,sizeof image,true);
+    request(SB_CAPS,SB_HELPER_TAG,2,0);
+    for (unsigned i=0;i<2;i++) {
+        update=request(SB_POLL,SB_TREE64,1,SB_CHUNK);
+        assert(update.d==SB_UPDATE && request(SB_FAIL,update.b,0,0).a);
+    }
+    assert(!request(SB_POLL,SB_TREE64,1,SB_CHUNK).d && sb_helper()==1 && !sb_upgrade()); // the keyboard's turn
+    assert(sb_crc("123456789",9)==0xcbf43926u);
+    // The Finder selection comes back as text, and features go with the tag.
+    request(SB_CAPS,0,0,0);
+    assert(!sb_features());
+    request(SB_CAPS,SB_HELPER_TAG,sb_crc(image,sizeof image),SB_F_TREE|SB_F_PICK);
+    assert(sb_features()==(SB_F_TREE|SB_F_PICK) && !sb_begin(SB_PICK,"x",1) && sb_begin(SB_PICK,NULL,0));
+    update=request(SB_POLL,SB_TREE64,1,SB_CHUNK);
+    assert(update.d==SB_PICK && !update.c && !request(SB_READ,update.b,0,0).a);
+    assert(request(SB_SIZE,update.b,2,0).a && request(SB_WRITE,update.b,0x0a2f,0).a && request(SB_DONE,update.b,0,0).a);
+    assert(sb_finish(&bytes,&n)==1 && n==2 && !memcmp(bytes,"/\n",2));
+    free(bytes);
+    puts("PASS helper replacement: older helpers untouched, on request, automatic, twice at most, hidden from the viewer");
     puts("PASS sharing bounds, direction, incomplete, stale, cancelled and duplicate operations");
 }

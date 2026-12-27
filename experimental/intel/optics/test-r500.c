@@ -852,6 +852,282 @@ static void long_high_constants(OpticsR300State *s) {
     puts("PASS 68-instruction RV530 program with high constants (C32)");
 }
 
+/* Depth output, output targets and IF/ELSE/ENDIF in direct RV530 programs. Register numbers: temporaries as they
+ * are, constant n as 0x100 | n. */
+enum { K = 0x100 };
+/* dst = src (MAD src * 1 + 0, RGB and alpha). control: US_CMN_INST without the type; rgb and alpha are or-ed into
+ * US_ALU_RGB_INST and US_ALU_ALPHA_INST (TARGET 30:29, ALU_WMASK and W_OMASK 31). */
+static void put_move(uint32_t *w, uint32_t control, unsigned src, unsigned dst, uint32_t rgb, uint32_t alpha) {
+    const uint32_t v[6] = {control, src | K << 10 | K << 20, src | K << 10 | K << 20,
+                           0x00db0220 | rgb, 0x00c0c000 | dst << 4 | alpha, 0x20490000 | dst << 4};
+    memcpy(w, v, sizeof v);
+}
+enum { WRITE = 0x7800, OUT = 0x78001, LAST = 0x100 };
+/* US_FC_INST and the jump address of a type 2 instruction (ALU_WAIT set, as Mesa's r500 emitter does). */
+static void put_flow(uint32_t *w, uint32_t inst, unsigned address) {
+    const uint32_t v[6] = {0x402, 0, inst, address << 16, 0, 0};
+    memcpy(w, v, sizeof v);
+}
+enum {
+    FC_IF = 0x0f << 8 | 2 << 24,          /* jump when the ALU result is false, B_OP0 INCR; to after ENDIF */
+    FC_IF_ELSE = FC_IF | 2 << 26,         /* B_OP1 INCR; to after ELSE */
+    FC_ELSE = 1 << 4 | 1 << 16 | 1 << 26, /* B_ELSE, pop 1, B_OP1 DECR; to after ENDIF */
+    FC_ENDIF = 1 << 5 | 1 << 16 | 1 << 24 /* JUMP_ANY, pop 1, B_OP0 DECR */
+};
+static PtR2ShaderError load_error; /* why the decoder refused the last program */
+static PtR2ShaderStatus load(OpticsR300State *s, const uint32_t *code, unsigned count, unsigned first,
+                             PtR2ShaderIR *ir) {
+    optics_r300_state_reset(s);
+    memset(&load_error, 0, sizeof load_error);
+    assert(optics_r500_write(s, 0x4630, (first + count - 1) << 16 | first) == OPTICS_STATE_OK);
+    assert(optics_r500_write(s, 0x4250, first) == OPTICS_STATE_OK);
+    for (unsigned i = 0; i < 6 * count; ++i)
+        assert(optics_r500_write(s, 0x4254, code[i]) == OPTICS_STATE_OK);
+    OpticsR300Program p;
+    OpticsStateResult state = optics_r300_program(s, PT_R2_SHADER_US, &p);
+    if (state != OPTICS_STATE_OK) {
+        assert(state == OPTICS_STATE_UNSUPPORTED);
+        return PT_R2_SHADER_UNSUPPORTED;
+    }
+    assert(p.words[0] == PT_R2_R500_US);
+    return pt_r2_shader_decode(PT_R2_SHADER_US, PT_R2_SHADER_FP32_SEPARATE, p.words, p.count, 0, ir, &load_error);
+}
+/* The compute form of the program with the CPU's result before it, for the Metal check (test-msl.swift). */
+static void write_fixture(const char *directory, const char *name, const PtR2ShaderIR *ir,
+                          const PtR2ShaderInterface *iface, const PtR2ShaderIO *io) {
+    static char msl[256 * 1024], path[1024];
+    size_t needed;
+    PtR2ShaderError error;
+    if (!directory)
+        return;
+    assert(pt_r2_shader_msl(ir, iface, msl, sizeof msl, &needed, &error) == PT_R2_SHADER_OK);
+    snprintf(path, sizeof path, "%s/%s.fixture", directory, name);
+    FILE *file = fopen(path, "wb");
+    assert(file && fwrite(io, sizeof *io, 1, file) == 1 && fputs(msl, file) >= 0 && fclose(file) == 0);
+}
+
+static void depth_output(OpticsR300State *s, const char *fixtures) {
+    static PtR2ShaderIR ir;
+    PtR2ShaderError error;
+    uint32_t code[12];
+    /* One output instruction: colour from T0, and its alpha result as depth (W_OMASK). */
+    put_move(code, OUT | LAST, 0, 0, 0, 1u << 31);
+    assert(load(s, code, 1, 0, &ir) == PT_R2_SHADER_OK);
+    assert(ir.writes_depth && ir.outputs == 1 && ir.step_count == 1 && ir.step[0].u.us.depth_mask);
+    PtR2ShaderInterface iface = {PT_R2_SHADER_ABI, 1, 4, 256, 0, {0}};
+    static PtR2ShaderIO io;
+    memset(&io, 0, sizeof io);
+    memcpy(io.input[0], (float[4]){.25f, .5f, .75f, .625f}, sizeof io.input[0]);
+    io.depth = -1;
+    assert(pt_r2_shader_run(&ir, &iface, &io, NULL, NULL, &error) == PT_R2_SHADER_OK);
+    assert(io.depth == .625f && io.output[0][0] == .25f && io.output[0][3] == .625f);
+    static char msl[65536];
+    size_t needed;
+    assert(pt_r2_shader_msl_body(&ir, &iface, msl, sizeof msl, &needed, &error) == PT_R2_SHADER_OK);
+    assert(strstr(msl, "io.depth = ar;"));
+    write_fixture(fixtures, "depth", &ir, &iface, &io);
+    /* Depth alone, the colour masks off: T1's alpha computed first, then the output. */
+    put_move(code, WRITE, K | 3, 1, 0, 0);
+    put_move(code + 6, 1 | LAST, 1, 0, 0, 1u << 31);
+    assert(load(s, code, 2, 0, &ir) == PT_R2_SHADER_OK && ir.writes_depth && !ir.outputs);
+    memcpy(io.constant[3], (float[4]){0, 0, 0, .375f}, sizeof io.constant[3]);
+    assert(pt_r2_shader_run(&ir, &iface, &io, NULL, NULL, &error) == PT_R2_SHADER_OK && io.depth == .375f);
+    /* Refused: W_OMASK on an instruction that is not an output, and with a destination register. */
+    put_move(code, WRITE, K | 3, 1, 0, 1u << 31);
+    assert(load(s, code, 2, 0, &ir) == PT_R2_SHADER_UNSUPPORTED);
+    put_move(code, WRITE, K | 3, 1, 0, 0);
+    put_move(code + 6, 1 | LAST, 1, 1, 0, 1u << 31);
+    assert(load(s, code, 2, 0, &ir) == PT_R2_SHADER_UNSUPPORTED);
+    puts("PASS RV530 depth output (W_OMASK)");
+}
+
+static void output_targets(OpticsR300State *s, const char *fixtures) {
+    static PtR2ShaderIR ir;
+    PtR2ShaderError error;
+    uint32_t code[18];
+    /* T0 to target 1, T1's colour to target 3 with its alpha to target 2, then T1 to target 0. */
+    put_move(code, OUT, 0, 0, 1u << 29, 1u << 29);
+    put_move(code + 6, OUT, 1, 0, 3u << 29, 2u << 29);
+    put_move(code + 12, OUT | LAST, 1, 0, 0, 0);
+    assert(load(s, code, 3, 0, &ir) == PT_R2_SHADER_OK);
+    assert(ir.outputs == 15 && ir.step[0].u.us.rgb_output == 1 && ir.step[1].u.us.rgb_output == 3 &&
+           ir.step[1].u.us.alpha_output == 2 && ir.step[2].u.us.alpha_output == 0);
+    PtR2ShaderInterface iface = {PT_R2_SHADER_ABI, 2, 4, 256, 0, {0}};
+    static PtR2ShaderIO io;
+    memset(&io, 0, sizeof io);
+    memcpy(io.input[0], (float[4]){.25f, .5f, .75f, .125f}, sizeof io.input[0]);
+    memcpy(io.input[1], (float[4]){.375f, .625f, .875f, .0625f}, sizeof io.input[1]);
+    assert(pt_r2_shader_run(&ir, &iface, &io, NULL, NULL, &error) == PT_R2_SHADER_OK);
+    assert(!memcmp(io.output[1], io.input[0], sizeof io.input[0]) &&
+           !memcmp(io.output[0], io.input[1], sizeof io.input[1]) &&
+           io.output[3][0] == .375f && io.output[3][2] == .875f && io.output[3][3] == 1 &&
+           io.output[2][0] == 0 && io.output[2][3] == .0625f);
+    static char msl[65536];
+    size_t needed;
+    assert(pt_r2_shader_msl_body(&ir, &iface, msl, sizeof msl, &needed, &error) == PT_R2_SHADER_OK);
+    assert(strstr(msl, "io.output[1].x = rr.x;") && strstr(msl, "io.output[3].z = rr.z;") &&
+           strstr(msl, "io.output[2].w = ar;") && strstr(msl, "io.output[0].w = ar;"));
+    write_fixture(fixtures, "targets", &ir, &iface, &io);
+    /* An interface with one output has no room for the others. */
+    iface.output_count = 1;
+    assert(pt_r2_shader_run(&ir, &iface, &io, NULL, NULL, &error) == PT_R2_SHADER_INTERFACE);
+    /* A target on an instruction that is not an output is the predicate's comparison: refused. */
+    put_move(code, WRITE, 0, 2, 1u << 29, 0);
+    assert(load(s, code, 3, 0, &ir) == PT_R2_SHADER_UNSUPPORTED);
+    put_move(code, WRITE, 0, 2, 0, 3u << 29);
+    assert(load(s, code, 3, 0, &ir) == PT_R2_SHADER_UNSUPPORTED);
+    puts("PASS RV530 output targets (TARGET of output instructions)");
+}
+
+/* if (T0.x < 0) T2 = C1; else T2 = C2; out T2 - at code address `first`. */
+static unsigned if_else(uint32_t *code, unsigned first, uint32_t compare) {
+    put_move(code, WRITE | compare, 0, 3, 1u << 31, 0);
+    put_flow(code + 6, FC_IF_ELSE, first + 4);
+    put_move(code + 12, WRITE, K | 1, 2, 0, 0);
+    put_flow(code + 18, FC_ELSE, first + 6);
+    put_move(code + 24, WRITE, K | 2, 2, 0, 0);
+    put_flow(code + 30, FC_ENDIF, first + 6);
+    put_move(code + 36, OUT | LAST, 2, 0, 0, 0);
+    return 7;
+}
+static bool never_sampled(void *context, unsigned unit, unsigned op, const float uv[4], float rgba[4]) {
+    (void)context, (void)unit, (void)op, (void)uv, (void)rgba;
+    return false;
+}
+static void flow_control(OpticsR300State *s, const char *fixtures) {
+    static PtR2ShaderIR ir;
+    PtR2ShaderError error;
+    uint32_t code[6 * 16];
+    PtR2ShaderInterface iface = {PT_R2_SHADER_ABI, 2, 4, 256, 0, {0}};
+    static PtR2ShaderIO io;
+    static char msl[65536], name[32];
+    size_t needed;
+    memset(&io, 0, sizeof io);
+    memcpy(io.constant[1], (float[4]){.25f, .5f, .75f, 1}, sizeof io.constant[1]);
+    memcpy(io.constant[2], (float[4]){.125f, .375f, .625f, .875f}, sizeof io.constant[2]);
+    memcpy(io.constant[3], (float[4]){1, 2, 3, 4}, sizeof io.constant[3]);
+    /* The four comparisons of the red result with zero (ALU_RESULT_OP 24:23), at a start address that is not 0. */
+    for (unsigned op = 0; op < 4; op++)
+        for (int x = -1; x <= 1; x++) {
+            unsigned count = if_else(code, 37, op << 23);
+            assert(load(s, code, count, 37, &ir) == PT_R2_SHADER_OK);
+            /* the IF's jump address 41 came as instruction 4 of the image */
+            assert(!ir.words[2] && ir.words[3 + 6 + 3] == 4u << 16 && ir.step_count == 7 &&
+                   ir.step[1].kind == PT_R2_STEP_FLOW &&
+                   ir.step[1].u.flow.op == PT_R2_FLOW_IF && ir.step[3].u.flow.op == PT_R2_FLOW_ELSE &&
+                   ir.step[5].u.flow.op == PT_R2_FLOW_ENDIF && ir.step[0].u.us.result_write &&
+                   ir.step[0].u.us.result_op == op && !ir.step[0].u.us.result_alpha);
+            io.input[0][0] = (float)x;
+            assert(pt_r2_shader_run(&ir, &iface, &io, NULL, NULL, &error) == PT_R2_SHADER_OK);
+            bool taken = op == 0 ? x == 0 : op == 1 ? x < 0 : op == 2 ? x >= 0 : x != 0;
+            assert(!memcmp(io.output[0], io.constant[taken ? 1 : 2], sizeof io.output[0]));
+            snprintf(name, sizeof name, "if-else-%u-%d", op, x + 1);
+            write_fixture(fixtures, name, &ir, &iface, &io);
+        }
+    assert(pt_r2_shader_msl_body(&ir, &iface, msl, sizeof msl, &needed, &error) == PT_R2_SHADER_OK);
+    assert(strstr(msl, "bool pt_result = false;") && strstr(msl, "pt_result = rr.x != 0.0f;") &&
+           strstr(msl, "if (pt_result) {") && strstr(msl, "} else {"));
+    /* The alpha result, JUMP_FUNC 0xf0 (the branch runs when the result is false), no ELSE, one IF in another,
+     * and a TEXKILL in a branch:
+     *   T2 = C2; if (!(T0.w >= 0)) { T2 = C1; if (!(T1.w >= 0)) { T2 = C3; kill(T0) } } out T2 */
+    put_move(code, WRITE, K | 2, 2, 0, 0);
+    put_move(code + 6, WRITE | 1 << 21 | 2 << 23, 0, 3, 1u << 31, 0);
+    put_flow(code + 12, FC_IF ^ 0xff << 8, 10);
+    put_move(code + 18, WRITE, K | 1, 2, 0, 0);
+    put_move(code + 24, 1 << 21 | 2 << 23, 1, 0, 1u << 31, 0);
+    put_flow(code + 30, FC_IF ^ 0xff << 8, 9);
+    put_move(code + 36, WRITE, K | 3, 2, 0, 0);
+    const uint32_t kill[6] = {0x7803, 2 << 22, 0xe400e400, 0, 0, 0};
+    memcpy(code + 42, kill, sizeof kill);
+    put_flow(code + 48, FC_ENDIF, 9);
+    put_flow(code + 54, FC_ENDIF, 10);
+    put_move(code + 60, OUT | LAST, 2, 0, 0, 0);
+    assert(load(s, code, 11, 0, &ir) == PT_R2_SHADER_OK);
+    assert(ir.step[2].u.flow.op == PT_R2_FLOW_IF_NOT && ir.step[1].u.us.result_alpha && !ir.textures);
+    for (unsigned k = 0; k < 4; k++) {
+        /* outer branch when k & 1, inner when k & 2; the inner one kills (T0.w < 0) */
+        memcpy(io.input[0], (float[4]){1, 1, 1, k & 1 ? -1.f : 1.f}, sizeof io.input[0]);
+        memcpy(io.input[1], (float[4]){1, 1, 1, k & 2 ? -1.f : 1.f}, sizeof io.input[1]);
+        assert(pt_r2_shader_run(&ir, &iface, &io, never_sampled, NULL, &error) == PT_R2_SHADER_OK);
+        assert(io.killed == (k == 3));
+        if (!io.killed)
+            assert(!memcmp(io.output[0], io.constant[k & 1 ? 1 : 2], sizeof io.output[0]));
+        snprintf(name, sizeof name, "nested-%u", k);
+        write_fixture(fixtures, name, &ir, &iface, &io);
+    }
+    assert(pt_r2_shader_msl_body(&ir, &iface, msl, sizeof msl, &needed, &error) == PT_R2_SHADER_OK);
+    assert(strstr(msl, "if (!pt_result) {") && strstr(msl, "pt_result = ar >= 0.0f;") && !strstr(msl, "else"));
+    /* What stays refused, and for which reason. Each case changes one word of the IF/ELSE program at address 0,
+     * or puts a whole instruction in the place of one (a move, a lookup). */
+    enum { MOVE = 1, LOOKUP, DEPTH };
+    static const char other[] = "flow control other than", nesting[] = "outside its conditional",
+                      control[] = "ALU operand or control";
+    static const struct {
+        unsigned word;
+        uint32_t clear, set;
+        const char *reason, *what;
+        unsigned whole;
+    } refused[] = {
+            {6 + 2, 7, 1, other, "LOOP", 0},
+            {6 + 2, 7, 3, other, "REP", 0},
+            {18 + 2, 7, 5, other, "BREAKLOOP", 0},
+            {6 + 2, 0, 2 << 6, other, "address stack push", 0},
+            {6 + 2, 0xff << 8, 0x33 << 8, other, "jump function reading the boolean constant", 0},
+            {6 + 2, 0xff << 8, 0xff << 8, other, "unconditional jump as IF", 0},
+            {6 + 2, 3 << 24, 0, other, "IF without the counter increment", 0},
+            {18 + 3, 511 << 16, 7 << 16, other, "ELSE to an address past the program", 0},
+            {6 + 3, 511 << 16, 0, "nesting or jump address", "backward jump", 0},
+            {6 + 3, 511 << 16, 5 << 16, nesting, "IF into the ELSE branch", 0},
+            {30 + 2, 0xffffffffu, FC_ELSE, nesting, "second ELSE", 0},
+            {6 + 2, 3 << 26, 0, nesting, "ELSE not announced by its IF", 0},
+            {18, 0, 0, nesting, "announced ELSE missing", MOVE},
+            {30, 0, 0, "conditional left open", "ENDIF missing", MOVE},
+            {0, 0, 1 << 3, control, "RGB predicate select", 0},
+            {12, 0, 5 << 25, control, "alpha predicate select", 0},
+            {12, 0, 1 << 6, control, "predicate inverted", 0},
+            {12, 0, 1 << 7, control, "WRITE_INACTIVE", 0},
+            {0, 0, 1 << 19, control, "ALU result of a clamped channel", 0},
+            {3, 0, 1 << 26, control, "ALU result of a scaled channel", 0},
+            {12, 0, 1 << 23, control, "ALU result comparison without ALU_WMASK", 0},
+            {12 + 5, 15, 11, "derivative inside a conditional", "DDX in a branch", 0},
+            {12, 0, 0, "texture lookup inside a conditional", "TEX in a branch", LOOKUP},
+            {12, 0, 0, "depth output inside a conditional", "W_OMASK in a branch", DEPTH},
+    };
+    for (unsigned k = 0; k < sizeof refused / sizeof *refused; k++) {
+        unsigned count = if_else(code, 0, 1 << 23);
+        assert(load(s, code, count, 0, &ir) == PT_R2_SHADER_OK);
+        code[refused[k].word] = (code[refused[k].word] & ~refused[k].clear) | refused[k].set;
+        if (refused[k].whole == MOVE)
+            put_move(code + refused[k].word, WRITE, K | 3, 2, 0, 0);
+        if (refused[k].whole == DEPTH) /* an output of T0 with its alpha as depth */
+            put_move(code + refused[k].word, OUT, 0, 0, 0, 1u << 31);
+        if (refused[k].whole == LOOKUP) { /* TEX unit 0, T0 to T2 */
+            const uint32_t tex[6] = {0x7803, 1 << 22, 0xe402e400, 0, 0, 0};
+            memcpy(code + refused[k].word, tex, sizeof tex);
+        }
+        if (load(s, code, count, 0, &ir) != PT_R2_SHADER_UNSUPPORTED || !strstr(load_error.reason, refused[k].reason)) {
+            printf("FAIL %s: status or reason \"%s\"\n", refused[k].what, load_error.reason);
+            assert(0);
+        }
+    }
+    /* The same lookup and derivative outside the conditional are taken. */
+    unsigned count = if_else(code + 6, 1, 1 << 23);
+    const uint32_t tex[6] = {0x7803, 1 << 22, 0xe401e400, 0, 0, 0};
+    memcpy(code, tex, sizeof tex);
+    assert(load(s, code, count + 1, 0, &ir) == PT_R2_SHADER_OK && ir.textures == 1);
+    /* One program at two code addresses is one word image; a jump to an address before the program, or the
+     * program read as if it lay elsewhere (its addresses then point past it), is refused. */
+    static PtR2ShaderIR moved;
+    count = if_else(code, 37, 1 << 23);
+    assert(load(s, code, count, 37, &ir) == PT_R2_SHADER_OK);
+    count = if_else(code, 400, 1 << 23);
+    assert(load(s, code, count, 400, &moved) == PT_R2_SHADER_OK && !memcmp(&ir, &moved, sizeof ir));
+    assert(load(s, code, count, 405, &moved) == PT_R2_SHADER_UNSUPPORTED && !load_error.reason[0]);
+    assert(load(s, code, count, 401, &moved) == PT_R2_SHADER_UNSUPPORTED && load_error.reason[0]);
+    assert(load(s, code, count, 399, &moved) == PT_R2_SHADER_UNSUPPORTED && load_error.reason[0]);
+    printf("PASS RV530 IF/ELSE/ENDIF on the ALU result; %zu other forms refused\n", sizeof refused / sizeof *refused);
+}
+
 int main(int argc, char **argv) {
     OpticsTexture wide = {0};
     optics_texture_dimensions(&wide, 63 | (23 << 11), 1u << 15, 1);
@@ -924,11 +1200,16 @@ int main(int argc, char **argv) {
     paired_mask(s);
     normalized_reads(s);
     routed_reads(s);
-    desktop_program(s, argc == 2 ? argv[1] : NULL);
+    desktop_program(s, argc >= 2 ? argv[1] : NULL);
     multi(s, derivatives, 11);
     multi(s, menu_gradient, 9);
     multi(s, xy_dot, 4);
     long_high_constants(s);
+    /* A second argument: a directory that receives the new programs as Metal fixtures (test-msl.swift). */
+    const char *fixtures = argc == 3 ? argv[2] : NULL;
+    depth_output(s, fixtures);
+    output_targets(s, fixtures);
+    flow_control(s, fixtures);
     optics_r300_state_destroy(s);
     puts("PASS: RV530 vector ports, bounds, reset, texture coordinates, RGBA and MSL generation");
 }

@@ -1091,29 +1091,47 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
             if (snow_type_tick(&xnu_type,((SnowBoard *)board)->hid,s->ticks)) puts("Keyboard script finished");
 #ifdef PT_SNOW_BRIDGE
             // Allow the login agent to report itself before offering installation.
+            // A helper that can replace itself is brought up to date over the
+            // bridge (sb_offer). The keyboard installs where there is none, and
+            // once replaces an older one in a session that keeps its changes.
             static int tools_auto=-1;
-            static uint64_t tools_since;
-            if (tools_auto<0) tools_auto=getenv("PT_SNOW_TOOLS") && getenv("PT_SNOW_TOOLS_AUTO");
-            // Never borrow the keyboard to replace a working login agent.
-            // The viewer offers manual upgrades for older helpers. Even a
-            // current helper's initial probe has no version information.
-            if (tools_auto>0 && sb_status()) {
+            static uint64_t tools_since, tools_next, tools_online;
+            static unsigned tools_tries;
+            static bool tools_keep;
+            if (tools_auto<0) {
+                tools_auto=getenv("PT_SNOW_TOOLS") && getenv("PT_SNOW_TOOLS_AUTO");
+                tools_keep=getenv("PT_XNU_OVERLAY")!=NULL;
+            }
+            int helper=tools_auto>0 ? sb_helper() : 0;
+            if (helper && !tools_online) tools_online=s->ticks ? s->ticks : 1;
+            if (!helper) tools_online=0;
+            // The helper names itself a moment after its first poll.
+            // While it is replacing itself (3, 4) there is nothing to decide.
+            bool settled=helper==2 || (helper==1 && s->ticks-tools_online>=UINT64_C(6000000000));
+            if (tools_auto>0 && settled && (helper==2 || !tools_keep || tools_tries==2)) {
                 atomic_store(&xnu_tools_pending,false);
                 tools_auto=0;
-                puts("Sharing helper online");
-            }
-            if (tools_auto>0) {
+                puts(helper==2 ? "Sharing helper online" : "Sharing helper online: an older one, left in place");
+            } else if (tools_auto>0 && (!helper || settled)) {
                 if (!pt_xnu_desktop()) {
                     if (tools_since) atomic_store(&xnu_tools_pending,false);
                     tools_since=0;
                 } else if (!tools_since) {
                     tools_since=s->ticks ? s->ticks : 1;
+                    tools_next=tools_since+UINT64_C(12000000000);
                     atomic_store(&xnu_tools_pending,true);
-                } else if (s->ticks-tools_since>=UINT64_C(12000000000)) {
-                    tools_auto=0;
-                    printf("Sharing helper not ready: installing from PTTOOLS %s\n",
-                           snow_type_start(&xnu_type,SNOW_TOOLS_SCRIPT) ? "started" : "skipped");
-                    atomic_store(&xnu_tools_pending,false);
+                } else if (s->ticks>=tools_next && !snow_type_busy(&xnu_type)) {
+                    if (tools_tries==2) {
+                        tools_auto=0;
+                        puts("Sharing helper not ready after two attempts: open Login.command on PTTOOLS");
+                        atomic_store(&xnu_tools_pending,false);
+                    } else {
+                        tools_tries++;
+                        // Finder, Terminal and the script itself need this long.
+                        tools_next=s->ticks+UINT64_C(90000000000);
+                        printf("Sharing helper %s: installing from PTTOOLS %s\n",helper ? "outdated" : "not ready",
+                               snow_type_start(&xnu_type,SNOW_TOOLS_SCRIPT) ? "started" : "skipped");
+                    }
                 }
             }
 #endif
@@ -1356,7 +1374,7 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
                         control_release=at+UINT64_C(200000000);
                     } else if (!strncmp(line,"type ",5)) {
                         char *script=strdup(line+5); // kept: the typer reads it later
-                        for (char *c=script; c && *c; c++) if (*c=='\\' && c[1]=='n') { *c='\n'; memmove(c+1,c+2,strlen(c+2)+1); }
+                        for (char *c=script; c && *c; c++) if (*c=='\\' && (c[1]=='n' || c[1]=='e')) { *c=c[1]=='n' ? '\n' : '\033'; memmove(c+1,c+2,strlen(c+2)+1); }
                         if (!script || !snow_type_start(&xnu_type,script)) strcat(line," (refused)");
                     } else if (!strcmp(line,"where")) {
                         // Where the boot CPU is, for a guest that stopped answering.
@@ -1417,8 +1435,8 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
         }
 #endif
         if (asleep) {
-            // PT_XNU_SLEEP_WAIT=1 keeps the guest asleep until a key or a
-            // mouse button, as a Mac. Otherwise it wakes at once: the
+            // PT_XNU_SLEEP_WAIT=1 keeps the guest asleep until a key, a
+            // mouse button or a network frame, as a Mac. Otherwise it wakes at once: the
             // viewer would go on showing the last picture of a machine
             // that answers nothing.
             static int hold=-1;
@@ -1432,6 +1450,10 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
                     for (unsigned u=0;u<256 && !wake;u++) wake=b->hid[k].down[u]!=0;
                     pthread_mutex_unlock(&b->hid[k].lock);
                 }
+#ifdef PT_SNOW_NET
+                // Or a frame for an adapter the driver armed for remote wake.
+                if (!wake && snow_net_wake(&b->net)) { wake=true; puts("Woken by the network"); }
+#endif
             }
             if (atomic_load_explicit(&xnu_host_reset,memory_order_relaxed)) {
                 puts("Restart requested from the host");
@@ -2289,6 +2311,15 @@ int main(int argc, char **argv)
         if (tools && !(board->probe_disk=probe_volume(tools,true))) {
             fputs("Cannot load Snow Leopard sharing tools.\n",stderr);
             valid=false;
+        }
+        if (tools && valid) {
+            // Kept for the session: the bridge lends it to an outdated helper.
+            FILE *f=fopen(tools,"rb");
+            uint8_t *image=f ? malloc(1<<20) : NULL;
+            size_t size=image ? fread(image,1,1<<20,f) : 0;
+            if (f) fclose(f);
+            if (size) sb_offer(image,(unsigned)size,getenv("PT_SNOW_TOOLS_AUTO")!=NULL);
+            else free(image);
         }
 #endif
 #ifdef PT_NATIVE_PROBE

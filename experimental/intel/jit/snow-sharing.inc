@@ -30,7 +30,14 @@
 - (void)installTools:(id)sender
 {
     if (guestPaused || [self transferActive] || self.window.attachedSheet) { NSBeep(); return; }
-    if (sb_status() && sb_wide() && sb_system()) { [self sharingNotice:PTL(@"The sharing tools are already up to date and running in Snow Leopard.")]; return; }
+    int helper=sb_helper();
+    if (helper==2 && sb_wide() && sb_system()) { [self sharingNotice:PTL(@"The sharing tools are already up to date and running in Snow Leopard.")]; return; }
+    // A helper that can replace itself needs no keyboard and no Finder.
+    if (helper>=3) {
+        if (helper==3 && !sb_upgrade()) NSBeep();
+        else self.window.subtitle=PTL(@"Installing sharing tools…");
+        return;
+    }
     NSAlert *alert=[NSAlert new];
     alert.messageText=PTL(@"Install the sharing tools in Snow Leopard?");
     alert.informativeText=PTL(@"Ptolemy uses the guest keyboard to open Login.command on PTTOOLS in Finder. Log in first, bring the Finder to the front in Snow Leopard, and leave the keyboard alone until “Sharing ready” appears.");
@@ -210,15 +217,40 @@
         });
     }];
 }
+// With a helper that can say, start from what is selected in the guest's
+// Finder: select there, choose the command here, press Return.
 - (void)exportFile:(id)sender
 {
     if (guestPaused || [self transferActive] || self.window.attachedSheet) { NSBeep(); return; }
     if (!sb_status()) { [self sharingHelp:nil]; return; }
+    if (!(sb_features()&SB_F_PICK)) { [self exportPrompt:nil]; return; }
+    [self cancelAutoClipboard];
+    if (sharingBusy || !sb_begin(SB_PICK,NULL,0)) { [self exportPrompt:nil]; return; }
+    sharingBusy=YES;
+    activeTransferIsUser=NO;
+    NSTimeInterval deadline=NSProcessInfo.processInfo.systemUptime+3;
+    [NSTimer scheduledTimerWithTimeInterval:0.05 repeats:YES block:^(NSTimer *timer) {
+        void *raw; unsigned size;
+        int result=sb_finish(&raw,&size);
+        if (!result && NSProcessInfo.processInfo.systemUptime<deadline) return;
+        [timer invalidate];
+        if (!result) sb_cancel();
+        self->sharingBusy=NO;
+        NSString *all=result>0 && size ? [[NSString alloc] initWithBytes:raw length:size encoding:NSUTF8StringEncoding] : nil;
+        free(raw);
+        NSString *first=[all componentsSeparatedByString:@"\n"].firstObject;
+        while (first.length>1 && [first hasSuffix:@"/"]) first=[first substringToIndex:first.length-1];
+        if (!self.window || self.window.attachedSheet || guestPaused) return;
+        [self exportPrompt:first.length>1 && [first hasPrefix:@"/"] ? first : nil];
+    }];
+}
+- (void)exportPrompt:(NSString *)selected
+{
     NSAlert *alert=[NSAlert new];
     alert.messageText=PTL(@"Get Files from Snow Leopard");
     alert.informativeText=PTL(@"Enter a guest file or folder path. Folders arrive as ZIP archives. The transfer must be under 2 GiB.");
     NSTextField *field=[[NSTextField alloc] initWithFrame:NSMakeRect(0,0,420,24)];
-    field.stringValue=@"~/Desktop/";
+    field.stringValue=selected ?: @"~/Desktop/";
     alert.accessoryView=field;
     alert.window.initialFirstResponder=field;
     [alert addButtonWithTitle:PTL(@"Get Item")];
@@ -377,7 +409,7 @@
     self.window.subtitle=PTL(@"Preparing files…");
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
         BOOL saved=getenv("PT_XNU_OVERLAY")!=NULL;
-        NSData *payload=packDropOperation(urls,saved ? SB_TREE_MAX : SB_MAX,operation);
+        NSData *payload=packDropOperation(urls,saved ? SB_TREE_MAX : SB_MAX,operation,sb_features());
         dispatch_async(dispatch_get_main_queue(), ^{
             // A cancelled worker must never clear the next transfer's state.
             if (self->packing!=operation) return;
@@ -513,7 +545,9 @@
         if (guestPaused) { previous=-1; return; }
         [self startNextDrop];
         int state=sb_status();
-        if (state && (!sb_wide() || !sb_system())) state=3;
+        int helper=sb_helper();
+        if (state && helper==4) state=5;
+        else if (state && (!sb_wide() || !sb_system() || helper==1 || helper==3)) state=3;
         if (self->updateDownload && !self->sharingBusy) {
             self.window.subtitle=[NSString stringWithFormat:PTL(@"Downloading 10.6.8… %u%%"),
                 (unsigned)(self->updateDownload.countOfBytesReceived*100/1087734040LL)];

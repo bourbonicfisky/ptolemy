@@ -117,6 +117,16 @@ static int sharing_tick(SnowBoard *board,uint8_t *frame)
         puts("PASS guest Desktop file created");
         return sb_begin(SB_FILE,drop,sizeof drop-1) ? 0 : 2;
     }
+    // A current helper numbers a taken name; an older one refuses it (above).
+    if (phase==4) {
+        puts("PASS duplicate kept under the next number");
+        return sb_begin(SB_TREE,tree,sizeof tree-1) ? 0 : 2;
+    }
+    if (phase==6) {
+        puts("PASS duplicate folder kept under the next number");
+        const char path[]="~/Desktop/Snow sharing test 2.bin";
+        return sb_begin(SB_EXPORT,path,sizeof path-1) ? 0 : 2;
+    }
     return 2;
 }
 #endif

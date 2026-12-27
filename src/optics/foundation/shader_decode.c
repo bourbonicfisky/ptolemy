@@ -125,14 +125,24 @@ static bool rv_arg(unsigned bits, unsigned lanes, PtR2ShaderOperand *r) {
     return true;
 }
 
+/* One ALU or OUT instruction. US_CMN_INST (v[0]): type 1:0, TEX_SEM_WAIT 2, LAST 8, NOP 9, write masks 14:11,
+ * output masks 18:15, clamps 20:19, and with ALU_WMASK the ALU result's channel 21 and comparison 24:23.
+ * US_ALU_RGB_INST (v[3]) and US_ALU_ALPHA_INST (v[4]): output modifier 28:26, TARGET 30:29, and in bit 31
+ * ALU_WMASK (RGB) and W_OMASK (alpha: the alpha result is the fragment's depth).
+ * Refused: predication (v[0] 7:3, 22, 27:25), which a TARGET on an instruction that is not an output also
+ * belongs to (there it chooses the predicate's comparison); an ALU result taken from a clamped or scaled channel
+ * (whether the comparison sees the value before or after is not established). */
 static bool rv_alu(PtR2ShaderUS *u, const uint32_t *v, const uint8_t *rgb, const uint8_t *alpha) {
     unsigned rop = v[5] & 15, aop = v[4] & 15;
     unsigned rd = v[5] >> 4 & 255, ad = v[4] >> 4 & 255;
     unsigned mask = v[0] >> 11 & 15, out = v[0] >> 15 & 15;
-    unsigned rm = v[3] >> 26, am = v[4] >> 26;
-    if ((v[0] & ~0x1ffb05u) || (v[0] & 2) || rd >= 30 || ad >= 30 ||
-        rm >= 7 || am >= 7 || (out && !(v[0] & 1)) ||
-        ((out & 7) && rd) || ((out & 8) && ad) ||
+    unsigned rm = v[3] >> 26 & 7, am = v[4] >> 26 & 7;
+    unsigned rt = v[3] >> 29 & 3, at = v[4] >> 29 & 3;
+    bool result = v[3] >> 31, depth = v[4] >> 31, output = v[0] & 1, result_alpha = v[0] >> 21 & 1;
+    if ((v[0] & ~(0x1ffb05u | (result ? 0x01a00000u : 0u))) || rd >= 30 || ad >= 30 ||
+        rm >= 7 || am >= 7 || ((out || rt || at || depth) && !output) ||
+        ((out & 7) && rd) || ((out & 8) && ad) || (depth && ad) ||
+        (result && (result_alpha ? am || (v[0] >> 20 & 1) : rm || (v[0] >> 19 & 1))) ||
         rop >= 13 || aop >= 12 || rgb[rop] == 255 || alpha[aop] == 255 ||
         (aop == 1 && (rop < 1 || rop > 3)))
         return false;
@@ -157,7 +167,41 @@ static bool rv_alu(PtR2ShaderUS *u, const uint32_t *v, const uint8_t *rgb, const
     u->alpha_mask = mask >> 3;
     u->rgb_output_mask = out & 7;
     u->alpha_output_mask = out >> 3;
+    /* A target the instruction does not write stays 0, so one program has one IR. */
+    u->rgb_output = out & 7 ? rt : 0;
+    u->alpha_output = out & 8 ? at : 0;
+    u->depth_mask = depth;
+    u->result_write = result;
+    u->result_alpha = result && result_alpha;
+    u->result_op = result ? v[0] >> 23 & 3 : 0;
     return true;
+}
+
+/* One flow control instruction (type 2): US_FC_INST in v[2], US_FC_ADDR in v[3]. Only the conditional forward
+ * jumps that make IF, ELSE and ENDIF are taken, in the form whose outcome for a pixel does not depend on the
+ * other pixels the hardware runs with it:
+ *   IF     JUMP_FUNC 0x0f (jump when the ALU result is false) or 0xf0 (when true), B_OP0 INCR, B_OP1 NONE and
+ *          the address after its ENDIF, or B_OP1 INCR and the address after its ELSE;
+ *   ELSE   B_ELSE, JUMP_FUNC 0, B_OP0 NONE, B_OP1 DECR, the address after its ENDIF;
+ *   ENDIF  JUMP_FUNC 0, B_OP0 DECR, B_OP1 NONE (it never jumps).
+ * JUMP_FUNC is indexed by the ALU result (bit 2), the predicate and a boolean constant: the four values above
+ * are the ones that read neither of the last two. Refused: LOOP, REP, BREAK and CONTINUE (FC_OP 1 to 7), the
+ * address stack (A_OP), backward jumps, any other jump function or counter operation.
+ * Returns the PtR2ShaderFlow, 0 when refused; *target is the jump address, an instruction of this image. */
+static unsigned rv_flow(const uint32_t *v, unsigned *target) {
+    uint32_t inst = v[2], addr = v[3];
+    unsigned func = inst >> 8 & 255, stay = inst >> 24 & 3, jump = inst >> 26 & 3;
+    bool els = inst >> 4 & 1, any = inst >> 5 & 1;
+    if ((v[0] & ~0x404u) != 2 || v[1] || v[4] || v[5] || (inst & 0xe0e000cfu) || (addr & 0x7e00e0e0u))
+        return 0;
+    *target = addr >> 16 & 511;
+    if (!els && !any && (func == 0x0f || func == 0xf0) && stay == 2 && (jump == 0 || jump == 2))
+        return func == 0x0f ? PT_R2_FLOW_IF : PT_R2_FLOW_IF_NOT;
+    if (els && !any && !func && stay == 0 && jump == 1)
+        return PT_R2_FLOW_ELSE;
+    if (!els && !func && stay == 1 && jump == 0)
+        return PT_R2_FLOW_ENDIF;
+    return 0;
 }
 
 /* Use T31 for normalized coordinates and T30 for partial samples.
@@ -197,16 +241,59 @@ static PtR2ShaderStatus decode_rv(PtR2ShaderIR *p, PtR2ShaderError *e,
     _Static_assert(128 * 3 <= PT_R2_SHADER_STEPS, "RV530 expansion exceeds IR");
     uint8_t pending[30] = {0};
     unsigned reads = 0;
+    /* The open conditionals: the instruction index each one's next ELSE or ENDIF must precede (the IF's or the
+     * ELSE's jump address), whether its IF announced an ELSE and whether that has come. */
+    struct {
+        uint16_t target;
+        bool has_else, in_else;
+    } nest[32];
+    unsigned depth = 0;
     for (unsigned at = 3; at < n; at += 6) {
         const uint32_t *v = w + at;
+        if ((v[0] & 3) == 2) {
+            unsigned index = (at - 3) / 6, count = (n - 3) / 6, target = 0, op = rv_flow(v, &target);
+            /* The last instruction is an output, so an address after an ENDIF is inside the program. */
+            if (!op || at + 6 == n || target >= count)
+                return fail(e, PT_R2_SHADER_UNSUPPORTED, w, n, at, "RV530 flow control other than IF/ELSE/ENDIF");
+            if (op == PT_R2_FLOW_IF || op == PT_R2_FLOW_IF_NOT) {
+                if (depth == 32 || target <= index + 1)
+                    return fail(e, PT_R2_SHADER_UNSUPPORTED, w, n, at, "RV530 conditional nesting or jump address");
+                nest[depth].target = (uint16_t)target;
+                nest[depth].has_else = (v[2] >> 26 & 3) == 2;
+                nest[depth++].in_else = false;
+            } else if (!depth || nest[depth - 1].target != index + 1 ||
+                       (op == PT_R2_FLOW_ELSE ? nest[depth - 1].in_else || !nest[depth - 1].has_else || target <= index + 1
+                                              : nest[depth - 1].in_else != nest[depth - 1].has_else))
+                return fail(e, PT_R2_SHADER_UNSUPPORTED, w, n, at, "RV530 ELSE/ENDIF outside its conditional");
+            else if (op == PT_R2_FLOW_ELSE) {
+                nest[depth - 1].target = (uint16_t)target;
+                nest[depth - 1].in_else = true;
+            } else
+                depth--;
+            PtR2ShaderStep *step = &p->step[p->step_count++];
+            step->kind = PT_R2_STEP_FLOW;
+            step->word = at;
+            step->u.flow.op = (uint8_t)op;
+            memset(pending, 0, sizeof pending);
+            continue;
+        }
         if ((v[0] & 3) != 3) {
             PtR2ShaderStep *step = &p->step[p->step_count++];
             step->kind = PT_R2_STEP_US;
             step->word = at;
             if (!!(v[0] & 256) != (at + 6 == n) || !rv_alu(&step->u.us, v, rgb, alpha))
                 return fail(e, PT_R2_SHADER_UNSUPPORTED, w, n, at, "RV530 ALU operand or control");
-            if (v[0] & 0x78000)
-                p->outputs |= 1;
+            /* Screen derivatives of a value only some pixels of a quad compute are not defined in Metal. */
+            if (depth && (step->u.us.rgb_op == PT_R2_OP_DDX || step->u.us.rgb_op == PT_R2_OP_DDY))
+                return fail(e, PT_R2_SHADER_UNSUPPORTED, w, n, at, "RV530 derivative inside a conditional");
+            /* A fragment whose branch does not write depth would need the rasterizer's, which the body has not. */
+            if (depth && step->u.us.depth_mask)
+                return fail(e, PT_R2_SHADER_UNSUPPORTED, w, n, at, "RV530 depth output inside a conditional");
+            if (step->u.us.rgb_output_mask)
+                p->outputs |= 1u << step->u.us.rgb_output;
+            if (step->u.us.alpha_output_mask)
+                p->outputs |= 1u << step->u.us.alpha_output;
+            p->writes_depth |= step->u.us.depth_mask;
             memset(pending, 0, sizeof pending);
             continue;
         }
@@ -237,6 +324,10 @@ static PtR2ShaderStatus decode_rv(PtR2ShaderIR *p, PtR2ShaderError *e,
             src >= 30 || dst >= 30 ||
             (pending[src] & lanes) || v[3] || v[4] || v[5])
             return fail(e, PT_R2_SHADER_UNSUPPORTED, w, n, at, "RV530 texture routing");
+        /* A lookup takes its level of detail from the neighbouring pixels, which the hardware runs in step and
+         * Metal does not inside a branch. TEXKILL samples nothing. */
+        if (depth && !kill)
+            return fail(e, PT_R2_SHADER_UNSUPPORTED, w, n, at, "RV530 texture lookup inside a conditional");
         if (routed && !xyxw) {
             PtR2ShaderStep *move = &p->step[p->step_count++];
             rv_mul(move, at, src, 31, 15, ref(4, PT_R2_ONE, 0));
@@ -283,8 +374,10 @@ static PtR2ShaderStatus decode_rv(PtR2ShaderIR *p, PtR2ShaderError *e,
         }
     }
     (void)reads; /* a program may compute its colour without a texture */
-    if (!p->outputs)
-        return fail(e, PT_R2_SHADER_UNSUPPORTED, w, n, 0, "RV530 program without a colour output");
+    if (depth)
+        return fail(e, PT_R2_SHADER_UNSUPPORTED, w, n, 0, "RV530 conditional left open");
+    if (!p->outputs && !p->writes_depth)
+        return fail(e, PT_R2_SHADER_UNSUPPORTED, w, n, 0, "RV530 program without a colour or depth output");
     return PT_R2_SHADER_OK;
 }
 /* Decodes the R300 pixel shader (US) words into IR: header, texture and ALU instructions, with every reserved or

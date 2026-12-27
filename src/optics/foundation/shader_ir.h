@@ -65,7 +65,9 @@ typedef enum {
 } PtR2ShaderBank;
 
 /* Internal word image for unscaled RV530 programs, followed by two
- * reserved words and six words per instruction. */
+ * reserved words and six words per instruction. The jump address of a
+ * flow control instruction counts from the first instruction of the
+ * image, wherever the program lies in the code memory (r300_state.c). */
 #define PT_R2_R500_US 0x52563533u
 static inline uint32_t pt_r2_r500_inline_bits(unsigned value) {
     /* Unsigned 4:3 floating point, exponent bias 7. */
@@ -128,6 +130,9 @@ typedef struct {
     uint8_t rgb_clamp, alpha_clamp;
     uint8_t rgb_temp, rgb_mask, rgb_output, rgb_output_mask;
     uint8_t alpha_temp, alpha_mask, alpha_output, alpha_output_mask, depth_mask;
+    /* R500 ALU result (US_ALU_RGB_INST ALU_WMASK): result_write keeps "value op 0" for the flow control steps
+     * after it; the value is the alpha result (result_alpha) or the red one, op 0 ==, 1 <, 2 >=, 3 !=. */
+    uint8_t result_write, result_alpha, result_op;
 } PtR2ShaderUS;
 /* A dual-math step (dual_op != NOP) also runs a math op on arg[2] (lanes x, y: its two scalar operands) into
  * lane dual_lane of alternate temporary dual_dst; both halves read the registers as they were before the step. */
@@ -139,8 +144,17 @@ typedef struct {
 typedef enum {
     PT_R2_STEP_US = 1,
     PT_R2_STEP_TEX,
-    PT_R2_STEP_PVS
+    PT_R2_STEP_PVS,
+    PT_R2_STEP_FLOW
 } PtR2ShaderStepKind;
+/* R500 flow control, structured: the steps between IF and its ELSE or ENDIF run when the ALU result is true
+ * (IF) or false (IF_NOT), those between ELSE and ENDIF otherwise. The decoder only yields balanced nests. */
+typedef enum {
+    PT_R2_FLOW_IF = 1,
+    PT_R2_FLOW_IF_NOT,
+    PT_R2_FLOW_ELSE,
+    PT_R2_FLOW_ENDIF
+} PtR2ShaderFlow;
 typedef struct {
     uint32_t word;
     uint8_t kind;
@@ -150,6 +164,9 @@ typedef struct {
         struct {
             uint8_t op, src, dst, unit;
         } tex;
+        struct {
+            uint8_t op;
+        } flow;
     } u;
 } PtR2ShaderStep;
 typedef struct {

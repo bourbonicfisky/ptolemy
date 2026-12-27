@@ -19,8 +19,10 @@ sampling level if frame pacing suffers.
 
 For an existing guest, an outdated sharing helper is upgraded automatically
 after the desktop settles when automatic tools installation is enabled
-(`PT_SNOW_TOOLS_AUTO=1`), or you can bring Finder to the front and use
-**Sharing → Install Sharing Tools in Snow Leopard…** (or open
+(`PT_SNOW_TOOLS_AUTO=1`). A current helper replaces itself over the sharing
+channel, without the keyboard or a Terminal window; an older one is replaced
+once through the guest keyboard, in a session that keeps its changes. You can
+also use **Sharing → Install Sharing Tools in Snow Leopard…** (or open
 **PTTOOLS → Login.command** inside the guest). Wait for **Sharing ready**.
 In **View → Fit**, **Resize Desktop with Window** asks Snow Leopard to
 switch to the closest available mode when resizing ends or full screen
@@ -72,8 +74,10 @@ frame in a transfer. The USB configuration advertises remote wake so
 10.6.8's AppleUSBEthernet driver can start without repeatedly attempting
 a firmware update. It also supplies nonzero vendor PHY registers
 0x14–0x17 to avoid repeated link resets and supports multicast filter
-readback. The adapter tracks the driver's remote wake setting
-but does not wake a sleeping VM on network traffic.
+readback. The adapter tracks the driver's remote wake setting. A machine
+held asleep with `PT_XNU_SLEEP_WAIT=1` wakes when a frame arrives for an
+adapter the driver armed; the user network only delivers replies to
+connections the guest opened, so nothing from outside can wake it.
 No PTTOOLS installation is required. If an
 existing installation stays offline, open System Preferences → Network,
 accept the new interface, select **USB Ethernet**, configure IPv4 using
@@ -296,9 +300,16 @@ the normal display cadence. A low frame count on an idle desktop is expected.
    it on.
 2. Start Snow Leopard and log in normally. Once Finder and the Dock
    start, the viewer waits six guest seconds for an existing helper.
-   If absent, the viewer tries to open **Login.command** on PTTOOLS
-   in Finder. A working older helper stays active until you upgrade it.
-   If Finder only opens the volume, double-click **Login.command**.
+   If absent, the viewer opens the installer in PTTOOLS' **Install** folder
+   from Finder's menus: a new window, Go to Folder, as Icons, Select All,
+   Open. It tries twice, 45 guest seconds apart. A helper installed by an
+   older Ptolemy is replaced the same way, once, when the session keeps its
+   changes; in a temporary session it stays as it is. From then on the
+   helper reports a checksum of itself, and when that differs from the one
+   in the app the viewer sends the new helper over the sharing channel and
+   the helper restarts as it (`SB_UPDATE` in `jit/snow-bridge.h`). If that
+   fails twice the keyboard is used instead. The session log says which
+   happened. If nothing opens, double-click **Login.command** on PTTOOLS.
    During installation, key presses and clicks are reserved for the
    installer. Wait for **Sharing ready**. You can close the finished
    Terminal window. A saved session keeps the login agent across boots.
@@ -340,9 +351,14 @@ the normal display cadence. A low frame count on an idle desktop is expected.
    disk pages combined. The maximum is 4,096 entries including the top folder, with
    32 levels below the root. Hidden children are skipped. `.app` bundles
    and regular executable files preserve their executable permission bits
-   (`0700`) on unpack. Existing guest destinations, hidden selections,
-   names with colons and symbolic links remain unsupported. Only the data
-   fork, executable bit and name transfer.
+   (`0700`) on unpack. With current tools, symbolic links arrive as links
+   (never followed on either side), hidden files and names with a colon
+   (the Finder's slash) are kept, and a file's resource fork and Finder
+   information travel with it; `.DS_Store` files and other extended
+   attributes stay on the Mac. An item whose name is taken on the guest
+   Desktop arrives under the next free number (`Notes 2.txt`); nothing is
+   replaced or merged. An older helper still refuses links, hidden
+   selections, colons and taken names, and skips hidden children.
    Successive drops and sends queue in order. Choose **Sharing → Cancel All
    Transfers** to clear pending sends and stop active file preparation,
    bridge transfers or the update download. Completed copies are kept.
@@ -350,9 +366,11 @@ the normal display cadence. A low frame count on an idle desktop is expected.
    read-only disk or **Copy File** for a desktop copy. Without a connected
    sharing helper, the viewer tries insertion directly.
 
-5. To copy out, choose **Sharing → Get Files from the Machine…**.
-   Enter the guest path, for example `~/Desktop/Notes.txt`, then choose
-   a destination folder on the Mac. Files are copied as data forks.
+5. To copy out, select the item in Snow Leopard's Finder and choose
+   **Sharing → Get Files from the Machine…**: with current tools the sheet
+   starts with the path of the first selected item. Or enter a guest path,
+   for example `~/Desktop/Notes.txt`. Then choose a destination folder on
+   the Mac. Files are copied as data forks.
    Folders arrive as ZIP archives, including their contents. Keep the file
    or resulting archive under 2 GiB including framing. Existing files are never replaced.
 
@@ -395,7 +413,8 @@ idle minutes, helper or not, so the machine declares S3. When XNU asks
 for it the disk, USB and display interrupt state go as in a power loss
 and the guest wakes at once: a sleeping guest would look like a stopped
 one, its last picture still in the window. `PT_XNU_SLEEP_WAIT=1` holds it
-asleep until a key or a mouse button is down, as a Mac. To wake it
+asleep until a key or a mouse button is down, or a network frame arrives
+for an adapter armed for remote wake, as a Mac. To wake it
 the boot processor restarts in real mode at the waking vector XNU
 left in the FACS, as firmware starts it, and XNU sets its drivers up
 again; it parks the second processor before sleeping and restarts it
@@ -607,9 +626,25 @@ The suite passes 44 of 44 at the guest's own resolution, which is how
 `test-gfx.sh` runs it (`OPTICS_INTERNAL=1`). At the default internal
 resolution of x1.5 targets with depth are drawn larger and reduced when
 read back, so edges, lines and mipmap choices differ from the reference
-by design (35 of 44; `PT_GFX_INTERNAL=1.5` shows them). One of the nine
-is not that kind: CIBloom into a target with depth differs over half the
-picture at x1.5 and is not explained yet.
+by design (35 of 44; `PT_GFX_INTERNAL=1.5` shows them). The ninth,
+CIBloom into a target with depth, was once set apart as not that kind
+because it differs over a large part of the picture. It is the same kind:
+
+- Nothing in pixels was found that a scaled target gets in the wrong
+  unit. A generated window position is divided by the factor, viewport,
+  scissor, depth slope and line width are multiplied by it, a rectangle
+  texture's reciprocal size is the guest's, and a target read as a
+  texture is read at the guest's size.
+- A picture with hard edges that the last pass of a filter reads from a
+  texture, one texel to a pixel, is not reproduced by a larger target
+  when the lookup is filtered. `tests/optics-r500-fragment-metal.mm`
+  draws the suite's squares that way on the host: with linear filtering
+  1596 of 4096 pixels differ by more than 6 at x1.5 (worst 40) and at x2
+  (worst 45), with nearest filtering none, and none at x1.
+- In the guest the suite's CIBloom fails in exactly the same 1792 pixels
+  at x1.5 (worst 40) and at x2 (worst 44): the two rows and the two
+  columns at every multiple of 8, the edges of the suite's squares, and
+  nowhere else. At x2 the suite passes 38 of 44.
 
 What the suite found and what was done:
 
@@ -625,10 +660,40 @@ What the suite found and what was done:
   shapes (the window server's, Finder's, Halo's) and refused every draw
   with another: all of ARB fragment programs, GLSL, float textures and
   Core Image in the suite, 14 tests. `src/optics/r300_state.c` now hands
-  any straight-line program it does not recognize to the decoder as it
-  is, and `foundation/shader_decode.c` takes programs without a texture,
-  any coordinate swizzle, LODBIAS and TEXKILL. Flow control, predication,
-  several render targets and depth output are still refused.
+  any program it does not recognize to the decoder as it is, and
+  `foundation/shader_decode.c` takes programs without a texture, any
+  coordinate swizzle, LODBIAS and TEXKILL.
+- The decoder also takes, none of it seen from the guest yet (the suite
+  has no test that makes the driver send it):
+  - depth output (W_OMASK: the alpha result of an output instruction is
+    the fragment's depth). The draw is refused unless FG_DEPTH_SRC says
+    SHADER and US_W_FMT says W24 from the program;
+  - the TARGET of an output instruction. The device has one colour
+    target, so a draw whose program writes another one is still refused,
+    now by `draw.c` with that reason;
+  - IF, ELSE and ENDIF on the ALU result, nested, in the encoding Mesa's
+    r500 driver uses: a comparison of an instruction's red or alpha
+    result with zero (ALU_WMASK), and conditional forward jumps.
+
+  The register fields of all three are Mesa's (`r300_reg.h` and its r500
+  emitter) as remembered, not read again for this and not compared with
+  what Apple's driver sends.
+- Still refused: LOOP, REP, BREAK and CONTINUE, the address stack
+  (subroutines), a jump function that reads the predicate or a boolean
+  constant, a backward jump, and predication. For these the registers'
+  meaning could not be established well enough to draw from them (which
+  field writes the predicate bits of a fragment program is not in the
+  sources used). Also refused inside a conditional: a texture lookup and
+  a screen derivative, whose neighbouring pixels the hardware computes in
+  step and Metal does not, and a depth output; and anywhere an ALU result
+  taken from a clamped or scaled channel. More than one colour target
+  stays out of the device.
+- `test-native-optics.sh` runs the tests of this: `optics/test-r500.c`
+  (the decoder and the CPU evaluator, 24 refused forms),
+  `optics/test-r500-draw.c` (the draw builder), `optics/test-msl.swift`
+  (18 of the programs compiled by Metal and compared with the CPU) and
+  `tests/optics-r500-fragment-metal.mm` (depth output and IF/ELSE in the
+  product's fragment stage at x1, x1.5 and x2).
 - Float textures are not filtered: the X1000 family cannot, and its
   driver programs no filter. The software renderer filters them, so the
   float texture test is unfiltered and the CIAffineTransform test allows

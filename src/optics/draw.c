@@ -399,7 +399,7 @@ static const PtR2ShaderIR *program(const struct OpticsR300State *st, PtR2ShaderS
          * memory; the captured words are its active ranges and node addresses are relative to them. Without them one
          * program at another place is the same program (with them Doom 3 gave 1 082 US ids and filled the Metal
          * program cache). */
-        if (!k && p.count > 2) {
+        if (!k && p.count > 2 && p.words[0] != PT_R2_R500_US) { /* an RV530 image has no such word */
             p.words[2] &= ~(63u | 31u << 13);
             pt_r2_shader_us_canonical(p.words, p.count); /* nor do instructions the nodes do not run make another program */
         }
@@ -1466,6 +1466,17 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
         return refuse(reason, "PVS program does not fit the VAP interface");
     if (pt_r2_shader_check_interface(d->us, &d->fi, &e) != PT_R2_SHADER_OK)
         return refuse(reason, "US program does not fit the RS interface");
+    if (rv530_direct) {
+        /* An RV530 program as the decoder took it may name an output target (TARGET of its output instructions)
+         * and write depth (W_OMASK). One colour target is modelled here, RB3D_COLOROFFSET0: a program that writes
+         * another is refused, not drawn into the first. The depth it writes is used when the registers say so:
+         * FG_DEPTH_SRC (0x4bd8) bit 0 SHADER, and US_W_FMT (0x46b4) W24 from the US (format 1:0 = 1, source bit 2
+         * = 0; r300_reg.h). With any other setting the hardware takes the rasterizer's depth or another format. */
+        if (d->us->outputs & ~1u)
+            return refuse(reason, "RV530 program writes a colour target other than the first (one is modelled)");
+        if (d->us->writes_depth && (!(R(0x4bd8) & 1) || (R(0x46b4) & 7) != 1))
+            return refuse(reason, "RV530 program writes depth without FG_DEPTH_SRC SHADER and US_W_FMT W24");
+    }
     /* Constants, from VAP_PVS_CONST_CNTL's PVS_CONST_BASE_OFFSET (7:0), which every constant address adds. Tiger's
      * driver leaves it 0; Leopard's window server runs at instruction 128 with its constants at 128. tu-turu-tutu */
     for (unsigned i = 0, base = R(0x22d4) & 255; i < (pvs_constants ? pvs_constants : 1); i++) {

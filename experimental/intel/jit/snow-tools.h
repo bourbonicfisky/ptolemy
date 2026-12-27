@@ -2,6 +2,24 @@
 #pragma once
 // A disposable FAT16 disk on port 1. No host files are writable by the guest.
 // 16,384 sectors, 1 reserved, two 64-sector FATs, 512 directory entries.
+// One long-name entry (up to 13 UTF-16 units) and its short entry.
+static void tools_entry(uint8_t *lfn,const char *name,const char *alias,uint8_t attr,uint16_t cluster,uint32_t length)
+{
+    static const uint8_t offsets[]={1,3,5,7,9,14,16,18,20,22,24,28,30};
+    uint8_t *entry=lfn+32;
+    memcpy(entry,alias,11);
+    entry[11]=attr;
+    lfn[0]=0x41; lfn[11]=15;
+    for (unsigned i=0;i<11;i++)
+        lfn[13]=((lfn[13]>>1)|(lfn[13]<<7))+entry[i];
+    size_t n=strlen(name);
+    for (unsigned i=0;i<13;i++) {
+        if (i<n) lfn[offsets[i]]=name[i];
+        else if (i>n) lfn[offsets[i]]=lfn[offsets[i]+1]=0xff;
+    }
+    memcpy(entry+26,&cluster,2);
+    memcpy(entry+28,&length,4);
+}
 static uint8_t *probe_volume(const char *path,bool tools)
 {
     uint8_t *d=calloc(16384,512);
@@ -57,7 +75,7 @@ static uint8_t *probe_volume(const char *path,bool tools)
             memcpy(entry+28,&zip,4);
             clusters+=count;
         }
-        // All names occupy one VFAT entry (13 UTF-16 units).
+        // Every name fits one VFAT entry (13 UTF-16 units).
         static const char *const scripts[]={
             "#!/bin/sh\n"
             "exec \"${0%/*}/SHARE\"\n",
@@ -114,24 +132,30 @@ static uint8_t *probe_volume(const char *path,bool tools)
         };
         static const char *const names[]={"Start.command","Login.command","Clear.command","Video.command"};
         static const char *const aliases[]={"START~1 COM","LOGIN~1 COM","CLEAR~1 COM","VIDEO~1 COM"};
-        static const uint8_t offsets[]={1,3,5,7,9,14,16,18,20,22,24,28,30};
         for (unsigned j=0;j<(zip ? 4u : 3u);j++) {
-            uint8_t *lfn=dir+64+j*64, *entry=lfn+32;
-            memcpy(entry,aliases[j],11);
-            entry[11]=32;
-            lfn[0]=0x41; lfn[11]=15;
-            for (unsigned i=0;i<11;i++)
-                lfn[13]=((lfn[13]>>1)|(lfn[13]<<7))+entry[i];
-            for (unsigned i=0;i<13;i++) lfn[offsets[i]]=names[j][i];
             uint16_t cluster=2+clusters;
             uint32_t length=(uint32_t)strlen(scripts[j]);
             unsigned count=(length+511)/512;
             for (unsigned i=0;i<count;i++) fat[cluster+i]=i+1==count ? 0xffff : cluster+i+1;
-            memcpy(entry+26,&cluster,2);
-            memcpy(entry+28,&length,4);
+            tools_entry(dir+64+j*64,names[j],aliases[j],32,cluster,length);
             memcpy(d+(161+clusters)*512,scripts[j],length);
             clusters+=count;
         }
+        // Install holds one item, so the viewer can open it from the
+        // keyboard with Select All and Open (snow-type.h).
+        static const char install[]=
+            "#!/bin/sh\n"
+            "exec /bin/sh \"${0%/*}/../Login.command\"\n";
+        uint16_t folder=2+clusters, script=folder+1;
+        fat[folder]=fat[script]=0xffff;
+        // Directory entries end at the first empty one: follow the last used.
+        tools_entry(dir+64+(zip ? 4*64+32 : 3*64),"Install","INSTALL    ",16,folder,0);
+        uint8_t *sub=d+(161+clusters)*512;
+        memcpy(sub,".          ",11); sub[11]=16; memcpy(sub+26,&folder,2);
+        memcpy(sub+32,"..         ",11); sub[43]=16;
+        tools_entry(sub+64,"Login.command","LOGIN~1 COM",32,script,sizeof install-1);
+        memcpy(sub+512,install,sizeof install-1);
+        clusters+=2;
         dir[43]|=2;
     }
     memcpy(d+65*512,fat,64*512);

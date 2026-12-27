@@ -235,6 +235,26 @@ static int snow_net_packet(void *ctx,unsigned ep,unsigned pid,uint8_t *b,unsigne
     return (int)n;
 }
 
+// While the machine sleeps: has a frame arrived for an adapter the driver
+// armed for remote wake? The frame waits in the receive buffer, framed as
+// in snow_net_packet; the reset on the way up may still drop it, as a real
+// adapter's does, and the sender repeats it.
+static bool snow_net_wake(SnowNet *s)
+{
+    if (!s->remote_wakeup || !s->io.receive) return false;
+    if (s->rxlen) return true;
+    uint8_t *f=s->in+4;
+    int got=s->io.receive(s->io.opaque,f,PT_NET_FRAME);
+    if (got<=0 || got>PT_NET_FRAME) return false;
+    if (got<60) { memset(f+got,0,60-got); got=60; }
+    pt_write_le(s->in,2,got); pt_write_le(s->in+2,2,~got);
+    s->rxpos=0;
+    s->rxlen=4+(unsigned)got;
+    if (s->rxlen&1) s->in[s->rxlen++]=0;
+    s->rx++;
+    return true;
+}
+
 static bool snow_net_open(SnowNet *s,PtOhci *o,const char *mode)
 {
     if (!mode) return true;

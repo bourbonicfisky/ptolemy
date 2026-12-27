@@ -250,8 +250,35 @@ PtR2ShaderStatus pt_r2_shader_execute(const PtR2ShaderIR *p, const PtR2ShaderInt
             for (unsigned c = 0; c < 4; ++c)
                 t[j][c] = pt_r2_fp24(io->input[j][c]); /* shader_fp.h */
     bool written[128] = {false}; /* as shader_msl.c: a TEX on an unwritten input reads it whole */
+    bool result = false;         /* the R500 ALU result */
     for (unsigned k = 0; k < p->step_count; ++k) {
         const PtR2ShaderStep *s = &p->step[k];
+        if (s->kind == PT_R2_STEP_FLOW) {
+            /* IF whose branch does not run: on to the step after its ELSE, or to its ENDIF. ELSE reached from the
+             * branch before it: on to its ENDIF. `written` follows the program's order through what is passed
+             * over, as the Metal text's does. */
+            unsigned op = s->u.flow.op;
+            if (op == PT_R2_FLOW_ENDIF || (op == PT_R2_FLOW_IF && result) || (op == PT_R2_FLOW_IF_NOT && !result))
+                continue;
+            for (unsigned open = 0; ++k < p->step_count;) {
+                const PtR2ShaderStep *q = &p->step[k];
+                if (q->kind == PT_R2_STEP_US) {
+                    written[q->u.us.rgb_temp] |= q->u.us.rgb_mask != 0;
+                    written[q->u.us.alpha_temp] |= q->u.us.alpha_mask != 0;
+                } else if (q->kind == PT_R2_STEP_TEX) {
+                    if (q->u.tex.op != 2)
+                        written[q->u.tex.dst] = true;
+                } else if (q->kind != PT_R2_STEP_FLOW)
+                    continue;
+                else if (q->u.flow.op == PT_R2_FLOW_IF || q->u.flow.op == PT_R2_FLOW_IF_NOT)
+                    open++;
+                else if (!open && (q->u.flow.op == PT_R2_FLOW_ENDIF || op != PT_R2_FLOW_ELSE))
+                    break;
+                else if (q->u.flow.op == PT_R2_FLOW_ENDIF)
+                    open--;
+            }
+            continue;
+        }
         if (s->kind == PT_R2_STEP_TEX) {
             float coordinate[4], result[4];
             unsigned src = s->u.tex.src;
@@ -329,6 +356,10 @@ PtR2ShaderStatus pt_r2_shader_execute(const PtR2ShaderIR *p, const PtR2ShaderInt
                 io->output[u->alpha_output][3] = ar[0];
             if (u->depth_mask)
                 io->depth = ar[0];
+            if (u->result_write) {
+                float x = u->result_alpha ? ar[0] : rr[0];
+                result = u->result_op == 0 ? x == 0.0f : u->result_op == 1 ? x < 0.0f : u->result_op == 2 ? x >= 0.0f : x != 0.0f;
+            }
         } else {
             const PtR2ShaderPVS *v = &s->u.pvs;
             float args[3][4] = {{0}}, result[4] = {0};

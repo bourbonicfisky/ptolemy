@@ -67,6 +67,14 @@ If you miss your Power Mac G4 or PowerBook G4, Ptolemy gives you one back, in a 
 
 <p align="center"><img src="assets/readme/beta6-mac-os-9.jpg" alt="Mac OS 9: Radeon 9000 for the desktop, RAVE and OpenGL; Voodoo 5 5500 for Glide" width="640"></p>
 
+### Experimental: Snow Leopard on an Intel Mac
+
+This branch (`experimental/intel-mac`) also starts Mac OS X 10.6 Snow Leopard for Intel, unmodified, on an emulated
+Intel Mac: x86 code translated to ARM64, one or two processors, a Radeon X1600 drawn with Metal, USB Ethernet, sound,
+the camera, the clipboard, files both ways, live disk images, sleep and restart. It installs from a retail disc image
+and has its own machines in the launcher. It is not part of the 1.0 download. What works, what does not and how to
+build it: [experimental/intel/README.md](experimental/intel/README.md).
+
 ## Download
 
 `Ptolemy-1.0.zip` is on the [Releases](https://github.com/dadanobel/ptolemy/releases) page. You need:
@@ -198,6 +206,7 @@ CD, and ATI's drivers for the Radeon 9000 (Graphics Accelerator 5.6.5, the set a
 - [docs/metal.md](docs/metal.md): how Ptolemy uses Metal
 - [docs/building.md](docs/building.md): building the engine, the ROM, Ptolemy Tools and Ptolemy.app
 - [epicycle/README.md](epicycle/README.md): the CPU engine and its tests
+- [experimental/intel/README.md](experimental/intel/README.md): the experimental Intel Mac for Snow Leopard
 - [THIRD-PARTY.md](THIRD-PARTY.md): the third-party code, and the 3dfx and ATI drivers in the app
 
 ## Good to know

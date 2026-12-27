@@ -3716,7 +3716,7 @@ void x86_block_cpuid(X86System *s,X86Memory *mem)
     if ((uint32_t)g[AX]-SB_MAGIC<=SB_BULK_WRITE && user_mode(s)) {
         SBRegs in={g[AX],g[BX],g[CX],g[DX]};
 #ifdef PT_NATIVE_PROBE
-        if (in.a==SB_MAGIC+SB_CAPS && in.b)
+        if (in.a==SB_MAGIC+SB_CAPS && in.b && in.b!=SB_HELPER_TAG)
             printf("Guest display mode %ux%u usable=%u\n",in.b,in.c,in.d);
 #endif
         SBMemory context={s,mem};

@@ -16,7 +16,22 @@ clang -O2 -Wall -Wextra -Werror -I"$op" -I../../include jit/test-snow-pacing.c "
 clang -O2 -Wall -Werror -I"$op" -I../../include optics/test-r500.c "$op/r300_state.c" \
     "$op/foundation/pm4.c" "$op/foundation/shader_decode.c" "$op/foundation/shader_eval.c" \
     "$op/foundation/shader_msl.c" -o "$tmp/test-r500"
-"$tmp/test-r500" "$tmp/desktop.fixture"
+mkdir -p "$tmp/fixtures"
+"$tmp/test-r500" "$tmp/desktop.fixture" "$tmp/fixtures"
+# Depth output, output targets and IF/ELSE/ENDIF: the draw builder's part, the programs in Metal against the
+# CPU, and the product's fragment stage at each internal resolution.
+clang -std=c11 -D_DARWIN_C_SOURCE -O2 -Wall -Wextra -Werror -I"$op" -I"$op/foundation" -I../../include \
+    optics/test-r500-draw.c "$op/r300_state.c" "$op/pixel.c" "$op/foundation/pm4.c" \
+    "$op/foundation/shader_decode.c" "$op/foundation/shader_eval.c" -o "$tmp/test-r500-draw"
+"$tmp/test-r500-draw" 2>/dev/null
+swiftc -module-cache-path "$tmp/swift-cache" optics/test-msl.swift -o "$tmp/test-msl"
+"$tmp/test-msl" "$tmp/fixtures"
+clang++ -std=c++17 -fobjc-arc -O2 -Wall -Wextra -Werror -I"$op" -I"$op/foundation" \
+    ../../tests/optics-r500-fragment-metal.mm "$tmp/liboptics.a" -framework Metal -framework Foundation \
+    -o "$tmp/test-r500-fragment-metal"
+for scale in 1 1.5 2; do
+    "$tmp/test-r500-fragment-metal" "$scale"
+done
 sh optics/build.sh "$tmp/test-r500-packets" packets
 "$tmp/test-r500-packets"
 swiftc -module-cache-path "$tmp/swift-cache" optics/test-desktop.swift -o "$tmp/test-desktop"

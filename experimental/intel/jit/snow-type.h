@@ -2,8 +2,8 @@
 #pragma once
 // Type a short script on the emulated USB keyboard, paced by guest time.
 // Letters, digits, space, / . ; : - _ = $ ( ) | > both quotes and newline are
-// typed as they are. '^X' is Command-X, '#X' is Command-Shift-X and '~'
-// waits one guest second. Nothing here reads guest state: the caller
+// typed as they are. '^X' is Command-X (a letter or a digit), '#X' is
+// Command-Shift-X, '\033' is Escape and '~' waits one guest second. Nothing here reads guest state: the caller
 // decides when a script is safe to start.
 #include <string.h>
 #include <stdatomic.h>
@@ -25,6 +25,7 @@ static inline unsigned snow_type_usage(char c)
     switch (c) {
     case '0': return 39;
     case '\n': return 40;
+    case '\033': return 41;
     case ' ': return 44;
     case '-': case '_': return 45;
     case '=': case '+': return 46;
@@ -45,7 +46,7 @@ static inline bool snow_type_valid(const char *script)
 {
     for (const char *p=script; *p; p++) {
         if (*p=='~') continue;
-        if (*p=='^' || *p=='#') { if (!(*++p>='A' && *p<='Z')) return false; continue; }
+        if (*p=='^' || *p=='#') { ++p; if (!(*p>='A' && *p<='Z') && !(*p>='0' && *p<='9')) return false; continue; }
         if (!snow_type_usage(*p)) return false;
     }
     return true;
@@ -96,6 +97,15 @@ static inline bool snow_type_tick(SnowType *t,PtHid *keyboard,uint64_t ticks)
     return false;
 }
 
-// Open the volume in Finder and select Login.command by name. Never
-// type shell commands or close the user's existing Terminal windows.
-#define SNOW_TOOLS_SCRIPT "#G~/Volumes/PTTOOLS\n~~login~^O"
+// Open the one item of the volume's Install folder from Finder's menus:
+// a new window, Go to Folder, as Icons, Select All, Open. Typing a name or
+// pressing an arrow key selects nothing after Go to Folder, which leaves the
+// keyboard focus outside the file list, and Go to Folder refuses the path of
+// a file. Select All does not need the focus, but in a column view it takes
+// the column of the folder's siblings: every script on the volume ran. As
+// icons the window holds that one folder, in a window of its own so that no
+// window of the user's changes its view. Escape first closes a sheet an
+// earlier attempt left open, and a sheet that reports a missing folder
+// keeps the later commands away from the window. Never type shell commands
+// or close the user's existing Terminal windows.
+#define SNOW_TOOLS_SCRIPT "\033^N~#G~/Volumes/PTTOOLS/Install\n~~~^1~^A~^O"

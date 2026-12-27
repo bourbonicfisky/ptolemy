@@ -149,6 +149,17 @@ int main(void)
         for (unsigned k=4+len;k<64;k++) assert(packet[k]==0);
         assert(snow_net_packet(&s,2,PT_USB_IN,packet,64,0)==0);
     }
+    // Asleep: a frame wakes only an adapter armed for remote wake, and is
+    // then the first one the driver reads.
+    unsigned wakeLen=42;
+    s.io.opaque=&wakeLen;
+    received=0;
+    assert(control_request(&s,1,1,0)==8 && !snow_net_wake(&s) && !received);
+    assert(control_request(&s,3,1,0)==8 && snow_net_wake(&s) && received==1 && snow_net_wake(&s) && received==1);
+    assert(snow_net_packet(&s,2,PT_USB_IN,packet,64,0)==64 && !memcmp(packet,wire,4+42));
+    assert(snow_net_packet(&s,2,PT_USB_IN,packet,64,0)==0 && !snow_net_wake(&s));
+    assert(control_request(&s,1,1,0)==8);
+    puts("PASS USB Ethernet wakes a sleeping machine only when armed, and keeps the frame");
     s.io.opaque=NULL;
     wire[2]^=1;
     assert(snow_net_packet(&s,3,PT_USB_OUT,wire,64,0)==PT_USB_STALL && s.errors==1);
