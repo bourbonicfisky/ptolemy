@@ -158,8 +158,22 @@ func productSelfTest() throws {
     template.keepChanges = false
     let freshSnow = template.newMachine(for: intelDisk)
     try check(freshSnow.id != template.id && freshSnow.processors == template.processors && freshSnow.panel == template.panel &&
-              freshSnow.network == SnowNetwork.off.rawValue && freshSnow.disk == nil && freshSnow.keepChanges == nil && freshSnow.installer == nil && freshSnow.bootFiles == SnowSetup.noFolder.path,
+              freshSnow.network == SnowNetwork.nat.rawValue && freshSnow.disk == nil && freshSnow.keepChanges == nil && freshSnow.installer == nil && freshSnow.bootFiles == SnowSetup.noFolder.path,
               "A new Snow Leopard machine inherits hardware settings without another machine’s media")
+    // Only new machines start online: a saved choice stays, and so does a
+    // machine from before there was a network setting.
+    var offlineSnow = template
+    offlineSnow.network = SnowNetwork.off.rawValue
+    let networkSuite = suite + ".network"
+    guard let unsetDefaults = UserDefaults(suiteName: networkSuite) else { throw InstallError("No scratch defaults") }
+    defer { unsetDefaults.removePersistentDomain(forName: networkSuite) }
+    let firstNetwork = SnowNetwork.saved(in: unsetDefaults, hasDisk: false), earlierNetwork = SnowNetwork.saved(in: unsetDefaults, hasDisk: true)
+    SnowLibrary.activate(offlineSnow, in: unsetDefaults)
+    var keptSnow = SnowMachine()
+    SnowLibrary.capture(&keptSnow, from: unsetDefaults)
+    try check(firstNetwork == .nat && earlierNetwork == .off && keptSnow.network == SnowNetwork.off.rawValue
+              && offlineSnow.newMachine(for: nil).network == SnowNetwork.nat.rawValue && SnowMachine().network == SnowNetwork.nat.rawValue,
+              "New Snow Leopard machines use Shared (NAT); existing ones keep their network setting")
     var large = template
     large.memory = 4
     try check(machines[0].memory == 1 && template.newMachine(for: nil).memory == 2 && large.newMachine(for: nil).memory == 4,

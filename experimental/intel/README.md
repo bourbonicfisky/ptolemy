@@ -42,13 +42,15 @@ when launching the app to see the kernel console during startup.
 
 With the guest stopped, open **Machine → Snow Leopard Setup…** and choose
 **Network**. The last selection is remembered for the current disk.
-Switching to a new disk starts with networking off.
+A new machine or disk starts with **Shared (NAT)**; an existing machine
+keeps its setting.
 
 * **Off** leaves the USB Ethernet device disconnected.
 * **Isolated (DHCP only)** allows DHCP and gateway address resolution only.
   The guest should receive 10.77.0.15 on its USB Ethernet interface.
 * **Shared (NAT)** permits guest-initiated IPv4 connections including to the
-  local network. Use it only for a guest you intend to bring online. This
+  local network, and nothing outside can open one to the guest. Choose
+  another setting for a guest that should stay offline. This
   uses the Ptolemy user network backend. **Web pages** controls how the Mac
   handles guest HTTP requests.
 

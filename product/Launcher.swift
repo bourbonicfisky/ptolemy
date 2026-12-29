@@ -1436,10 +1436,16 @@ enum SnowNetwork: String, CaseIterable {
         }
     }
     static let preferenceKey = "SnowEthernetMode"
-    static func remembered(for url: URL?) -> SnowNetwork {
-        guard let url, url == NativeSnow.disk,
-              let value = UserDefaults.standard.string(forKey: preferenceKey) else { return .off }
+    /// What a new Snow Leopard machine starts with. One that exists keeps its own.
+    static let standard = SnowNetwork.nat
+    /// The saved choice. A machine from before there was one had no network.
+    static func saved(in d: UserDefaults, hasDisk: Bool) -> SnowNetwork {
+        guard let value = d.string(forKey: preferenceKey) else { return hasDisk ? .off : standard }
         return SnowNetwork(rawValue: value) ?? .off
+    }
+    static func remembered(for url: URL?) -> SnowNetwork {
+        guard let url, url == NativeSnow.disk else { return standard }
+        return saved(in: .standard, hasDisk: true)
     }
 }
 
@@ -1853,7 +1859,7 @@ struct SnowMachine: Codable, Equatable {
     var keepChanges: Bool?  // nil uses the default for this build
     var sharing = true
     var adaptiveAudio = false
-    var network = SnowNetwork.off.rawValue
+    var network = SnowNetwork.standard.rawValue
     var diskURL: URL? { disk.map { URL(fileURLWithPath: $0) } }
 
     #if SNOW_PRIMARY
@@ -1863,7 +1869,7 @@ struct SnowMachine: Codable, Equatable {
         fresh.id = UUID().uuidString
         fresh.name = url?.deletingPathExtension().lastPathComponent ?? "Snow Leopard"
         fresh.disk = nil
-        fresh.network = SnowNetwork.off.rawValue
+        fresh.network = SnowNetwork.standard.rawValue
         fresh.keepChanges = nil
         fresh.memory = max(memory ?? 1, NativeSnow.newMachineMemory)
         fresh.installer = nil
@@ -1894,7 +1900,7 @@ enum SnowLibrary {
         machine.videoMemory = NativeSnow.vram(d.integer(forKey: NativeSnow.vramKey))
         machine.renderScale = d.string(forKey: NativeSnow.scaleKey).map { NativeSnow.scale($0) }
         machine.web = SnowWeb.saved(in: d).rawValue
-        machine.network = d.string(forKey: SnowNetwork.preferenceKey) ?? SnowNetwork.off.rawValue
+        machine.network = SnowNetwork.saved(in: d, hasDisk: machine.disk != nil).rawValue
     }
 
     static func activate(_ machine: SnowMachine, in d: UserDefaults) {
