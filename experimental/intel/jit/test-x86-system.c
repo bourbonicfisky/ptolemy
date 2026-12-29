@@ -632,7 +632,15 @@ static void images(void)
         t=m.ram+at;
         const uint8_t *end=t+(e[22]|e[23]<<8);
         bool model=false;
+        unsigned slots=0, mib=0;
         while (t<end) {
+            // The memory modules, without which About This Mac crashes.
+            if (t[0]==16) slots=t[13];
+            if (t[0]==17) {
+                assert(t[1]==27 && t[4]==2 && slots && t[16] && t[17] && t[23] && t[24] && t[26] && (t[21]|t[22]<<8)==667);
+                slots--;
+                mib+=t[12]|t[13]<<8;
+            }
             const uint8_t *q=t+t[1];
             assert(t[1]>=4 && t[1]<=e[8] && t[2]==records);
             while (q[0] || q[1]) { model|=t[0]==1 && !strcmp((const char *)q,"PTOLEMY0,1"); q++; }
@@ -640,7 +648,7 @@ static void images(void)
             t=q+2;
             records++;
         }
-        assert(t==end && records==e[28] && model);
+        assert(t==end && records==e[28] && model && !slots && mib==XNU_RAM>>20);
     }
     assert(!xnu_load(fat, sizeof(fat)-1, NULL, 0, &m, &s, NULL));
     assert(!xnu_load(image, 320, fat, sizeof(fat), &m, &s, NULL));

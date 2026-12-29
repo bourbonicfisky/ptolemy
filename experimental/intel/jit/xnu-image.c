@@ -52,16 +52,20 @@ static void table(uint8_t *p, const char *signature, uint32_t length, uint8_t re
     checksum(p, length, 9);
 }
 
-// The smallest SMBIOS 2.4 description a Mac's drivers accept: the firmware,
-// the system, the end. AppleSMBIOS starts from it, and it has to exist:
+// The smallest SMBIOS 2.4 description a Mac works with: the firmware, the
+// system, its memory, the end. AppleSMBIOS starts from it, and it has to exist:
 // AppleACPIPlatform waits up to five seconds for that driver before it
 // publishes each PCI device, so three devices without it cost 15 seconds of
 // every boot, the disk controller's among them. The model is the one that
 // driver made of the ACPI table names before there was an SMBIOS: programs
 // and the guest's driver caches know the machine by it. No serial number,
 // as before, and no board identifier.
+//
+// The memory has to be there as well: that driver publishes a list of modules
+// from these records, and loginwindow, which shows About This Mac, crashes
+// when the list exists without them, and the whole session with it.
 enum { SMBIOS = 0xf0000, SMBIOS_TABLE = 0xf0100 };
-static void smbios(uint8_t *ram)
+static void smbios(uint8_t *ram, size_t ram_size)
 {
     static const char bios_text[]="Ptolemy\0001.0\00001/01/2008\0"; // a second zero ends the strings
     static const char system_text[]="Ptolemy\0PTOLEMY0,1\0001.0\0";
@@ -78,7 +82,34 @@ static void smbios(uint8_t *ram)
     p[24]=6;                            // woken by the power switch
     memcpy(p+27,system_text,sizeof system_text);
     p+=27+sizeof system_text;
-    p[0]=127; p[1]=4; p[2]=2;           // end of table, handle 2
+    unsigned mib=ram_size>=xnu_ram_bytes(4) ? 4096 : ram_size>=xnu_ram_bytes(2) ? 2048 :
+                 ram_size>=xnu_ram_bytes(1) ? 1024 : (unsigned)(ram_size>>20);
+    p[0]=16; p[1]=15; p[2]=2;           // memory array, handle 2
+    p[4]=p[5]=p[6]=3;                   // on the board, system memory, no error correction
+    put32(p+7,4u<<20);                  // at most 4 GiB, in KiB
+    p[11]=0xfe; p[12]=0xff;             // no error record
+    p[13]=2;                            // slots
+    p+=17;
+    for (unsigned slot=0;slot<2;slot++) {
+        static const char text[]="DIMM0\0BANK 0\0Ptolemy\0None\0";
+        p[0]=17; p[1]=27; p[2]=(uint8_t)(3+slot); // memory device, handles 3 and 4
+        p[4]=2;                         // in array 2
+        p[6]=0xfe; p[7]=0xff;
+        p[8]=p[10]=64;                  // bits, total and data
+        p[12]=(uint8_t)(mib/2); p[13]=(uint8_t)(mib/2>>8);
+        p[14]=13;                       // SO-DIMM
+        p[16]=1; p[17]=2;               // slot, bank
+        p[18]=19; p[19]=128;            // DDR2, synchronous
+        p[21]=667&255; p[22]=667>>8;    // MHz
+        p[23]=3; p[24]=p[25]=p[26]=4;   // maker; serial, asset and part number
+        memcpy(p+27,text,sizeof text);
+        p[27+4]=p[27+11]=(uint8_t)('0'+slot);
+        p+=27+sizeof text;
+    }
+    p[0]=131; p[1]=6; p[2]=5;           // Apple: the processor's name, handle 5
+    p[4]=1; p[5]=3;                     // Intel Core 2 Duo, as CPUID says
+    p+=8;
+    p[0]=127; p[1]=4; p[2]=6;           // end of table, handle 6
     p+=6;
     uint8_t *e=ram+SMBIOS;
     memcpy(e,"_SM_",4);
@@ -87,7 +118,7 @@ static void smbios(uint8_t *ram)
     memcpy(e+16,"_DMI_",5);
     e[22]=(uint8_t)(p-t); e[23]=(uint8_t)((p-t)>>8);
     put32(e+24,SMBIOS_TABLE);
-    e[28]=3;                            // records
+    e[28]=7;                            // records
     e[30]=0x24;
     checksum(e+16,15,5);
     checksum(e,31,4);
@@ -520,7 +551,7 @@ static void boot_tables(uint8_t *ram, uint8_t *args, uint32_t archive, uint32_t 
     // cannot, although every file is in place.
     if (!runtime) p = node(p, "options", 0, 0);
     acpi(ram, ram_size >= XNU_DESKTOP_RAM);
-    smbios(ram);
+    smbios(ram,ram_size);
     put32(args + 0x42c, TREE);
     put32(args + 0x430, p - tree);
 }

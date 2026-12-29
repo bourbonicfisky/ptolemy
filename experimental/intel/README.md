@@ -533,6 +533,10 @@ these figures only with each other. The card answers the Radeon driver's
 EDID request on the panel's connector ([snow-ddc.h](jit/snow-ddc.h)); the
 driver still retries on the empty connectors, for about a second.
 
+The SMBIOS table also lists the memory modules and the processor. With the
+table but without the modules, opening About This Mac crashed loginwindow and
+ended the session, and System Profiler had no Memory page.
+
 Ptolemy uses one AppleSMC file for all Snow Leopard machines. On the first
 launch that needs it, choose a local, owner-only 64-byte file. Change it
 later under **Ptolemy → Choose AppleSMC File…**. The app remembers the
