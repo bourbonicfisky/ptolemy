@@ -77,7 +77,7 @@ int pt_xnu_media_state(void)
 }
 #endif
 #ifdef PT_SNOW_MEDIA
-#include "snow-hfs.h"
+#include "snow-kernelcache.h"
 #include "snow-tools-disk.h"
 #include "x86-ahci.h"
 #include <stdio.h>
@@ -133,7 +133,8 @@ static _Atomic bool xnu_host_reset;
 #include "xnu-window.h"
 #include "snow-pause.h"
 void pt_xnu_pause(bool pause) { snow_pause_set(pause); }
-void pt_xnu_reset(void) { atomic_store(&xnu_host_reset,true); snow_pause_set(false); }
+void pt_xnu_sleep(bool asleep) { snow_pause_sleep(asleep); }
+void pt_xnu_reset(void) { atomic_store(&xnu_host_reset,true); snow_pause_sleep(false); snow_pause_set(false); }
 #endif
 #include "xnu-usb.h"
 #include "snow-type.h"
@@ -613,6 +614,68 @@ static void scene_finish(void)
 #define scene_sample(cpu,mem,s) ((void)0)
 #endif
 
+#ifdef PT_XNU_PROFILE
+// PT_XNU_CPU_TIMELINE=<prefix>: <prefix>.0 and <prefix>.1 get one line per
+// millisecond a processor passes through its run loop, and one for every
+// pass that took over 2 ms: host microseconds, microseconds since the
+// previous pass, idle waits, process, pid, mode and instruction pointer.
+static void xnu_timeline(unsigned cpu, X86Memory *mem, const X86System *s)
+{
+    static struct { FILE *f; int checked; uint64_t last, next; } t[2];
+    cpu&=1;
+    if (!t[cpu].checked) {
+        t[cpu].checked=1;
+        const char *prefix=getenv("PT_XNU_CPU_TIMELINE");
+        char name[PATH_MAX];
+        if (prefix && snprintf(name,sizeof name,"%s.%u",prefix,cpu)<(int)sizeof name) t[cpu].f=fopen(name,"w");
+    }
+    if (!t[cpu].f) return;
+    uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW), gap=t[cpu].last ? now-t[cpu].last : 0;
+    t[cpu].last=now;
+    if (gap<2000000 && now<t[cpu].next) return;
+    t[cpu].next=now+1000000;
+    HangSlot k=xnu_location(mem,s,NULL);
+    // PT_XNU_DUMP_PAGE=<hex address>:<file>: that guest page, once, the first
+    // time a user program is seen executing in it.
+    static uint64_t dump_page; static const char *dump_file; static int dump_checked;
+    if (!dump_checked) {
+        const char *v=getenv("PT_XNU_DUMP_PAGE");
+        char *end=NULL;
+        if (v) { dump_page=strtoull(v,&end,16)&~UINT64_C(4095); dump_file=end && *end==':' ? end+1 : NULL; }
+        dump_checked=1;
+    }
+    if (dump_file && k.mode>=2 && (k.rip&~UINT64_C(4095))==dump_page) {
+        uint8_t page[4096]; bool ok=true;
+        for (unsigned i=0;i<4096 && ok;i+=8) ok=x86_peek(mem,dump_page+i,page+i,8,false);
+        FILE *f=ok ? fopen(dump_file,"wb") : NULL;
+        if (f) { fwrite(page,1,sizeof page,f); fclose(f); dump_file=NULL; }
+    }
+    // PT_XNU_DUMP_RAM=<ms since launch>:<file>: all guest memory below the PCI
+    // hole, once, preceded by CR3 in the file's first eight bytes.
+    static uint64_t ram_at; static const char *ram_file; static int ram_checked;
+    if (!cpu && !ram_checked) {
+        const char *v=getenv("PT_XNU_DUMP_RAM");
+        char *end=NULL;
+        if (v) { ram_at=strtoull(v,&end,10)*1000000; ram_file=end && *end==':' ? end+1 : NULL; }
+        ram_checked=1;
+    }
+    if (!cpu && ram_file && now-xnu_t0_ns>=ram_at) {
+        FILE *f=fopen(ram_file,"wb");
+        if (f) {
+            uint64_t cr3=mem->cr3;
+            size_t low=mem->size<X86_DEVICE_BASE ? mem->size : X86_DEVICE_BASE;
+            fwrite(&cr3,1,sizeof cr3,f); fwrite(mem->ram,1,low,f); fclose(f);
+            printf("Guest memory written\n");
+        }
+        ram_file=NULL;
+    }
+    fprintf(t[cpu].f,"%" PRIu64 " %" PRIu64 " %u %s %u %u %#" PRIx64 "\n",now/1000,gap/1000,s->idle_waits,
+            k.name[0] ? k.name : "?",k.pid,k.mode,k.rip);
+}
+#else
+#define xnu_timeline(cpu,mem,s) ((void)0)
+#endif
+
 static void xnu_hang_sample(unsigned cpu, X86Memory *mem, const X86System *s)
 {
     HangTrace *t = &xnu_hang[cpu & 1];
@@ -700,13 +763,17 @@ static void xnu_hvf_report(const X86DBT *dbt, unsigned cpu)
     printf("HVF cpu%u prefill groups=%" PRIu64 " neighbor_walks=%" PRIu64 " neighbors=%" PRIu64 "\n",
            cpu, st.hvf_groups, st.hvf_neighbor_walks, st.hvf_neighbors);
 #endif
-    uint64_t v[11], top[16], totals[11] = {0};
-    unsigned n = x86_dbt_hvf_stops(dbt, top, 16, totals);
+    uint64_t v[11], top[32], totals[11] = {0};
+    unsigned n = x86_dbt_hvf_stops(dbt, top, 32, totals);
     if (totals[0] || totals[1] || totals[2]) {
         printf("HVF cpu%u returns: untranslated=%" PRIu64 " budget=%" PRIu64 " fp_state=%" PRIu64 "; opcodes",
                cpu, totals[0], totals[1], totals[2]);
         for (unsigned j = 0; j < n; j++)
-            printf(" %02x %02x:%" PRIu64, (unsigned)(top[j] & 255), (unsigned)((top[j] >> 8) & 255), top[j] >> 16);
+        {
+            static const char *const map[]={"","0f","0f38","0f3a"}, *const prefix[]={"","66 ","f2 ","f3 "};
+            unsigned k=(unsigned)top[j]&65535u;
+            printf(" %s%s%02x/%u:%" PRIu64, prefix[(k>>10)&3], map[(k>>8)&3], k&255, k>>12, top[j]>>16);
+        }
         fputc(10, stdout);
         printf("HVF cpu%u refused writes: own=%" PRIu64 " peer_code=%" PRIu64 " peer_pt=%" PRIu64
                " monitored=%" PRIu64 "; pages", cpu, totals[3], totals[4], totals[5], totals[6]);
@@ -725,8 +792,15 @@ static void xnu_hvf_report(const X86DBT *dbt, unsigned cpu)
         x86_dbt_compile_stats(dbt, cs);
         printf("HVF cpu%u compiles: stale_linked=%" PRIu64 " changed=%" PRIu64 " new=%" PRIu64 "; slot code clears: new_slot=%" PRIu64
                " dirty_slot=%" PRIu64 " all=%" PRIu64 "; whole flushes=%" PRIu64 "; bank flushes: entry=%" PRIu64 " mid=%" PRIu64
-               " code_write=%" PRIu64 " code_pt=%" PRIu64 " data_pt=%" PRIu64 "\n", cpu, cs[1], cs[2], cs[3], cs[4], cs[5],
-               cs[6], cs[7], cs[8], cs[9], cs[10], cs[11], cs[12]);
+               " code_write=%" PRIu64 " code_pt=%" PRIu64 " data_pt=%" PRIu64 "; rebound=%" PRIu64 "\n", cpu, cs[1], cs[2], cs[3], cs[4], cs[5],
+               cs[6], cs[7], cs[8], cs[9], cs[10], cs[11], cs[12], x86_dbt_rebound(dbt));
+        uint64_t pg[16];
+        x86_dbt_page_stats(dbt, pg);
+        printf("HVF cpu%u code pages: changed=%" PRIu64 " (whole space cleared %" PRIu64 ") blocks closed=%" PRIu64 " opened=%" PRIu64
+               " recompiled=%" PRIu64 " dropped=%" PRIu64 "; untracked pages=%" PRIu64 "; single mappings changed=%" PRIu64 " pages overwritten=%" PRIu64 " old copies met=%" PRIu64 "; peer marks harmless=%" PRIu64 " dropped mappings=%" PRIu64 "; peer page-table entries=%" PRIu64 " whole tables=%" PRIu64 "; linked ahead=%" PRIu64 " table marks shared=%" PRIu64 "\n", cpu, pg[0], pg[1], pg[2], pg[3], pg[6], pg[4], pg[5], pg[7], pg[8], pg[9], pg[10], pg[11], pg[12], pg[13], pg[14], pg[15]);
+        uint64_t nw[4];
+        x86_dbt_narrow_stats(dbt, nw);
+        printf("HVF cpu%u write access: one page=%" PRIu64 " all mappings=%" PRIu64 "; peer entries: followed=%" PRIu64 " whole space=%" PRIu64 "\n", cpu, nw[0], nw[1], nw[2], nw[3]);
     }
     if (!x86_dbt_hvf_smp_stats(dbt, v)) return;
     uint64_t x[12];
@@ -811,8 +885,12 @@ static inline void smp_service_devices(X86SMP *smp, SnowBoard *board)
         return;
     }
     __atomic_store_n(&smp->last_service_ticks, now, __ATOMIC_RELAXED);
-    if (board->sata.commands || board->accesses)
-        x86_smp_finish_boot_warp(smp);
+#if defined(PT_XNU_OPTICS) && defined(PT_XNU_PRIMARY)
+    // From here on there is something to see, which must not run fast.
+    if (board->gpu.card && board->gpu.enabled && board->gpu.mask) x86_smp_finish_boot_warp(smp);
+#else
+    if (board->sata.commands || board->accesses) x86_smp_finish_boot_warp(smp);
+#endif
 #ifdef PT_XNU_PROFILE
     if (pt_ohci_needs_clock(&board->ohci) && now>board->next_frame) {
         uint64_t late=now-board->next_frame;
@@ -1313,6 +1391,7 @@ static int run(X86Memory *mem, X86System *s, bool check, bool desktop, SnowAHCI 
         unsigned native=0;
         scene_sample(0,mem,s);
         if (s->smp) xnu_hang_sample(0, mem, s);
+        if (s->smp) xnu_timeline(0, mem, s);
 #ifdef PT_XNU_PROFILE
         // PT_XNU_TEST_RESET=<host seconds>: one host reset, as the viewer's
         // Restart command would request, for tests without a person.
@@ -2007,6 +2086,7 @@ static void *ap_vcpu_main(void *opaque)
             if (st_ap == X86_AP_WAIT_SIPI || st_ap == X86_AP_START_SIPI) break;
             scene_sample(1,&mem,&cpu);
             xnu_hang_sample(1, &mem, &cpu);
+            xnu_timeline(1, &mem, &cpu);
             const uint8_t *watch=NULL;
             if (symbols[PANIC].address && !(cpu.segment[1]&3)) {
                 watch=panic_watch;
@@ -2086,6 +2166,7 @@ int main(int argc, char **argv)
 {
 #if defined(PT_XNU_PRIMARY) && !defined(PT_XNU_WINDOW)
     if (!xnu_select_panel(getenv("PT_XNU_PANEL"))) return 1;
+    snow_panel_edid=xnu_panel_edid();
 #endif
 #ifdef PT_XNU_PRIMARY
     printf("Native panel %ux%u\n",XNU_FB_WIDTH,XNU_FB_HEIGHT);
@@ -2215,6 +2296,8 @@ int main(int argc, char **argv)
     if (installer && !*installer) installer=NULL;
     bool from_installer=false;
     SnowSource *installer_source=NULL;
+    uint8_t *linked=NULL; // the kernel with its drivers linked in
+    size_t linked_bytes=0;
     char installer_raw[PATH_MAX+16];
     char root_match[320];
     if (own && !failure) {
@@ -2227,6 +2310,9 @@ int main(int argc, char **argv)
             if (image) {
                 if (snow_hfs_root_guid(&volume,guid)) root_guid=guid;
                 drivers=xnu_hfs_boot_file(&volume,caches,&bytes,"disk");
+                // PT_XNU_KERNELCACHE=0 links the drivers during the boot.
+                const char *cache=getenv("PT_XNU_KERNELCACHE");
+                if (!cache || strcmp(cache,"0")) linked=snow_kernelcache(&volume,image,n,&linked_bytes);
             }
         }
         bool installed=image!=NULL;
@@ -2283,11 +2369,20 @@ int main(int argc, char **argv)
         } else if (!failure) {
             printf("Boot files: %s, kernel %zu bytes, driver cache %zu bytes\n",
                    from_installer ? "installer image" : "disk",n,bytes);
+            if (from_installer) { free(linked); linked=NULL; }
         }
     }
 #endif
     X86System cpu={0};
-    bool valid = !failure && (!archive || drivers) &&
+    bool valid = false;
+#ifdef PT_SNOW_MEDIA
+    if (!failure && linked) {
+        valid = xnu_load_root(linked,linked_bytes,NULL,0,&mem,&cpu,symbols,root_guid);
+        if (valid) printf("Boot files: prelinked kernel, %zu bytes\n",linked_bytes);
+    }
+    free(linked);
+#endif
+    if (!valid) valid = !failure && (!archive || drivers) &&
         xnu_load_root(image,n,drivers,bytes,&mem,&cpu,symbols,root_guid);
 #ifdef PT_SNOW_EFI
     if (valid && disk) snow_efi_restore(board,mem.ram+X86_EFI_VARS);
@@ -2306,9 +2401,11 @@ int main(int argc, char **argv)
     if (valid && (ncpu > 1 || smp_uni)) {
         smp_active = x86_smp_init(&smp_state, ncpu, size);
         if (smp_active) {
-            // Optional idle acceleration only during early device discovery.
+            // Until the display is in use, startup spends seconds asleep:
+            // nothing runs and nothing is pending but a timer. Go there at
+            // once. PT_XNU_BOOT_WARP=0 waits instead.
             const char *early=getenv("PT_XNU_BOOT_WARP");
-            if (!check && disk && ncpu>1 && early && !strcmp(early,"1") &&
+            if (!check && disk && !(early && !strcmp(early,"0")) &&
                 !smp_state.warp && !getenv("PT_SNOW_INSTALLER"))
                 smp_state.boot_warp_until=UINT64_C(16)*2000000000;
             // PT_XNU_SMP_STALL_GUARD=0 leaves the guest clock running while a
@@ -2435,6 +2532,14 @@ int main(int argc, char **argv)
         }
 #endif
 #ifdef PT_XNU_AUDIO
+        const char *capture=getenv("PT_XNU_AUDIO_CAPTURE");
+        if (capture && *capture) {
+            char packets[PATH_MAX];
+            snprintf(packets,sizeof packets,"%s.packets",capture);
+            machine.audio.capture=fopen(capture,"wb");
+            machine.audio.capture_packets=machine.audio.capture ? fopen(packets,"w") : NULL;
+            if (!machine.audio.capture_packets) machine.audio.capture=NULL;
+        }
         const char *adjust=getenv("PT_XNU_ADAPT_AUDIO");
         machine.audio.adaptive=machine.audio.host && adjust && !strcmp(adjust,"1");
         if (machine.audio.adaptive) puts("Adaptive stereo output enabled");
@@ -2593,6 +2698,12 @@ int main(int argc, char **argv)
 #ifdef PT_XNU_PROFILE
     // Both CPU threads are stopped, so the two timing domains are stable.
     if (smp_active) {
+        for (unsigned c=0;c<smp_state.ncpu;c++) {
+            const X86SMPVCPU *v=&smp_state.vcpu[c];
+            printf("SMP idle sleeps cpu%u timed_out=%" PRIu64 " mean_late_us=%" PRIu64 " late_over_500us=%" PRIu64
+                   " late_over_2ms=%" PRIu64 " max_late_us=%" PRIu64 "\n",c,v->sleeps_timed,
+                   v->sleeps_timed ? v->sleep_late_ns/v->sleeps_timed/1000 : 0,v->sleeps_late_half,v->sleeps_late_2ms,v->sleep_late_max/1000);
+        }
         printf("SMP stall guard holds=%" PRIu64 " held_ms=%" PRIu64 " max_ms=%" PRIu64 " gave_up=%" PRIu64 "\n",
                smp_state.holds,smp_state.held_cnt*1000/smp_state.cnt_freq,
                smp_state.max_held_cnt*1000/smp_state.cnt_freq,smp_state.hold_timeouts);

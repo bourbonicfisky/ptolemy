@@ -4,6 +4,7 @@
 #include "snow-cursor.h"
 #ifdef PT_XNU_PRIMARY
 #include "snow-beam.h"
+#include "snow-ddc.h"
 #endif
 #include "xnu-image.h"
 #if defined(PT_XNU_PRIMARY) && defined(PT_X86_HVF)
@@ -89,6 +90,12 @@ static inline int snow_page(void *opaque, const uint8_t *vram, size_t size,
 // The beam itself can follow the Mac's display (snow-beam.h): the viewer
 // stores the frame time it wants, and the device service applies it.
 static SnowBeam snow_beam;
+// The panel's EDID and the connector it is on: 7E40h, the second the driver
+// asks. Answering on 7E60h, the first, panics the guest. The same bytes are
+// in the device properties, which the driver falls back to.
+static const uint8_t *snow_panel_edid;
+static SnowDDC snow_ddc;
+#define SNOW_PANEL_DDC 0x7e40u
 static _Atomic uint64_t snow_beam_frame_ps;
 static inline uint64_t snow_blank_count(const PtPanelMode *m, uint64_t guest_ns)
 {
@@ -420,6 +427,24 @@ static inline bool snow_gpu_access(SnowGPU *g, uint64_t pa, unsigned n, uint64_t
         bool kick=store && (a&~3u)==0x714;
         if (kick && !(g->pci[1]&4)) return false;
         if (pt_radeon_mmio(g->card,a,(uint8_t *)v,n,store)) return false;
+#ifdef PT_XNU_PRIMARY
+        // The displays' DDC wires (three ports of MASK, A, EN and Y): open
+        // drain with pull-up resistors, so a wire reads high unless one side
+        // pulls it low (the driver: EN set, A clear). While they read low
+        // and no panel answered, the driver tried eight times, a quarter of
+        // a second apart, at every start.
+        uint32_t ddc=a&~15u;
+        if (n==4 && ((!store && (a&15)==12) || (store && ((a&15)==4 || (a&15)==8))) &&
+            (ddc==0x7e40 || ddc==0x7e50 || ddc==0x7e60)) {
+            uint32_t level=0, enable=0;
+            if (pt_radeon_mmio(g->card,ddc+4,(uint8_t *)&level,4,0) ||
+                pt_radeon_mmio(g->card,ddc+8,(uint8_t *)&enable,4,0)) return false;
+            uint32_t wires=0x101&~(enable&~level); // bit 0 SCL, bit 8 SDA
+            bool panel=ddc==SNOW_PANEL_DDC && snow_panel_edid;
+            if (store && panel) snow_ddc_drive(&snow_ddc,snow_panel_edid,wires&1,wires&0x100);
+            if (!store) *v=panel && snow_ddc.low ? wires&~0x100u : wires;
+        }
+#endif
         if (xnu_gpu_read_probe && !store) xnu_gpu_read_probe(a,n==4 ? *v : 0);
 #ifdef PT_XNU_PRIMARY
         if (store && n==4) {

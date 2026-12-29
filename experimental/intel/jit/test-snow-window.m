@@ -6,6 +6,7 @@
 #include "xnu-window.m"
 #undef main
 #include <assert.h>
+#include <objc/runtime.h>
 static float gain;
 static bool paused;
 const PtPanelMode *xnu_panel;
@@ -13,6 +14,8 @@ bool xnu_select_panel(const char *mode) { (void)mode; return false; }
 int pt_xnu_run(int argc,char **argv) { (void)argc; (void)argv; abort(); }
 unsigned pt_xnu_cpu_speed(unsigned percent) { return percent; }
 void pt_xnu_pause(bool pause) { paused=pause; }
+static bool hostAsleep;
+void pt_xnu_sleep(bool asleep) { hostAsleep=asleep; }
 static bool resets;
 void pt_xnu_reset(void) { resets=true; }
 void pt_audio_set_gain(float g) { gain=g; }
@@ -250,6 +253,102 @@ static void checkTransfers(GuestView *v)
     assert([NSFileManager.defaultManager removeItemAtURL:file error:NULL]);
     puts("PASS disk image recognition, queued drops, cancellation during packing and sending, subsequent shutdown");
 }
+// The Mac's cursor over the guest, without a window on the screen or the
+// user's pointer: what AppKit would report is supplied here, and the calls
+// that hide and show the cursor are counted.
+static bool active;
+static NSPoint pointerAt;
+static int hides;
+static NSInteger topWindow=4242;
+@interface KeyWindow : NSWindow
+@end
+@implementation KeyWindow
+- (BOOL)isKeyWindow { return active; }
+- (NSInteger)windowNumber { return 4242; }
+- (NSPoint)mouseLocationOutsideOfEventStream { return pointerAt; }
+- (NSPoint)convertPointFromScreen:(NSPoint)p { (void)p; return pointerAt; }
+@end
+static void replace(Class c, SEL name, bool ofClass, id block)
+{
+    Method m=ofClass ? class_getClassMethod(c,name) : class_getInstanceMethod(c,name);
+    assert(m);
+    method_setImplementation(m,imp_implementationWithBlock(block));
+}
+static void checkCursor(PtHid *tablet)
+{
+    replace(NSApplication.class,@selector(isActive),false,^BOOL(id s) { (void)s; return active; });
+    replace(NSCursor.class,@selector(hide),true,^(id s) { (void)s; hides++; });
+    replace(NSCursor.class,@selector(unhide),true,^(id s) { (void)s; hides--; });
+    replace(NSWindow.class,@selector(windowNumberAtPoint:belowWindowWithWindowNumber:),true,
+            ^NSInteger(id s,NSPoint p,NSInteger n) { (void)s; (void)p; (void)n; return topWindow; });
+    KeyWindow *w=[[KeyWindow alloc] initWithContentRect:NSMakeRect(0,0,900,700) styleMask:NSWindowStyleMaskBorderless
+                                                backing:NSBackingStoreBuffered defer:YES];
+    w.releasedWhenClosed=NO;
+    [w.contentView addSubview:view];
+    active=true;
+    pointerAt=NSMakePoint(450,350);
+    pt_xnu_cursor(true);
+    [view updateHostCursor]; [view updateHostCursor];
+    assert(hides==1); // the guest draws the pointer; hidden once, not once per event
+    // A game: the guest hides its cursor, so the Mac's is needed until the
+    // capture, which hides it itself.
+    pt_xnu_cursor(false);
+    [view updateHostCursor];
+    assert(hides==0);
+    CGEventRef now=CGEventCreate(NULL);
+    CGPoint here=CGEventGetLocation(now); // released where it is: nothing moves
+    CFRelease(now);
+    [view setValue:[NSValue valueWithPoint:NSPointFromCGPoint(here)] forKey:@"cursorOrigin"];
+    [view setValue:@YES forKey:@"captured"];
+    [NSCursor hide];
+    [view autoCaptureTick];
+    assert(hides==1);
+    // It quits: the guest shows its cursor and the capture ends. The Mac's
+    // cursor stays hidden, and the guest's is put under it.
+    pt_hid_pointer(tablet,0,0,0,0);
+    pt_xnu_cursor(true);
+    [view releaseGuestInput];
+    assert(!view.captured && hides==1);
+    assert(abs((int)tablet->x-xnu_tablet_axis(.5))<=64 && abs((int)tablet->y-xnu_tablet_axis(.5))<=64);
+    // The desktop returns at another resolution: the cursor rectangles are
+    // rebuilt, and it is still hidden.
+    [w invalidateCursorRectsForView:view];
+    [view autoCaptureTick];
+    assert(hides==1);
+    // Released by hand while the game still hides the cursor: the Mac's
+    // shows, and the game sees no jump.
+    [view setValue:@YES forKey:@"captured"];
+    [NSCursor hide];
+    pt_xnu_cursor(false);
+    [view updateHostCursor];
+    pt_hid_pointer(tablet,0,77,78,0);
+    [view releaseGuestInput];
+    assert(hides==0 && tablet->x==77 && tablet->y==78);
+    pt_xnu_cursor(true);
+    [view updateHostCursor];
+    assert(hides==1);
+    pointerAt=NSMakePoint(450,-20); // over the title bar or outside
+    [view updateHostCursor];
+    assert(hides==0);
+    pointerAt=NSMakePoint(450,350);
+    [view updateHostCursor];
+    topWindow=7; // another window in front of it
+    [view updateHostCursor];
+    assert(hides==0);
+    topWindow=4242;
+    [view updateHostCursor];
+    active=false; // another application
+    [view updateHostCursor];
+    assert(hides==0);
+    active=true;
+    [view updateHostCursor];
+    assert(hides==1);
+    [view removeFromSuperview]; // no window any more: nothing left hidden
+    [view updateHostCursor];
+    assert(hides==0);
+    active=false;
+    puts("PASS Mac cursor: hidden over the guest, after a game quits and across resolution changes, always given back");
+}
 int main(void)
 {
     @autoreleasepool {
@@ -293,6 +392,14 @@ int main(void)
         assert(gain==0.25f);
         [controller windowAction:[machine itemWithTitle:@"Pause"]];
         assert(paused && !gain && [machine itemWithTitle:@"Resume"]);
+        // The Mac sleeps and wakes: that never resumes what the user paused.
+        [controller followHostSleep];
+        NSNotificationCenter *power=NSWorkspace.sharedWorkspace.notificationCenter;
+        [power postNotificationName:NSWorkspaceWillSleepNotification object:nil];
+        assert(hostAsleep && paused);
+        [power postNotificationName:NSWorkspaceDidWakeNotification object:nil];
+        assert(!hostAsleep && paused);
+        [power removeObserver:controller];
         [controller performWindowCommand:@"mute"];
         [controller performWindowCommand:@"pause"];
         assert(!paused && !gain);
@@ -415,6 +522,7 @@ int main(void)
         [view otherMouseUp:pointerEvent(NSEventTypeOtherMouseUp,350)];
         assert(!tablet->buttons);
         puts("PASS ignore clicks in margins and finish guest drags beyond the viewport");
+        checkCursor(tablet);
         pt_xnu_input(NULL);
         for (unsigned i=0;i<3;i++) pt_hid_destroy(devices+i);
         NSURL *file=[NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString]];

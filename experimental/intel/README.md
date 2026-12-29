@@ -187,6 +187,42 @@ packets, drift and PCM output under AddressSanitizer and UBSan.
 See [host audio checks](NATIVE-OPTICS.md#checking-host-audio-during-halo)
 for the muted Halo diagnostic.
 
+Core Audio turns on flush-to-zero and denormals-are-zero in MXCSR for its
+audio thread. Translated code runs in those modes with the equivalent FPCR
+bits (FEAT_AFP: `AH`, `FIZ` and `FZ`; without it, only when both or neither
+are on). Before, every SSE instruction of that thread went through the
+interpreter, the filters alone used half a processor, and Core Audio dropped
+whole cycles whenever a game played compressed sound. Other rounding modes
+still use the interpreter. `MIN` and `MAX` need two more ARM instructions
+under denormals-are-zero; only programs that turn it on get them. In the
+opening films of Halo on 2026-12-27
+(about 40 s): 683 gaps, 16.9 s of silence before and none after on two
+processors, 907 and 10.8 s before and one of 47 ms after on one.
+
+In a profile build `PT_XNU_AUDIO_CAPTURE=<file>` writes what the guest plays
+(16-bit stereo) and `<file>.packets`, one line per USB packet: first frame,
+frames, stream, host microseconds. A run of exact zeros inside a sound is a
+cycle Core Audio skipped. `PT_XNU_CPU_TIMELINE=<prefix>` writes what each
+processor runs every millisecond (`<prefix>.0`, `.1`: host microseconds, gap,
+idle waits, process, pid, mode, RIP), `PT_XNU_DUMP_PAGE=<address>:<file>` one
+user page when a program is seen running in it, and
+`PT_XNU_DUMP_RAM=<ms since launch>:<file>` guest memory below the PCI hole
+after eight bytes of CR3, for reading the stacks of blocked threads.
+
+Quitting Halo 2.0.4 with Command-Q while an opening film is on screen, or just
+after skipping them, ends in "Halo quit unexpectedly": its main thread services
+the QuickTime movie after its drawing port is gone. It happens the same way
+with one processor or two, and with the H.264 component removed. Quitting from
+the main menu is clean.
+
+When the Mac goes to sleep the window parks the guest's processors, as Pause
+does, and wakes them with the Mac (`pt_xnu_sleep`). Half awake, the Mac runs
+programs for seconds at a time but not the graphics; the guest used to run on
+through that, one processor waited 17 seconds for the graphics card and the
+other one's kernel panicked with "TLB invalidation IPI timeout". A machine
+that was paused by hand stays paused. The command line build does not follow
+sleep: run long tests under `caffeinate -dimsu`.
+
 ## Native Snow Leopard sharing preview
 
 Build the primary viewer with `PT_XNU_PRIMARY=1` and `PT_XNU_OPTICS` set
@@ -279,7 +315,8 @@ For games, the viewer sends relative motion to the USB mouse while the
 mouse is captured. **View → Capture Mouse Automatically** (on by default)
 captures it when a game hides the Snow Leopard cursor and keeps it hidden
 while you move the pointer over the guest, and releases it when the cursor
-returns. The cursor disappearing while you type does not capture. Use
+returns: the guest's pointer is then put back under the Mac's. The cursor
+disappearing while you type does not capture. Use
 **View → Capture Mouse** (Control-Command-G) to capture by hand. Press
 Control-Option to release; after that the mouse stays free until the guest
 has shown its cursor again. Pausing or switching away also releases
@@ -475,6 +512,27 @@ boot files is still accepted (`--disk disk.qcow2 mach_kernel
 Extensions.mkext`, or **Advanced… → Boot files** in Settings). The installer
 always uses its own files.
 
+Snow Leopard keeps a second cache beside the archive: `kernelcache_x86_64`
+with a hash after it, the kernel with this machine's drivers already linked
+in, which a Mac starts from. The viewer does the same
+([snow-kernelcache.h](jit/snow-kernelcache.h)) when that cache was made for
+the installed kernel (same `LC_UUID`), carries the date `kextcache` gives a
+current one (the Extensions folder's plus one second) and passes its
+checksum. Otherwise, and always with `PT_XNU_KERNELCACHE=0`, it starts the
+plain kernel, which links the archive's drivers itself. The log says
+`Boot files: prelinked kernel` when the cache was used.
+
+The firmware tables include a small SMBIOS table (the model name the
+guest already had, `PTOLEMY0,1`, and no serial number or board identifier). `AppleACPIPlatform` waits up to five
+seconds for the `AppleSMBIOS` driver before it publishes each PCI device;
+without the table that driver never starts, and three devices held up every
+boot by 15 seconds. With both changes, launch to Finder on a used 10.6.8
+desktop went from about 40 to about 15 seconds on 2026-12-27 (one processor
+from 41 to 16). Finder starts before the picture is complete, so compare
+these figures only with each other. The card answers the Radeon driver's
+EDID request on the panel's connector ([snow-ddc.h](jit/snow-ddc.h)); the
+driver still retries on the empty connectors, for about a second.
+
 Ptolemy uses one AppleSMC file for all Snow Leopard machines. On the first
 launch that needs it, choose a local, owner-only 64-byte file. Change it
 later under **Ptolemy → Choose AppleSMC File…**. The app remembers the
@@ -606,7 +664,10 @@ the point that follows the mouse is learned per image whenever hand and
 cursor have both come to rest ([snow-pointer-lead.h](jit/snow-pointer-lead.h)).
 An image not yet learned, a captured mouse, and a program that keeps the
 cursor somewhere else show the guest's own position.
-`PT_SNOW_POINTER_LEAD=0` always shows the guest's position.
+`PT_SNOW_POINTER_LEAD=0` always shows the guest's position. The Mac's own
+cursor is hidden (`[NSCursor hide]`) while it is over the guest: a
+transparent cursor alone came back as an arrow when a game's capture ended
+or the guest changed resolution. `PT_HOST_CURSOR=1` keeps it visible.
 `PT_SNOW_PACE_TRACE=1` prints, every few seconds, how many refreshes the
 pictures stayed on screen.
 
@@ -618,7 +679,123 @@ hypervisor path ran with tracks such pages, so evicting any other now
 leaves the program's translations alone. Before this, four evictions in
 five threw away a program's translations for nothing, and a repeated
 sheet animation spent 40 to 110 ms of its 1.7 seconds translating code
-it had translated before.
+it had translated before. One bank now tracks a program's pages for all of
+its floating-point states, and a bank whose loss costs no program its
+translations is evicted first.
+
+Loading a descriptor table and writing to an I/O port used to drop every
+translation of every program. Nothing translated depends on the tables, so
+now only `LTR`, which writes to memory, does that, and of the ports only the
+data port of PCI configuration, which can move a device's memory.
+
+Shared libraries are at the same address in every program, so a new
+program can use translations made for one that has ended. Its direct jumps
+are pointed at the new program's blocks first.
+
+A write to a page of code closes the translations made from that page, by
+changing the first word of each, and leaves the program's others alone. The
+same goes for a page of code that is unmapped or protected. A closed
+translation opens again when its bytes turn out unchanged. Before this, each
+such write sent every translation of the program back through the lookup;
+a browser compiling JavaScript did that hundreds of times a second. A jump
+that meets an old, closed copy of a translation is sent on to the current one
+for good, when only one program uses the copy. All old copies of a block lead
+to one word, its door, and only that is pointed at the newest. Each used to
+lead to the next. A program that keeps compiling code at one address then had
+its callers go through every earlier version: in PowerFox single passes of
+Octane's RegExp fell from about 2,000 to 333, once to 9, until something
+cleared all translations. In 280 passes with doors the lowest was 1,419.
+`hvf_remade_code` in the translator test counts the jumps.
+
+In a new address space, or after its code was dropped, most blocks exist and
+only have to be linked, but each used to cost an exit from the guest. An exit
+now follows the jumps from its block and links up to 32 blocks that are ready
+(`hvf_link_ahead`; it walks no page tables and translates nothing). Changes to
+the code of one exit also share one wait for the instruction cache. Exits fell
+by a third while PowerFox starts. On two processors a page table walked for a
+second slot of the same processor no longer waits for the other processor.
+In interleaved runs, later launches of PowerFox reached their first page 11%
+sooner on two processors and 14% sooner on one; the page table change took
+off another 4% on two.
+
+Pages whose translations several programs share in ways that cannot be
+listed still clear the whole program. When a lookup row is full, another program's copy of the same
+address keeps running and its page joins those: closing it made programs that
+share a library take turns translating it, about 3,000 times a second, and
+one-processor Cinebench 11.5 about 6% slower. Writes by the other processor and by disks drop the pages they hit,
+through one queue; more than 64 of them at once drop every program that uses
+any. A bulk write (`REP STOS`,
+`REP MOVS`) by the kernel to a page that held code or a page table drops what
+came from that page; it used to drop every translation of every program.
+`PT_XNU_PAGE_CODE=0` restores the old behavior for comparison, apart from the
+bulk writes. `HVF cpuN code pages` in the exit counters shows how often each
+happened, and `hvf_changing_code` in the translator test checks it against
+the interpreter: programs that patch, copy and remap their own code and data
+in up to five address spaces.
+
+With two processors, each one's stores to a page that the other has code from
+must be announced. After a few of them the other processor gives the page up,
+and drops only what came from it. When a processor starts to use a page of
+code, the other one drops its memory mappings only if it could write to that
+page; it used to drop them for every new page. `peer marks` in the same line
+of the exit counters shows both cases. `smp_changing_code` in the translator
+test has two processors change functions that both are running, and the page
+table entries that map them.
+
+A processor that is about to store to one page table entry tells the other
+one which entry and what it held. The other drops the code from that page
+alone, after the store has been made. An entry that has not changed yet is
+looked at again each time the other one is about to run, until the first has
+left the run it was in; it may write back what was there. It used to be told
+only the page, and dropped the whole program. In a PowerFox run each processor did that about
+2,100 times, and now 600. This and the changes above cut translation by 8% and
+entries into the hypervisor by 15% there, but did not change its Octane score.
+`peer page-table entries` and `whole tables` in the same line count both.
+
+The kernel lends a thread the vector unit when it first needs it. Until then
+translations end before a vector instruction. They used to include it, and a
+loop with one on a path it did not take ran in the interpreter.
+
+A processor withdraws its mark from a page when it drops what it made from
+it. The marks used to stay, so a program that got a recycled page had every
+store to it refused, about a microsecond each and up to a thousand per page,
+for code that was long gone: 85% of the refused stores while PowerFox starts.
+
+Code changed by the other processor must never run in its old form. Five rules
+keep that so, and stale code, which can crash a program much later, is what
+breaking one looks like:
+
+- Every store is announced, either before or after it is made. Stores
+  retired one instruction at a time, among them those that cross two pages,
+  used to be missing.
+- Write access to a page is granted first and the marks are looked at again
+  after (`grant_write`).
+- Marks and lines are set before the bytes they protect are trusted. Then
+  `code_settled` waits for the other processor to leave its run, if it could
+  still store to the page unannounced, and compares the bytes again.
+- After an announced store the page is not read again before the store has
+  been made (`settle_stores`).
+- A page table that code is newly found through is walked a second time.
+
+`smp_changing_code` covers these with random timing. Run it with many seeds
+(`SEED=n`) after a change here: one wrong rule failed 12 runs in 40 with one
+seed and none with 119 others.
+
+Changing one entry of a guest page table drops that page from the shadow
+tables and gives the address space a new TLB tag. It used to drop every page
+of the program, which then faulted back in one by one.
+`PT_XNU_PAGE_MAPS=0` restores that.
+
+Kernel code goes through a separate software cache of guest translations.
+When the changed entry held a mapping of an ordinary page, only the
+translations to that page leave this cache; otherwise all of the address
+space's do. On one processor, a change of address space no longer empties
+the caches kept for the others.
+
+An instruction neither the translator nor the interpreter supports, a
+division by zero and a protection error in a program are delivered as the
+processor's exceptions 6, 0 and 13, so only that program stops. They used to
+stop the machine. The log keeps the first 16 as `program exception`.
 
 `OPTICS_FRAME_TRACE=<file>` in a profile build writes one line per display
 event with host and guest microseconds: `B` interrupt raised, `R` status
@@ -631,13 +808,21 @@ Large saved disks (over 64 MiB) use indexed SQLite queries directly.
 This skips the startup scan that builds a page presence filter. The base
 identity check, exclusive lock and commit policy remain in effect.
 
-For a dual-processor boot from an installed system, try
-`PT_XNU_BOOT_WARP=1` on the native runner. While both CPUs are idle
-and no disk commit is pending, the clock can advance to the next timer
-or device deadline. This ends at 16 seconds of guest time or earlier
-when device service detects SATA commands or USB register activity.
-The clock keeps the accumulated offset. The option defaults to off and
-does not apply to checks or sessions with an installer image.
+Startup sleeps on timers for seconds with nothing else pending. From an
+installed system the clock then advances to the next timer or USB frame at
+once, on one processor as on two, unless a disk commit is pending. This ends
+when the guest enables the display's vertical blank interrupt, so nothing on
+the screen runs fast, and at 16 seconds of guest time at the latest. The clock
+keeps the offset: about 2 to 3.5 seconds ahead on two processors, half a
+second on one, until the guest sets its time from the network.
+`PT_XNU_BOOT_WARP=0` turns it off. With it Finder starts after 9.4 instead of
+10.7 seconds on two processors (three interleaved pairs).
+
+An idle processor sleeps on a kernel queue with a critical timer. macOS lets
+ordinary timed waits end late to save power, which made a 1 ms guest sleep
+about 0.2 ms late; the critical timer is about 0.02 ms late. In four
+alternating pairs of two-processor boots Finder started after 10.2 instead of
+10.45 s.
 
 For diagnostics, `PT_XNU_SMP_WARP=1` or `PT_XNU_SINGLE_WARP=1` restores
 idle clock jumps on the corresponding platform. This can bring sleep and
@@ -799,9 +984,14 @@ Display sizes are 1024×768, 1280×800, 1440×900, 1600×900, 1680×1050 and
 screen under the title bar. The graphics card is the Radeon X1600, the
 card the guest's driver is for.
 
-**Memory** in a machine's settings is 1 GB (the default and the best
-tested), 2 GB or 4 GB, from the next start; `PT_XNU_RAM=2` or `4` does the
-same for the command-line tools. Physical addresses from 2 GiB to 4 GiB
+**Memory** in a machine's settings is 1 GB, 2 GB or 4 GB, from the next
+start; `PT_XNU_RAM=2` or `4` does the same for the command-line tools, which
+use 1 GB otherwise. A new machine gets 2 GB; one from before keeps what it
+had. A present-day browser does not fit in 1 GB. PowerFox (64-bit) repeating
+two of Octane's memory tests on two processors made Snow Leopard page to disk
+at 150 to 500 commands per second, and single passes of Splay fell from about
+8000 to under 300. With 2 GB nothing was paged, and the slowest of ten was
+4955. Physical addresses from 2 GiB to 4 GiB
 belong to the devices, as on a PC, so a 4 GB machine has its second half
 from 4 GiB up (`x86_is_ram` in `jit/x86-mmu.h`), and the boot memory map
 says so. The host block behind it is sparse, and the Mac only spends the

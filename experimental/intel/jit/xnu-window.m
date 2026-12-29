@@ -107,6 +107,7 @@ static NSCursor *snow_blank_cursor(void)
     BOOL dragUncoalesced, dragPrevCoalescing;
     NSTrackingArea *cursorTracking;
     XnuAutoCapture autoState;
+    BOOL hostHidden; // our one [NSCursor hide] outside of a capture
     unsigned shownWidth, shownHeight;
     BOOL pendingWindowResize;
 #ifdef PT_XNU_PRIMARY
@@ -402,20 +403,32 @@ static NSCursor *snow_blank_cursor(void)
 #ifdef PT_XNU_OPTICS
     if (_captured || !self.window) [metalPresenter hostPointerLeads:NO];
 #endif
+    if (!self.window && hostHidden) { hostHidden=NO; [NSCursor unhide]; }
     if (_captured || !self.window) return;
     NSCursor *blank=snow_blank_cursor();
-    BOOL hide=NO;
+    BOOL hide=NO, ours=NO;
     if ([self hostCursorBlank]) {
         NSPoint loc=NSEvent.mouseLocation;
+        // In full screen the menu bar's own window can cover the top.
+        BOOL top=[NSWindow windowNumberAtPoint:loc belowWindowWithWindowNumber:0]==self.window.windowNumber;
         BOOL inWin=(self.window.styleMask & NSWindowStyleMaskFullScreen)
-            ? NSPointInRect(loc,self.window.screen.frame)
-            : [NSWindow windowNumberAtPoint:loc belowWindowWithWindowNumber:0]==self.window.windowNumber;
+            ? NSPointInRect(loc,self.window.screen.frame) : top;
         NSPoint p=[self convertPoint:self.window.mouseLocationOutsideOfEventStream fromView:nil];
         hide=(inWin && NSPointInRect(p,[self imageRect])) || buttons!=0;
+        ours=hide && (top || buttons!=0) && NSRunLoop.currentRunLoop.currentMode!=NSEventTrackingRunLoopMode;
     }
 #ifdef PT_XNU_OPTICS
     [metalPresenter hostPointerLeads:hide];
 #endif
+    // Hide it for real. A transparent cursor alone was not enough: AppKit
+    // puts the arrow back when a capture ends or the cursor rectangles are
+    // rebuilt for another guest resolution (a game quitting does both),
+    // while currentCursor still names the transparent one. The Mac's
+    // arrow then followed the guest's pointer around the desktop.
+    if (ours!=hostHidden) {
+        hostHidden=ours;
+        if (ours) [NSCursor hide]; else [NSCursor unhide];
+    }
     if (hide) {
         if (NSCursor.currentCursor!=blank) [blank set];
     } else if (NSCursor.currentCursor==blank) {
@@ -537,6 +550,7 @@ static NSCursor *snow_blank_cursor(void)
 }
 - (void)releaseGuestInput
 {
+    BOOL moved=NO;
 #ifdef PT_SNOW_BRIDGE
     pasteDeadline=0;
 #endif
@@ -546,7 +560,10 @@ static NSCursor *snow_blank_cursor(void)
         NSEvent.mouseCoalescingEnabled=previousCoalescing;
         CGWarpMouseCursorPosition(cursorOrigin);
         [NSCursor unhide];
+        // Whatever this left as the visible cursor: set it afresh below.
+        [NSCursor.arrowCursor set];
         _captured=NO;
+        moved=YES;
         autoCaptured=NO;
         self.captureItem.title=PTL(@"Capture Mouse");
 #if defined(PT_XNU_PRIMARY) && defined(PT_XNU_OPTICS)
@@ -560,6 +577,13 @@ static NSCursor *snow_blank_cursor(void)
                                               NSEventModifierFlagShift|NSEventModifierFlagCommand);
     wheelX=wheelY=0;
     release_input();
+    // The game moved the guest's pointer by relative steps. Put it back
+    // under the Mac's before the next mouse event, unless the program
+    // still hides it and would take the jump for a movement.
+    if (moved && !guestPaused && self.window && atomic_load_explicit(&guestCursorShown,memory_order_relaxed)) {
+        NSPoint at=NSMakePoint(cursorOrigin.x,NSMaxY(NSScreen.screens.firstObject.frame)-cursorOrigin.y);
+        [self tabletAt:[self convertPoint:[self.window convertPointFromScreen:at] fromView:nil]];
+    }
     [self updateHostCursor];
 }
 - (void)sendUsage:(unsigned)usage pressed:(BOOL)pressed
@@ -664,14 +688,17 @@ static NSCursor *snow_blank_cursor(void)
         [self relativeX:motion ? event.deltaX : 0 y:motion ? event.deltaY : 0];
         return;
     }
-    NSPoint p=[self convertPoint:event.locationInWindow fromView:nil];
+    if (event.type==NSEventTypeMouseMoved) xnu_auto_moved(&autoState,clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+    [self tabletAt:[self convertPoint:event.locationInWindow fromView:nil]];
+}
+- (void)tabletAt:(NSPoint)p
+{
     NSRect rect=[self imageRect];
     if (NSIsEmptyRect(rect)) return;
     double x=(p.x-NSMinX(rect))/NSWidth(rect);
     double y=(p.y-NSMinY(rect))/NSHeight(rect);
     if (!self.isFlipped) y=1-y;
     int32_t ax=xnu_tablet_axis(x), ay=xnu_tablet_axis(y);
-    if (event.type==NSEventTypeMouseMoved) xnu_auto_moved(&autoState,clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
     pthread_mutex_lock(&inputLock);
     if (inputs) pt_hid_pointer(inputs+PT_HID_TABLET,buttons,ax,ay,0);
     pthread_mutex_unlock(&inputLock);
@@ -1177,6 +1204,14 @@ static void rememberImage(NSString *path)
     [self insertPath:choice.selectedItem.representedObject];
 }
 #endif
+- (void)hostSleeps:(NSNotification *)note { (void)note; pt_xnu_sleep(true); }
+- (void)hostWoke:(NSNotification *)note { (void)note; pt_xnu_sleep(false); }
+- (void)followHostSleep
+{
+    NSNotificationCenter *center=NSWorkspace.sharedWorkspace.notificationCenter;
+    [center addObserver:self selector:@selector(hostSleeps:) name:NSWorkspaceWillSleepNotification object:nil];
+    [center addObserver:self selector:@selector(hostWoke:) name:NSWorkspaceDidWakeNotification object:nil];
+}
 - (void)performWindowCommand:(NSString *)command
 {
     if (atomic_load(&closing)) return;
@@ -1504,6 +1539,7 @@ static void rememberImage(NSString *path)
 #if defined(PT_XNU_PRIMARY) && defined(PT_XNU_OPTICS)
     [view.metalPresenter detach];
 #endif
+    pt_xnu_sleep(false);
     pt_xnu_pause(false);
     [NSApp stop:nil];
     // A programmatic close from a dispatch block may leave run waiting for an event.
@@ -1623,6 +1659,12 @@ int main(int argc, char **argv)
                     selector:@selector(launcherCommand:) name:@"org.ptolemy.snow.window" object:session];
             }
 #endif
+            [delegate followHostSleep];
+            // Behind other windows the machine still runs, and plays sound.
+            static id<NSObject> awake;
+            awake=[NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
+                                                                reason:@"Snow Leopard is running"];
+            (void)awake;
             [screen makeKeyAndOrderFront:nil];
             [app activateIgnoringOtherApps:YES];
             dispatch_async(dispatch_get_main_queue(), ^{ pt_set_dock_icon(app); });
@@ -1647,6 +1689,7 @@ int main(int argc, char **argv)
         });
         [app run];
         atomic_store(&closing,true);
+        pt_xnu_sleep(false);
         pt_xnu_pause(false);
         dispatch_group_wait(worker,DISPATCH_TIME_FOREVER);
         if (status==78) {

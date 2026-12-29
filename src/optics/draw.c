@@ -575,11 +575,11 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
         return refuse(reason, "array draw without 3D_LOAD_VBPNTR arrays");
     /* Colour target: COLORFORMAT (r300_reg.h) 3 ARGB1555, 4 RGB565, 6 ARGB8888, 9 I8, 10 ARGB16161616, 13 UV88, 15 ARGB4444.
      * Tiger 10.4's Core Image renders into ARGB16161616 intermediates (Preview); SimCity 4 draws its city map into
-     * formats 15 and 13. Approximation: every format is rendered at 8 bits per channel and converted at import and
+     * formats 15 and 13; Snow Leopard's float FBOs and depth copies use 7, ARGB32323232. Approximation: every format is rendered at 8 bits per channel and converted at import and
      * write-back (OPTICS_APPROX_WIDE: no quantization between draws into a narrow target); use a matching Metal target when
      * banding or blending shows the difference. */
     uint32_t pitch = R(RB3D_COLORPITCH0), format = pitch >> 21 & 15;
-    static const uint8_t cbytes[16] = {0, 0, 0, 2, 2, 0, 4, 0, 0, 1, 8, 0, 0, 2, 0, 2};
+    static const uint8_t cbytes[16] = {0, 0, 0, 2, 2, 0, 4, 16, 0, 1, 8, 0, 0, 2, 0, 2};
     if (!cbytes[format]) {
         static char text[16][40];
         if (!text[format][0])
@@ -649,6 +649,7 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
     d->cb_format = (uint8_t)format;
     d->cb_select = (uint8_t)(R(US_OUT_FMT_0) >> 8);
     d->cb_fp16 = (R(US_OUT_FMT_0) & 31) == 18; /* r300_reg.h R300_US_OUT_FMT_C4_16_FP (Leopard: 0x3912, u195 #8) */
+    d->cb_out = (uint8_t)(R(US_OUT_FMT_0) & 31);
     d->cb_rgb10a2 = (R(US_OUT_FMT_0) & 31) == 13; /* C_2_10_10_10: Tiger's GL_RGB10_A2 FBO, 0x390d (u202 #22) */
     d->cb_endian = (uint8_t)(pitch >> 19 & 3);
     /* Fixed-function units (draw.h). FG_FOG_BLEND bit 0 enable; FG_FOG_COLOR_R/G/B 10-bit; GA_FOG_SCALE/OFFSET floats;
@@ -1520,6 +1521,8 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
             d->us_constant[slot][2] = d->us_constant[slot][3] = 1.0f;
         }
         t->format = f1t & 31;
+        if (r500 && (f2t >> 14 & 1))
+            t->format |= 32; /* TX_FORMAT2 bit 14: the R500's second table of formats (r300_reg.h R500_TXFORMAT_MSB) */
         t->offset = off & ~31u;
         t->tile = (uint8_t)(off >> 2 & 7);
         /* Decoded through the renderer's linear layouts: X8 -> R8, Y8X8 -> RG8, W8Z8Y8X8 -> RGBA8 (X first), the 16-bit
@@ -1546,11 +1549,21 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
             t->bpp = 2;
             d->approx |= OPTICS_APPROX_WIDE;
         } /* X16 (SimCity 4): the same */
+        else if (t->format == 0x4) {
+            t->layout = OPTICS_PIXEL_RG8;
+            t->bpp = 4;
+            d->approx |= OPTICS_APPROX_WIDE;
+        } /* Y16X16 (GL_LUMINANCE16_ALPHA16; Cinebench 11.5's start-up check): the same */
         else if (t->format == 0xd) {
             t->layout = OPTICS_PIXEL_RGBA8;
             t->bpp = 4;
             d->approx |= OPTICS_APPROX_WIDE;
         } /* W2Z10Y10X10: the executor rounds X, Y, Z to 8 bits */
+        else if (t->format == 0x26) {
+            t->layout = OPTICS_PIXEL_RGBA8;
+            t->bpp = 4;
+            t->floating = 7;
+        } /* Y8X24: a 24-bit depth buffer sampled (shadow maps): X is Z in bits 31:8, Y the stencil in 7:0, as ZB_FORMAT 2 */
         else if (t->format == 0x5) {
             t->layout = OPTICS_PIXEL_RGBA8;
             t->bpp = 1;
@@ -1603,7 +1616,7 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
             t->bpp = (uint8_t)(comps[k] * (k < 3 ? 2 : 4));
             t->layout = OPTICS_PIXEL_RGBA8;
         } else {
-            static char text[32][40];
+            static char text[64][40];
             if (!text[t->format][0])
                 snprintf(text[t->format], sizeof text[0], "texture format 0x%02x not modelled", t->format);
             return refuse(reason, text[t->format]);

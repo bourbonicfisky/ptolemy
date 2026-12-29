@@ -56,7 +56,7 @@ int optics_pixel_reference(OpticsPixelLayout p, const uint8_t *src, uint8_t out[
     return 1;
 }
 unsigned optics_depth_bytes(unsigned format) {
-    return format == 1 ? 2 : format == 2 ? 4 : 0;
+    return format < 2 ? 2 : format == 2 ? 4 : 0; /* 0: 16-bit integer (GL_DEPTH_COMPONENT16 in Snow Leopard) */
 }
 int optics_depth_unpack(unsigned format, const uint8_t *p, float *z, uint8_t *s) {
     if (!p || !z || !s || !optics_depth_bytes(format))

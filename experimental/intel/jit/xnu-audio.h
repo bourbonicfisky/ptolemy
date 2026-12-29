@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 // Full speed USB Audio Class 1, adaptive stereo sink. The only alternate
 // format is 44.1 kHz signed little-endian PCM. No host capture interface.
@@ -45,6 +46,9 @@ typedef struct {
     unsigned packets, samples, audible, starts;
     uint8_t address, pending, config, alt, reply[128];
     unsigned length, pos;
+    // PT_XNU_AUDIO_CAPTURE: the guest's own samples, and one line per
+    // packet with its USB frame number and length.
+    FILE *capture, *capture_packets;
 } SnowAudio;
 
 // The single-processor desktop normally counts instructions at 2 GHz.
@@ -244,7 +248,6 @@ static int snow_audio_setup(SnowAudio *a,const uint8_t *b)
 
 static int snow_audio_packet(void *opaque,unsigned ep,unsigned pid,uint8_t *b,unsigned n,uint16_t frame)
 {
-    (void)frame;
     SnowAudio *a=opaque;
     if (!ep) {
         if (pid==PT_USB_SETUP && n==8) return snow_audio_setup(a,b);
@@ -258,6 +261,14 @@ static int snow_audio_packet(void *opaque,unsigned ep,unsigned pid,uint8_t *b,un
     if (ep!=1 || pid!=PT_USB_OUT || !a->alt || n>180 || n%4) return PT_USB_STALL;
     a->packets++;
     a->samples+=n/4;
+    if (a->capture) {
+        fwrite(b,1,n,a->capture);
+        fprintf(a->capture_packets,"%u %u %u %llu\n",frame,n/4,a->starts,
+                (unsigned long long)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1000));
+        // Whole packets on disk even if the run is stopped from outside.
+        fflush(a->capture);
+        fflush(a->capture_packets);
+    }
     for (unsigned i=0;i<n;i+=4) {
         int16_t l=pt_read_le(b+i,2),r=pt_read_le(b+i+2,2);
         if (l || r) a->audible++;

@@ -24,7 +24,8 @@ typedef struct {
     uint8_t cube; /* six square faces, Face0..5 contiguous (R5xx Acceleration 4.6), level 0 */
     uint8_t levels; /* mip levels uploaded and sampled (1: level 0 only) */
     uint32_t depth; /* 3D: slices (TX_FORMAT0 [25:22] log2), stored one after another; 0: 2D */
-    uint8_t floating; /* float formats 0x18..0x1d: 1 + (format - 0x18) (I16, I16A16, RGBA16, I32, I32A32, RGBA32); 0 none */
+    uint8_t floating; /* float formats 0x18..0x1d: 1 + (format - 0x18) (I16, I16A16, RGBA16, I32, I32A32, RGBA32); 0 none;
+                       * 7: Y8X24, 8: X16 over a depth buffer, which keep all their bits the same way */
     uint8_t absent; /* a disabled unit the fragment program samples: (0, 0, 0, 1), no guest memory */
     uint8_t tile; /* TX_OFFSET [4:2]: macro tile (bit 0), micro tile (2:1) */
 } OpticsTexture;
@@ -51,6 +52,7 @@ typedef struct {
     uint32_t cb_offset, cb_pitch, width, height;
     uint8_t cb_bpp, cb_format, cb_select; /* 1, 2, 4 or 8 bytes per pixel; hand-built draws: 0, 0 */
     uint8_t cb_fp16; /* US_OUT_FMT_0 OUT_FMT is C4_16_FP (18): an ARGB16161616 target holds halves (GL_RGBA16F) */
+    uint8_t cb_out; /* US_OUT_FMT_0 OUT_FMT itself (4:0): the one- and two-component wide forms (frontend_metal.mm) */
     uint8_t cb_rgb10a2; /* OUT_FMT C_2_10_10_10 (13): a 32-bit target holds C0..C2 in 10 bits from bit 0, C3 in 31:30 */
     int32_t scissor[4]; /* x0,y0,x1,y1 exclusive, already clipped to the target */
     uint32_t vte;

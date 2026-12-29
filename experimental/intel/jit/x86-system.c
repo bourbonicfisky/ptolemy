@@ -5,6 +5,7 @@
 #include <fenv.h>
 #include "x86-system.h"
 #include "x86-flags.h"
+#include <stdio.h>
 #include <string.h>
 
 #ifdef __aarch64__
@@ -19,6 +20,7 @@ enum { PAE = 32, WP = 65536, LME = 256, LMA = 1024, NXE = 2048 };
 #define TRY(expr) do { X86Step step_ = (expr); if (step_.status) return step_; } while (0)
 #define STOP return (X86Step){ STEP_UNSUPPORTED, s->frame.rip, 0 }
 #define OK ((X86Step){0})
+#define DIVIDE_ERROR do { d->fault = FAULT_DIVIDE; STOP; } while (0)
 
 typedef struct {
     X86Memory *mem;
@@ -27,7 +29,9 @@ typedef struct {
     const uint8_t *fetch_page;
     unsigned rex, length;
     bool gs, addr32, scalar, cs_override, lock;
+    uint8_t fault; // the exception behind a refusal, if not an undefined instruction
 } Decode;
+enum { FAULT_UNDEFINED, FAULT_DIVIDE, FAULT_PROTECTION };
 
 typedef struct {
     bool memory, relative;
@@ -1640,8 +1644,10 @@ static double sse_math(unsigned op, bool single, double a, double b, uint32_t *c
     fesetround(rounding[(*csr>>13)&3]);
     double threshold=single ? 0x1p-126 : 0x1p-1022;
     if (*csr&64) {
-        if (fabs(a)<threshold) a=copysign(0,a);
-        if (fabs(b)<threshold) b=copysign(0,b);
+        // Quiet compares: a NaN operand, or the unused first operand of
+        // a conversion, must not raise Invalid here.
+        if (__builtin_isless(fabs(a),threshold)) a=copysign(0,a);
+        if (__builtin_isless(fabs(b),threshold)) b=copysign(0,b);
     }
     if (single) {
         float x=a, y=b;
@@ -1668,7 +1674,8 @@ static double sse_math(unsigned op, bool single, double a, double b, uint32_t *c
         }
     }
     if (op==0x15a) threshold=single ? 0x1p-1022 : 0x1p-126;
-    if ((*csr&0x8000) && a!=0 && fabs(a)<threshold) {
+    // MIN and MAX select an operand: there is no result to flush.
+    if ((*csr&0x8000) && op!=0x15d && op!=0x15f && a!=0 && __builtin_isless(fabs(a),threshold)) {
         a=copysign(0,a);
         *csr |= 0x30;
     }
@@ -1680,6 +1687,12 @@ static double sse_math(unsigned op, bool single, double a, double b, uint32_t *c
     if (raised&FE_UNDERFLOW) *csr|=16;
     if (raised&FE_INEXACT) *csr|=32;
     return a;
+}
+
+// MXCSR.DAZ covers the compares as well: a subnormal operand reads as zero.
+static double sse_input(double v, bool single, uint32_t csr)
+{
+    return (csr&64) && fabs(v)<(single ? 0x1p-126 : 0x1p-1022) ? copysign(0,v) : v;
 }
 
 static double sse_integer(int64_t v, bool single, uint32_t *csr)
@@ -1972,6 +1985,124 @@ static uint64_t mmx_shift(unsigned op, uint64_t value, uint64_t count)
     return v.q[0];
 }
 
+// SSSE3 on MMX registers: 0F 38, and PALIGNR in 0F 3A, without a prefix.
+static bool ssse3_opcode(unsigned op) { return op <= 0x0b || (op >= 0x1c && op <= 0x1e); }
+
+static void mmx_in_use(X86System *s, unsigned reg, uint64_t value)
+{
+    memcpy(s->st[reg], &value, 8);
+    memset(s->st[reg] + 8, 0xff, 2);
+    s->ftw = 0xff;
+    s->fsw &= ~0x3800;
+}
+
+static X86Step mmx_ssse3(Decode *d, bool align, unsigned op)
+{
+    X86System *s = d->cpu;
+    if (s->cr0 & 4) STOP;
+    if (s->cr0 & 8) return lazy_fpu(d);
+    x86_x87_sync(s);
+    uint64_t m, imm = 0;
+    TRY(fetch(d, 1, &m));
+    Operand rm;
+    TRY(modrm(d, m, &rm));
+    if (align) TRY(fetch(d, 1, &imm));
+    unsigned reg = (m >> 3) & 7;
+    Lanes a = {.q = {0, 0}}, b = {.q = {0, 0}}, r = {.q = {0, 0}};
+    memcpy(&a, s->st[reg], 8);
+    if (rm.memory) TRY(vector_memory(d, address(d, rm) + (d->gs ? s->gs_base : 0), &b, 8, false));
+    else memcpy(&b, s->st[rm.reg & 7], 8);
+    if (align) {
+        __uint128_t both = (__uint128_t)a.q[0] << 64 | b.q[0];
+        r.q[0] = imm >= 16 ? 0 : (uint64_t)(both >> (8 * imm));
+        mmx_in_use(s, reg, r.q[0]);
+        return OK;
+    }
+    switch (op) {
+    case 0x00: for (int i = 0; i < 8; i++) r.b[i] = b.b[i] & 0x80 ? 0 : a.b[b.b[i] & 7]; break;
+    case 0x01: for (int i = 0; i < 2; i++) { r.w[i] = (uint16_t)(a.w[2*i] + a.w[2*i+1]); r.w[2+i] = (uint16_t)(b.w[2*i] + b.w[2*i+1]); } break;
+    case 0x02: r.d[0] = a.d[0] + a.d[1]; r.d[1] = b.d[0] + b.d[1]; break;
+    case 0x03: for (int i = 0; i < 2; i++) { r.sw[i] = saturate16(a.sw[2*i] + a.sw[2*i+1]); r.sw[2+i] = saturate16(b.sw[2*i] + b.sw[2*i+1]); } break;
+    case 0x04: for (int i = 0; i < 4; i++) r.sw[i] = saturate16(a.b[2*i] * b.sb[2*i] + a.b[2*i+1] * b.sb[2*i+1]); break;
+    case 0x05: for (int i = 0; i < 2; i++) { r.w[i] = (uint16_t)(a.w[2*i] - a.w[2*i+1]); r.w[2+i] = (uint16_t)(b.w[2*i] - b.w[2*i+1]); } break;
+    case 0x06: r.d[0] = a.d[0] - a.d[1]; r.d[1] = b.d[0] - b.d[1]; break;
+    case 0x07: for (int i = 0; i < 2; i++) { r.sw[i] = saturate16(a.sw[2*i] - a.sw[2*i+1]); r.sw[2+i] = saturate16(b.sw[2*i] - b.sw[2*i+1]); } break;
+    case 0x08: for (int i = 0; i < 8; i++) r.b[i] = (uint8_t)(b.sb[i] < 0 ? -a.sb[i] : b.sb[i] ? a.sb[i] : 0); break;
+    case 0x09: for (int i = 0; i < 4; i++) r.w[i] = (uint16_t)(b.sw[i] < 0 ? -a.sw[i] : b.sw[i] ? a.sw[i] : 0); break;
+    case 0x0a: for (int i = 0; i < 2; i++) r.d[i] = b.sd[i] < 0 ? 0u - a.d[i] : b.sd[i] ? a.d[i] : 0; break;
+    case 0x0b: for (int i = 0; i < 4; i++) r.w[i] = (uint16_t)((((a.sw[i] * b.sw[i]) >> 14) + 1) >> 1); break;
+    case 0x1c: for (int i = 0; i < 8; i++) r.b[i] = (uint8_t)(b.sb[i] < 0 ? -b.sb[i] : b.sb[i]); break;
+    case 0x1d: for (int i = 0; i < 4; i++) r.w[i] = (uint16_t)(b.sw[i] < 0 ? -b.sw[i] : b.sw[i]); break;
+    case 0x1e: for (int i = 0; i < 2; i++) r.d[i] = b.sd[i] < 0 ? 0u - b.d[i] : b.d[i]; break;
+    default: STOP;
+    }
+    mmx_in_use(s, reg, r.q[0]);
+    return OK;
+}
+
+// Between MMX and XMM registers: MOVDQ2Q, MOVQ2DQ, CVTPI2PD, CVTPD2PI,
+// CVTTPD2PI, and the byte-masked stores of both sets.
+static X86Step mmx_exchange(Decode *d, unsigned op, bool small, bool to_mmx)
+{
+    X86System *s = d->cpu;
+    if ((s->cr0 & 4) || !(s->cr4 & 512)) STOP;
+    if (s->cr0 & 8) return lazy_fpu(d);
+    x86_x87_sync(s);
+    uint64_t m;
+    TRY(fetch(d, 1, &m));
+    Operand rm;
+    TRY(modrm(d, m, &rm));
+    unsigned reg = (m >> 3) & 7, xreg = reg | ((d->rex & 4) << 1);
+    uint64_t va = rm.memory ? address(d, rm) + (d->gs ? s->gs_base : 0) : 0, value;
+    if (op == 0x1f7) { // MASKMOVQ, MASKMOVDQU: a byte only where the mask's top bit is set
+        if (rm.memory || d->addr32) STOP;
+        Lanes from = {.q = {0, 0}}, mask = {.q = {0, 0}};
+        memcpy(&from, small ? s->xmm[xreg] : (void *)s->st[reg], small ? 16 : 8);
+        memcpy(&mask, small ? s->xmm[rm.reg] : (void *)s->st[rm.reg & 7], small ? 16 : 8);
+        uint64_t to = narrow(d, s->frame.gpr[DI]) + (d->gs ? s->gs_base : 0);
+        for (unsigned i = 0; i < (small ? 16u : 8u); i++) {
+            value = from.b[i];
+            if (mask.b[i] & 0x80) TRY(data(d, to + i, 1, &value, true));
+        }
+        if (!small) { s->ftw = 0xff; s->fsw &= ~0x3800; }
+        return OK;
+    }
+    if (op == 0x1d6) {
+        if (rm.memory) STOP;
+        if (to_mmx) {
+            memcpy(&value, s->xmm[rm.reg], 8);
+            mmx_in_use(s, reg, value);
+        } else {
+            memcpy(&value, s->st[rm.reg & 7], 8);
+            memset(s->xmm[xreg], 0, 16);
+            memcpy(s->xmm[xreg], &value, 8);
+            s->ftw = 0xff;
+            s->fsw &= ~0x3800;
+        }
+        return OK;
+    }
+    Lanes b = {.q = {0, 0}}, r = {.q = {0, 0}};
+    if (op == 0x12a) { // two integers to two doubles: always exact
+        if (rm.memory) TRY(vector_memory(d, va, &b, 8, false));
+        else { memcpy(&b, s->st[rm.reg & 7], 8); s->ftw = 0xff; s->fsw &= ~0x3800; }
+        for (int i = 0; i < 2; i++) r.pd[i] = b.sd[i];
+        memcpy(s->xmm[xreg], &r, 16);
+        return OK;
+    }
+    if (rm.memory) {
+        if (va & 15) { d->fault = FAULT_PROTECTION; STOP; }
+        TRY(vector_memory(d, va, &b, 16, false));
+    } else memcpy(&b, s->xmm[rm.reg], 16);
+    for (int i = 0; i < 2; i++) {
+        double x = op == 0x12c ? trunc(b.pd[i]) : sse_round(b.pd[i], s->mxcsr >> 13);
+        r.sd[i] = x >= -0x1p31 && x < 0x1p31 ? (int32_t)x : INT32_MIN;
+        if (!(x >= -0x1p31 && x < 0x1p31)) s->mxcsr |= 1;
+        else if (x != b.pd[i]) s->mxcsr |= 32;
+    }
+    mmx_in_use(s, reg, r.q[0]);
+    return OK;
+}
+
 // MMX, and the SSE instructions that work on MMX registers: opcodes of the
 // 0F map without a prefix. The registers are the low 64 bits of the x87
 // registers by number; using one marks the whole x87 stack in use and
@@ -2224,6 +2355,7 @@ static X86Step vector_fp(Decode *d,unsigned op,bool small,bool repeat,bool f2,
             double x,y;
             if (small) { memcpy(&x,dst+i,8); memcpy(&y,src+i,8); }
             else { float a,b; memcpy(&a,dst+i,4); memcpy(&b,src+i,4); x=a; y=b; }
+            x=sse_input(x,!small,s->mxcsr); y=sse_input(y,!small,s->mxcsr);
             unsigned cmp=shuffle&3;
             bool match=cmp==0 ? x==y : cmp==1 ? x<y : cmp==2 ? x<=y : __builtin_isunordered(x,y);
             memset(dst+i,match^!!(shuffle&4) ? 255 : 0,small ? 8 : 4);
@@ -2300,6 +2432,7 @@ static X86Step vector_fp(Decode *d,unsigned op,bool small,bool repeat,bool f2,
             switch (op) {
             case 0x110: memcpy(dst,src,n); if (rm.memory) memset(dst+n,0,16-n); return OK;
             case 0x1c2: {
+                x=sse_input(x,single,s->mxcsr); y=sse_input(y,single,s->mxcsr);
                 unsigned cmp = shuffle & 3;
                 bool result = cmp == 0 ? x==y : cmp == 1 ? x<y : cmp == 2 ? x<=y :
                               __builtin_isunordered(x,y);
@@ -2323,6 +2456,7 @@ static X86Step vector_fp(Decode *d,unsigned op,bool small,bool repeat,bool f2,
                 return OK;
             }
             case 0x12e: case 0x12f:
+                x=sse_input(x,single,s->mxcsr); y=sse_input(y,single,s->mxcsr);
                 s->frame.rflags = (s->frame.rflags & ~UINT64_C(0x8d5)) |
                     (x > y ? 0 : x == y ? ZF : x < y ? CF : CF|PF|ZF);
                 return OK;
@@ -2909,6 +3043,112 @@ static PT_NO_SIMD bool extended_sum(uint8_t *dst, const uint8_t *rhs, bool subtr
     return true;
 }
 
+// The cases the fast paths above leave out, as the processor answers them
+// with the exceptions masked: infinities, NaNs, a zero divisor, a result out
+// of range. False for an exception the program wants to take.
+static bool extended_special(X86System *s, uint8_t *x, const uint8_t *y, char kind)
+{
+    uint64_t a, b;
+    uint16_t ax, bx;
+    memcpy(&a, x, 8); memcpy(&b, y, 8);
+    memcpy(&ax, x + 8, 2); memcpy(&bx, y + 8, 2);
+    if (kind == '-') bx ^= 0x8000;
+    int ea = ax & 32767, eb = bx & 32767;
+    if ((ea && !(a >> 63)) || (eb && !(b >> 63))) return false; // no such numbers since the 387
+    bool nan_a = ea == 32767 && a << 1, nan_b = eb == 32767 && b << 1;
+    bool inf_a = ea == 32767 && !nan_a, inf_b = eb == 32767 && !nan_b;
+    uint16_t sign = (ax ^ bx) & 0x8000, exponent = 0, raised = 0;
+    uint64_t result = 0;
+    const uint64_t quiet = UINT64_C(1) << 62, one = UINT64_C(1) << 63;
+    if (nan_a || nan_b) {
+        if (kind == '-') bx ^= 0x8000;
+        if ((nan_a && !(a & quiet)) || (nan_b && !(b & quiet))) raised = 1;
+        bool first = nan_a && (!nan_b || a > b || (a == b && !(ax >> 15)));
+        result = (first ? a : b) | quiet;
+        exponent = first ? ax : bx;
+        sign = 0;
+    } else {
+        bool invalid, infinite;
+        if (kind == '*') { invalid = (inf_a && !b) || (inf_b && !a); infinite = inf_a || inf_b; }
+        else if (kind == '/') {
+            invalid = (inf_a && inf_b) || (!a && !b);
+            infinite = inf_a || !b;
+            if (!invalid && !inf_a && !b) raised = 4;
+        } else {
+            invalid = inf_a && inf_b && sign;
+            infinite = inf_a || inf_b;
+            sign = (inf_b || (!inf_a && eb > ea) ? bx : ax) & 0x8000;
+        }
+        if (invalid) { result = one | quiet; exponent = 0xffff; sign = 0; raised = 1; }
+        else if (infinite) { result = one; exponent = 32767; }
+        else if (kind != '/' || !inf_b) {
+            // Finite, and too large or too small: an infinity or a zero.
+            int e = kind == '*' ? ea + eb - 16383 : kind == '/' ? ea - eb + 16383 : ea > eb ? ea : eb;
+            if (e > 16383) { result = one; exponent = 32767; raised = 0x28; }
+            else raised = 0x30;
+        }
+    }
+    if (raised & ~s->fcw & 63) return false;
+    s->fsw |= raised;
+    exponent |= sign;
+    memcpy(x, &result, 8);
+    memcpy(x + 8, &exponent, 2);
+    return true;
+}
+
+// Round a value to the precision and direction of the control word.
+static void extended_round(X86System *s, uint8_t *x)
+{
+    unsigned bits = (s->fcw & 0x300) == 0 ? 24 : (s->fcw & 0x300) == 0x200 ? 53 : 64, mode = (s->fcw >> 10) & 3;
+    uint64_t v;
+    uint16_t e;
+    memcpy(&v, x, 8);
+    memcpy(&e, x + 8, 2);
+    if (bits == 64 || !v || (e & 32767) == 32767) return;
+    uint64_t unit = UINT64_C(1) << (64 - bits), rest = v & (unit - 1);
+    if (!rest) return;
+    v -= rest;
+    bool up = mode == 0 ? rest > unit / 2 || (rest == unit / 2 && (v & unit)) : mode == 1 ? e >> 15 : mode == 2 ? !(e >> 15) : false;
+    if (up && !(v += unit)) { v = UINT64_C(1) << 63; e++; }
+    memcpy(x, &v, 8);
+    memcpy(x + 8, &e, 2);
+}
+
+// x = x kind y. Programs from other systems run with the precision of a
+// double; when both values are doubles the host rounds the result once, as
+// the processor does.
+static bool x87_arith(X86System *s, uint8_t *x, const uint8_t *y, char kind)
+{
+    uint64_t p, q;
+    if ((s->fcw & 0x300) == 0x200 && extended_to_double(&p, x) && extended_to_double(&q, y)) {
+        uint8_t back[10];
+        volatile double a, b, v;
+        extended_from_double(back, p);
+        bool exact = !memcmp(back, x, 10);
+        extended_from_double(back, q);
+        exact = exact && !memcmp(back, y, 10);
+        memcpy((void *)&a, &p, 8);
+        memcpy((void *)&b, &q, 8);
+        if (exact && isfinite(a) && isfinite(b)) {
+            static const int modes[] = { FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO };
+            int before = fegetround();
+            fesetround(modes[(s->fcw >> 10) & 3]);
+            v = kind == '+' ? a + b : kind == '-' ? a - b : kind == '*' ? a * b : a / b;
+            fesetround(before);
+            if (isnormal(v) || (v == 0 && (kind == '+' || kind == '-' || (kind == '*' ? a == 0 || b == 0 : a == 0)))) {
+                memcpy(&p, (void *)&v, 8);
+                extended_from_double(x, p);
+                return true;
+            }
+        }
+    }
+    if (kind == '*' || kind == '/' ? extended_product(x, y, kind == '/') : extended_sum(x, y, kind == '-')) {
+        if ((s->fcw & 0x300) != 0x300) extended_round(s, x);
+        return true;
+    }
+    return extended_special(s, x, y, kind);
+}
+
 // FIST, FISTP and FISTTP share the same extended-precision conversion.
 // Check range and the invalid-operation mask before changing memory.
 static PT_NO_SIMD bool integer_result(X86System *s, unsigned top, unsigned n, unsigned mode, uint64_t *out)
@@ -3056,12 +3296,207 @@ PT_NO_SIMD bool x86_stack_arith(X86System *s, const uint8_t *ram, unsigned encod
     return true;
 }
 
+// The tag word of an environment in memory, from the registers in use.
+static uint16_t x87_tags(const X86System *s)
+{
+    unsigned tags = 0;
+    for (unsigned i = 0; i < 8; i++) {
+        uint64_t m;
+        uint16_t e;
+        memcpy(&m, s->st[i], 8);
+        memcpy(&e, s->st[i] + 8, 2);
+        e &= 32767;
+        unsigned tag = !(s->ftw & (1u << i)) ? 3 : !e && !m ? 1 : !e || e == 32767 || !(m >> 63) ? 2 : 0;
+        tags |= tag << (2 * i);
+    }
+    return (uint16_t)tags;
+}
+
+static uint8_t x87_in_use(uint16_t tags)
+{
+    unsigned used = 0;
+    for (unsigned i = 0; i < 8; i++) if (((tags >> (2 * i)) & 3) != 3) used |= 1u << i;
+    return (uint8_t)used;
+}
+
+static void x87_top(X86System *s, unsigned top)
+{
+    s->fsw = (uint16_t)((s->fsw & ~0x3800) | ((top & 7) << 11));
+}
+
+// C3, C2 and C0 of a comparison. A quiet NaN is an invalid operand for the
+// ordered ones only.
+static bool x87_compare(X86System *s, const uint8_t *p, const uint8_t *q, bool ordered)
+{
+    uint64_t x, y;
+    uint16_t a, b;
+    memcpy(&x, p, 8); memcpy(&a, p + 8, 2);
+    memcpy(&y, q, 8); memcpy(&b, q + 8, 2);
+    bool nan_a = (a & 32767) == 32767 && x << 1, nan_b = (b & 32767) == 32767 && y << 1;
+    unsigned code = 0;
+    if (nan_a || nan_b) {
+        bool signalling = (nan_a && !(x & (UINT64_C(1) << 62))) || (nan_b && !(y & (UINT64_C(1) << 62)));
+        if (ordered || signalling) {
+            if (!(s->fcw & 1)) return false;
+            s->fsw |= 1;
+        }
+        code = 0x4500;
+    } else if ((a == b && x == y) || (!x && !y)) code = 0x4000;
+    else if ((a ^ b) & 32768 ? a >> 15 : (a < b || (a == b && x < y)) ^ (a >> 15)) code = 0x100;
+    s->fsw = (uint16_t)((s->fsw & ~0x4700) | code);
+    return true;
+}
+
+// The x87 instructions Mac compilers do not emit: comparisons that leave
+// their result in the status word, stack bookkeeping, FSINCOS, FPTAN and
+// FXTRACT, and the whole state in memory.
+static bool x87_uncommon_opcode(unsigned op, unsigned m)
+{
+    bool mem = m < 0xc0;
+    unsigned field = (m >> 3) & 7;
+    switch (op) {
+    case 0xd8: case 0xdc: return field == 2 || field == 3;
+    case 0xd9: return m == 0xd0 || m == 0xe4 || m == 0xe5 || m == 0xf2 || m == 0xf4 || m == 0xf6 || m == 0xf7 || m == 0xfb ||
+                      (mem && (field == 4 || field == 6));
+    case 0xda: return m == 0xe9 || (mem && (field == 2 || field == 3));
+    case 0xdb: return m == 0xe2;
+    case 0xdd: return mem ? field == 4 || field >= 6 : field == 0 || field == 2 || field == 4 || field == 5;
+    case 0xde: return m == 0xd9 || (mem && (field == 2 || field == 3));
+    }
+    return false;
+}
+
+static X86Step x87_uncommon(Decode *d, unsigned op, unsigned m, uint64_t va)
+{
+    X86System *s = d->cpu;
+    if (!s->fpu_initialized || (s->cr0 & 4)) STOP;
+    x86_x87_sync(s);
+    bool mem = m < 0xc0;
+    unsigned field = (m >> 3) & 7, top = (s->fsw >> 11) & 7, index = (top + (m & 7)) & 7, next = (top + 1) & 7;
+    bool used = s->ftw & (1u << top);
+    uint8_t other[10] = {0};
+    uint64_t v;
+    if ((mem && (op == 0xd9 || (op == 0xdd && field != 7)))) {
+        // FNSTENV, FLDENV, FNSAVE, FRSTOR in the 32-bit format.
+        struct { uint16_t env[14]; uint8_t st[8][10]; } state;
+        _Static_assert(sizeof state == 108, "x87 state");
+        size_t bytes = op == 0xd9 ? sizeof state.env : sizeof state;
+        if (field == 4) {
+            TRY(vector_memory(d, va, &state, (unsigned)bytes, false));
+            s->fcw = state.env[0];
+            s->fsw = state.env[2];
+            s->ftw = x87_in_use(state.env[4]);
+            if (op == 0xdd) for (unsigned i = 0; i < 8; i++) memcpy(s->st[((s->fsw >> 11) + i) & 7], state.st[i], 10);
+            return OK;
+        }
+        memset(&state, 0, sizeof state);
+        state.env[0] = s->fcw; state.env[1] = 65535;
+        state.env[2] = s->fsw; state.env[3] = 65535;
+        state.env[4] = x87_tags(s); state.env[5] = 65535;
+        for (unsigned i = 0; i < 8; i++) memcpy(state.st[i], s->st[(top + i) & 7], 10);
+        TRY(vector_memory(d, va, &state, (unsigned)bytes, true));
+        if (op == 0xd9) s->fcw |= 63;
+        else { s->fcw = 0x37f; s->fsw = 0; s->ftw = 0; }
+        return OK;
+    }
+    if (op == 0xdd && mem) { v = s->fsw; return data(d, va, 2, &v, true); } // FNSTSW
+    if (op == 0xdb) { s->fsw &= 0x7f00; return OK; } // FNCLEX
+    if (op == 0xd9 && m == 0xd0) return OK; // FNOP
+    if (op == 0xd9 && (m == 0xf6 || m == 0xf7)) { // FDECSTP, FINCSTP
+        s->fsw &= ~0x200;
+        x87_top(s, m == 0xf6 ? top + 7 : next);
+        return OK;
+    }
+    if (op == 0xdd && field == 0) { s->ftw &= ~(1u << index); return OK; } // FFREE
+    if (op == 0xd9 && m == 0xe5) { // FXAM
+        uint16_t e;
+        memcpy(&v, s->st[top], 8);
+        memcpy(&e, s->st[top] + 8, 2);
+        unsigned x = e & 32767;
+        unsigned code = !used ? 0x4100 : x == 32767 ? (v << 1 ? 0x100 : 0x500) : !x && !v ? 0x4000 : !x ? 0x4400 : 0x400;
+        s->fsw = (uint16_t)((s->fsw & ~0x4700) | code | (e >> 15 ? 0x200 : 0));
+        return OK;
+    }
+    if (!used) STOP;
+    if (op == 0xdd && field == 2) { // FST ST(i)
+        memmove(s->st[index], s->st[top], 10);
+        s->ftw |= 1u << index;
+        return OK;
+    }
+    if (op == 0xd9 && m != 0xe4) { // FPTAN, FXTRACT, FSINCOS: one in, two out
+        unsigned pushed = (top + 7) & 7;
+        if ((s->ftw & (1u << pushed)) || (s->fcw & 0x3f) != 0x3f || !extended_to_double(&v, s->st[top])) STOP;
+        double x, first, second;
+        memcpy(&x, &v, 8);
+        s->fsw &= ~0x600;
+        if (m == 0xf4) { // exponent and significand, exact in the 80-bit format
+            uint16_t e;
+            memcpy(&e, s->st[top] + 8, 2);
+            memcpy(&v, s->st[top], 8);
+            if (!v) { // log2(0)
+                memcpy(s->st[pushed], s->st[top], 10);
+                const uint64_t one = UINT64_C(1) << 63;
+                const uint16_t minus = 0xffff;
+                memcpy(s->st[top], &one, 8);
+                memcpy(s->st[top] + 8, &minus, 2);
+                s->fsw |= 4;
+                s->ftw |= 1u << pushed;
+                x87_top(s, pushed);
+                return OK;
+            }
+            if (!(v >> 63) || (e & 32767) == 32767) STOP;
+            memcpy(s->st[pushed], &v, 8);
+            uint16_t unit = (uint16_t)(16383 | (e & 32768));
+            memcpy(s->st[pushed] + 8, &unit, 2);
+            extended_from_int32(s->st[top], (e & 32767) - 16383);
+        } else {
+            if (!isfinite(x)) STOP;
+            if (fabs(x) >= 0x1p63) { s->fsw |= 0x400; return OK; }
+            first = m == 0xf2 ? tan(x) : sin(x);
+            second = m == 0xf2 ? 1.0 : cos(x);
+            memcpy(&v, &first, 8);
+            extended_from_double(s->st[top], v);
+            memcpy(&v, &second, 8);
+            extended_from_double(s->st[pushed], v);
+        }
+        s->ftw |= 1u << pushed;
+        x87_top(s, pushed);
+        return OK;
+    }
+    // Comparisons.
+    bool ordered = !(op == 0xda && m == 0xe9) && !(op == 0xdd);
+    unsigned pops = (op == 0xda && m == 0xe9) || (op == 0xde && m == 0xd9) ? 2 : (op == 0xd9 ? 0 : field == 3 || field == 5);
+    if (!mem && op != 0xd9) {
+        if (pops == 2) index = next;
+        if (!(s->ftw & (1u << index))) STOP;
+        memcpy(other, s->st[index], 10);
+    } else if (mem) {
+        unsigned n = op == 0xdc ? 8 : op == 0xde ? 2 : 4;
+        TRY(data(d, va, n, &v, false));
+        if (op == 0xd8) {
+            float f;
+            double x;
+            uint32_t bits = (uint32_t)v;
+            memcpy(&f, &bits, 4);
+            x = f;
+            memcpy(&v, &x, 8);
+            extended_from_double(other, v);
+        } else if (op == 0xdc) extended_from_double(other, v);
+        else extended_from_int32(other, op == 0xde ? (int16_t)v : (int32_t)v);
+    } // FTST compares with the zero already there
+    if (!x87_compare(s, s->st[top], other, ordered)) STOP;
+    for (unsigned i = 0; i < pops; i++) s->ftw &= ~(1u << ((top + i) & 7));
+    x87_top(s, top + pops);
+    return OK;
+}
+
 static X86Step x87_special(Decode *d,unsigned m,Operand rm,bool small,uint64_t va)
 {
     X86System *s=d->cpu;
     unsigned field=(m>>3)&7;
     uint64_t a,b;
     if (s->cr0 & 8) return lazy_fpu(d);
+    if (!small && s->fpu_initialized && x87_uncommon_opcode(0xd9,m)) return x87_uncommon(d,0xd9,m,va);
     if (m==0xf1 || m==0xf9 || m==0xf0 || m==0xfa || m>=0xfc || m==0xf3) {
         // Host transcendental functions use double precision on arm64.
         unsigned top=(s->fsw>>11)&7, next=(top+1)&7;
@@ -3070,6 +3505,7 @@ static X86Step x87_special(Decode *d,unsigned m,Operand rm,bool small,uint64_t v
         if (!extended_to_double(&a,s->st[top])) STOP;
         double value;
         memcpy(&value,&a,8);
+        bool was_nan=isnan(value);
         if (m==0xfc) {
             switch ((s->fcw>>10)&3) {
             case 0: value=nearbyint(value); break;
@@ -3089,8 +3525,8 @@ static X86Step x87_special(Decode *d,unsigned m,Operand rm,bool small,uint64_t v
             double y;
             memcpy(&y,&b,8);
             if (m==0xfd) {
-                if (!(y>=-32768 && y<=32767)) STOP;
-                value=ldexp(value,(int)y);
+                if (isnan(y)) STOP;
+                value=ldexp(value,y>32767 ? 32767 : y<-32768 ? -32768 : (int)y);
             } else if (m==0xf3) value=atan2(y,value);
             else value=y*(m==0xf1 ? log2(value) : log1p(value)*0x1.71547652b82fep0);
         }
@@ -3098,6 +3534,10 @@ static X86Step x87_special(Decode *d,unsigned m,Operand rm,bool small,uint64_t v
             s->ftw &= ~(1u<<top);
             top=next;
             s->fsw=(s->fsw & ~0x3800)|(top<<11);
+        }
+        if (isnan(value) && !was_nan) { // an invalid operation answers with the negative NaN
+            value=-fabs(value);
+            s->fsw|=1;
         }
         memcpy(&a,&value,8);
         extended_from_double(s->st[top],a);
@@ -3242,19 +3682,6 @@ static X86Step x87_special(Decode *d,unsigned m,Operand rm,bool small,uint64_t v
         return OK;
     }
     if (!s->fpu_initialized || !rm.memory || (s->cr0 & 12)) STOP;
-    if (!small && (field == 4 || field == 6)) {
-        // Protected mode x87 environment, with an empty register stack.
-        uint16_t env[14] = {s->fcw,65535,s->fsw,65535,65535,65535};
-        a = va;
-        TRY(vector_memory(d,a,env,sizeof(env),field==6));
-        if (field==6) s->fcw |= 63;
-        else {
-            if (env[4]!=65535) STOP;
-            s->fcw=env[0];
-            s->fsw=env[2];
-        }
-        return OK;
-    }
     a = s->fcw;
     if (field == 7) return data(d, va, 2, &a, true);
     if (field != 5) STOP;
@@ -3281,6 +3708,7 @@ static X86Step x87_operand(Decode *d,unsigned op,unsigned m,Operand rm,uint64_t 
         return OK;
     }
     if (!s->fpu_initialized) STOP;
+    if (x87_uncommon_opcode(op,m)) return x87_uncommon(d,op,m,va);
     unsigned top = (s->fsw>>11)&7, field = (m>>3)&7;
     if (op == 0xdf && m == 0xe0) {
         uint64_t *ax = &s->frame.gpr[AX];
@@ -3325,7 +3753,7 @@ static X86Step x87_operand(Decode *d,unsigned op,unsigned m,Operand rm,uint64_t 
     }
     if ((op==0xda || op==0xde) && rm.memory &&
         (field==0 || field==1 || field>=4)) {
-        if (!(s->ftw&(1u<<top)) || (s->fcw&0xf00)!=0x300) STOP;
+        if (!(s->ftw&(1u<<top))) STOP;
         uint64_t v;
         TRY(data(d,va,op==0xda ? 4 : 2,&v,false));
         double f=op==0xda ? (int32_t)v : (int16_t)v;
@@ -3335,14 +3763,14 @@ static X86Step x87_operand(Decode *d,unsigned op,unsigned m,Operand rm,uint64_t 
         bool reverse=field==5 || field==7;
         uint8_t *x=reverse ? other : s->st[top], *y=reverse ? s->st[top] : other;
         if (field==1 || field>=6) {
-            if (!extended_product(x,y,field>=6)) STOP;
-        } else if (!extended_sum(x,y,field!=0)) STOP;
+            if (!x87_arith(s,x,y,field>=6 ? '/' : '*')) STOP;
+        } else if (!x87_arith(s,x,y,field!=0 ? '-' : '+')) STOP;
         if (reverse) memcpy(s->st[top],other,10);
         return OK;
     }
     if ((op==0xd8 || op==0xdc || (op==0xde && !rm.memory)) &&
         (field==0 || field==4 || field==5 || (!rm.memory && op!=0xde && (field==1 || field>=6)))) {
-        if (!(s->ftw&(1u<<top)) || (s->fcw&0xf00)!=0x300) STOP;
+        if (!(s->ftw&(1u<<top))) STOP;
         unsigned idx=(top+(m&7))&7;
         bool dest_i=!rm.memory && op!=0xd8;
         uint8_t *dst=s->st[dest_i ? idx : top], other[10];
@@ -3359,8 +3787,8 @@ static X86Step x87_operand(Decode *d,unsigned op,unsigned m,Operand rm,uint64_t 
         bool reverse=field>=4 && ((field&1)^dest_i);
         uint8_t *x=reverse ? other : dst, *y=reverse ? dst : other;
         if (field==1 || field>=6) {
-            if (!extended_product(x,y,field>=6)) STOP;
-        } else if (!extended_sum(x,y,field!=0)) STOP;
+            if (!x87_arith(s,x,y,field>=6 ? '/' : '*')) STOP;
+        } else if (!x87_arith(s,x,y,field!=0 ? '-' : '+')) STOP;
         if (reverse) memcpy(dst,other,10);
         if (op==0xde) {
             s->ftw &= ~(1u<<top);
@@ -3370,7 +3798,7 @@ static X86Step x87_operand(Decode *d,unsigned op,unsigned m,Operand rm,uint64_t 
     }
     if ((op==0xde && !rm.memory && (field==1 || field==6 || field==7)) ||
         ((op==0xd8 || op==0xdc) && rm.memory && (field==1 || field==6 || field==7))) {
-        if (!(s->ftw & (1u<<top)) || (s->fcw&0xf00)!=0x300) STOP;
+        if (!(s->ftw & (1u<<top))) STOP;
         if (rm.memory) {
             float f;
             double v;
@@ -3384,17 +3812,17 @@ static X86Step x87_operand(Decode *d,unsigned op,unsigned m,Operand rm,uint64_t 
             uint8_t other[10];
             extended_from_double(other,bits);
             if (field==7) {
-                if (!extended_product(other,s->st[top],true)) STOP;
+                if (!x87_arith(s,other,s->st[top],'/')) STOP;
                 memcpy(s->st[top],other,10);
-            } else if (!extended_product(s->st[top],other,field==6)) STOP;
+            } else if (!x87_arith(s,s->st[top],other,field==6 ? '/' : '*')) STOP;
             return OK;
         }
         unsigned target = (top+(m&7))&7;
         if (!(s->ftw & (1u<<target))) STOP;
         if (field==6) {
-            if (!extended_product(s->st[top],s->st[target],true)) STOP;
+            if (!x87_arith(s,s->st[top],s->st[target],'/')) STOP;
             memmove(s->st[target],s->st[top],10);
-        } else if (!extended_product(s->st[target],s->st[top],field==7)) STOP;
+        } else if (!x87_arith(s,s->st[target],s->st[top],field==7 ? '/' : '*')) STOP;
         s->ftw &= ~(1u<<top);
         s->fsw = (s->fsw & ~0x3800) | (((top+1)&7)<<11);
         return OK;
@@ -3585,7 +4013,8 @@ static X86Step fx_memory(Decode *d, uint64_t va, unsigned field)
         a = s->mxcsr;
         return data(d,va,4,&a,true);
     }
-    if (field <= 1 && s->code64) {
+    if (field <= 1 && !s->real_mode) {
+        size_t xmm = s->code64 ? 256 : 128; // XMM8-15 exist in 64-bit code only
         uint8_t image[512] = {0};
         uint32_t mask = 0xffff;
         a=va;
@@ -3601,7 +4030,7 @@ static X86Step fx_memory(Decode *d, uint64_t va, unsigned field)
             s->ftw = image[4];
             for (unsigned i=0;i<8;i++)
                 memcpy(s->st[((s->fsw>>11)+i)&7],image+32+16*i,10);
-            memcpy(s->xmm, image+160, sizeof(s->xmm));
+            memcpy(s->xmm, image+160, xmm);
             s->fpu_initialized = true;
             return OK;
         }
@@ -3613,8 +4042,8 @@ static X86Step fx_memory(Decode *d, uint64_t va, unsigned field)
             memcpy(image+32+16*i,s->st[((s->fsw>>11)+i)&7],10);
         memcpy(image+24, &s->mxcsr, 4);
         memcpy(image+28, &mask, 4);
-        memcpy(image+160, s->xmm, sizeof(s->xmm));
-        return vector_memory(d,a,image,416,true);
+        memcpy(image+160, s->xmm, xmm);
+        return vector_memory(d,a,image,160+(unsigned)xmm,true);
     }
     STOP;
 }
@@ -3815,6 +4244,198 @@ bool x86_block_port(X86System *s,X86Memory *mem,unsigned spec)
     return !port_transfer(&d,port,spec&7,spec&8).status;
 }
 
+static X86Step push_sized(Decode *d, uint64_t v, unsigned n)
+{
+    uint64_t *sp = &d->cpu->frame.gpr[SP], next = narrow(d, *sp - n);
+    TRY(data(d, next, n, &v, true));
+    *sp = next;
+    return OK;
+}
+
+static X86Step pop_sized(Decode *d, uint64_t *v, unsigned n)
+{
+    uint64_t *sp = &d->cpu->frame.gpr[SP];
+    TRY(data(d, narrow(d, *sp), n, v, false));
+    *sp = narrow(d, *sp + n);
+    return OK;
+}
+
+// One-byte instructions compilers rarely emit but old and hand-written code
+// uses. A store or load that faults leaves every register unchanged: the
+// caller restarts from its own copy of the CPU.
+static bool uncommon_opcode(const X86System *s, unsigned op)
+{
+    if (s->real_mode) return false;
+    switch (op) {
+    case 0x9e: case 0x9f: case 0xf5: case 0xf8: case 0xf9: case 0xac: case 0xad:
+    case 0xd7: case 0xc8: case 0xe0: case 0xe1: case 0xe2: case 0xe3:
+        return true;
+    case 0x60: case 0x61: case 0x06: case 0x0e: case 0x16: case 0x1e: case 0x07: case 0x17: case 0x1f:
+    case 0x27: case 0x2f: case 0x37: case 0x3f: case 0xd4: case 0xd5:
+        return !s->code64;
+    }
+    return false;
+}
+
+static X86Step uncommon(Decode *d, unsigned op, unsigned size, bool repeat)
+{
+    X86System *s = d->cpu;
+    uint64_t *g = s->frame.gpr, *flags = &s->frame.rflags, a, b;
+    switch (op) {
+    case 0xf5: *flags ^= CF; return OK;                // CMC
+    case 0xf8: *flags &= ~(uint64_t)CF; return OK;     // CLC
+    case 0xf9: *flags |= CF; return OK;                // STC
+    case 0x9e: *flags = (*flags & ~UINT64_C(0xd5)) | ((g[AX] >> 8) & 0xd5) | 2; return OK; // SAHF
+    case 0x9f: g[AX] = (g[AX] & ~UINT64_C(0xff00)) | ((*flags & 0xd5) | 2) << 8; return OK; // LAHF
+    case 0xac: case 0xad: // LODS
+        if (d->addr32) STOP;
+        if (repeat && !narrow(d, g[CX])) return OK;
+        if (op == 0xac) size = 1;
+        TRY(data(d, narrow(d, g[SI]) + (d->gs ? s->gs_base : 0), size, &a, false));
+        TRY(access_op(d, (Operand){0}, size, &a, true));
+        g[SI] = narrow(d, *flags & DF ? g[SI] - size : g[SI] + size);
+        if (repeat && (g[CX] = narrow(d, g[CX] - 1))) d->pc = s->frame.rip;
+        return OK;
+    case 0xd7: // XLATB
+        if (d->addr32) STOP;
+        TRY(data(d, narrow(d, g[BX] + (uint8_t)g[AX]) + (d->gs ? s->gs_base : 0), 1, &a, false));
+        g[AX] = (g[AX] & ~UINT64_C(255)) | a;
+        return OK;
+    case 0xc8: { // ENTER
+        uint64_t locals, level;
+        TRY(fetch(d, 2, &locals));
+        TRY(fetch(d, 1, &level));
+        if (size == 2) STOP;
+        level &= 31;
+        unsigned n = s->code64 ? 8 : 4;
+        TRY(push_sized(d, g[BP], n));
+        uint64_t frame = g[SP], base = g[BP];
+        for (unsigned i = 1; i < level; i++) {
+            base = narrow(d, base - n);
+            TRY(data(d, base, n, &a, false));
+            TRY(push_sized(d, a, n));
+        }
+        if (level) TRY(push_sized(d, frame, n));
+        g[BP] = frame;
+        g[SP] = narrow(d, g[SP] - locals);
+        return OK;
+    }
+    case 0xe0: case 0xe1: case 0xe2: case 0xe3: { // LOOPNE, LOOPE, LOOP, JCXZ
+        if (size == 2) STOP;
+        TRY(fetch(d, 1, &a));
+        bool wide = s->code64 && !d->addr32;
+        uint64_t count = wide ? g[CX] : (uint32_t)g[CX];
+        bool take;
+        if (op == 0xe3) take = !count;
+        else {
+            count = wide ? count - 1 : (uint32_t)(count - 1);
+            g[CX] = count;
+            take = count && (op == 0xe2 || !!(*flags & ZF) == (op == 0xe1));
+        }
+        return take ? branch(d, d->pc + (int8_t)a, false) : OK;
+    }
+    case 0x60: { // PUSHA
+        uint64_t old = g[SP];
+        for (unsigned i = 0; i < 8; i++) TRY(push_sized(d, i == SP ? old : g[i], size));
+        return OK;
+    }
+    case 0x61: // POPA leaves the stack pointer to its own arithmetic
+        for (unsigned i = 8; i-- > 0;) {
+            TRY(pop_sized(d, &a, size));
+            if (i != SP) TRY(access_op(d, (Operand){ .reg = i }, size == 2 ? 2 : 4, &a, true));
+        }
+        return OK;
+    case 0x06: case 0x0e: case 0x16: case 0x1e: return push_sized(d, s->segment[op >> 3], size);
+    case 0x07: case 0x17: case 0x1f:
+        TRY(pop_sized(d, &a, size));
+        return segment(d, op >> 3, (uint16_t)a);
+    case 0x27: case 0x2f: { // DAA, DAS
+        uint8_t al = (uint8_t)g[AX], old = al;
+        bool cf = *flags & CF, sub = op == 0x2f, low = (al & 15) > 9 || (*flags & AF), high = old > 0x99 || cf;
+        if (low) { cf = cf || (sub ? al < 6 : al > 0xf9); al = sub ? al - 6 : al + 6; }
+        if (high) { al = sub ? al - 0x60 : al + 0x60; cf = true; }
+        *flags = arithmetic_flags(*flags, al, 0, al, 1, false);
+        *flags = (*flags & ~(uint64_t)(CF | AF)) | (cf ? CF : 0) | (low ? AF : 0);
+        g[AX] = (g[AX] & ~UINT64_C(255)) | al;
+        return OK;
+    }
+    case 0x37: case 0x3f: { // AAA, AAS
+        bool adjust = (g[AX] & 15) > 9 || (*flags & AF);
+        uint16_t ax = (uint16_t)g[AX];
+        if (adjust) ax = op == 0x37 ? ax + 0x106 : ax - 0x106;
+        *flags = (*flags & ~(uint64_t)(CF | AF)) | (adjust ? CF | AF : 0);
+        g[AX] = (g[AX] & ~UINT64_C(65535)) | (ax & 0xff0f);
+        return OK;
+    }
+    default: { // AAM, AAD
+        TRY(fetch(d, 1, &b));
+        uint8_t al = (uint8_t)g[AX], ah = (uint8_t)(g[AX] >> 8);
+        if (op == 0xd4) {
+            if (!b) DIVIDE_ERROR;
+            ah = al / (uint8_t)b;
+            al = al % (uint8_t)b;
+        } else { al = (uint8_t)(al + ah * b); ah = 0; }
+        *flags = arithmetic_flags(*flags, al, 0, al, 1, false);
+        g[AX] = (g[AX] & ~UINT64_C(65535)) | (uint64_t)ah << 8 | al;
+        return OK;
+    }
+    }
+}
+
+// NOT and NEG with a LOCK prefix.
+static X86Step locked_unary(Decode *d, Operand rm, unsigned size, bool negate)
+{
+    X86System *s = d->cpu;
+    uint64_t a, value, mask = width_mask(size);
+    if (!s->smp) {
+        TRY(access_op(d, rm, size, &a, false));
+        value = (negate ? 0 - a : ~a) & mask;
+        TRY(access_op(d, rm, size, &value, true));
+    } else {
+        X86Operand m;
+        TRY(smp_resolve_ram_write(d, address(d, rm) + (d->gs ? s->gs_base : 0), size, &m));
+        if (m.first_bytes == size && !(m.physical[0] & (size - 1))) {
+            uint8_t *ram = d->mem->ram + m.physical[0];
+            a = smp_load_size(ram, size);
+            do value = (negate ? 0 - a : ~a) & mask; while (!smp_cas_size(ram, size, &a, value));
+            snoop(s, m.physical[0], size);
+            x86_smp_notify_write_pfn(s->smp, s->apic_id, m.physical[0] >> 12);
+        } else {
+            os_unfair_lock_lock(&s->smp->platform_lock);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            X86Step r = access_op(d, rm, size, &a, false);
+            if (!r.status) {
+                value = (negate ? 0 - a : ~a) & mask;
+                r = access_op(d, rm, size, &value, true);
+            }
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            os_unfair_lock_unlock(&s->smp->platform_lock);
+            if (r.status) return r;
+        }
+    }
+    if (negate) s->frame.rflags = arithmetic_flags(s->frame.rflags, 0, a, 0 - a, size, true);
+    return OK;
+}
+
+// RCL and RCR: a rotation of size*8+1 bits, the carry on top.
+static X86Step rotate_carry(Decode *d, Operand rm, unsigned size, unsigned count, bool right)
+{
+    uint64_t *flags = &d->cpu->frame.rflags, a;
+    unsigned width = size * 8;
+    TRY(access_op(d, rm, size, &a, false));
+    if (size < 4) count %= width + 1;
+    if (!count) return size == 4 && !rm.memory ? access_op(d, rm, 4, &a, true) : OK;
+    __uint128_t v = a | (__uint128_t)(*flags & CF) << width, mask = ((__uint128_t)1 << (width + 1)) - 1;
+    unsigned left = right ? width + 1 - count : count;
+    v = ((v << left) | (v >> (width + 1 - left))) & mask;
+    uint64_t result = (uint64_t)v & width_mask(size);
+    bool carry = (v >> width) & 1, top = result >> (width - 1);
+    TRY(access_op(d, rm, size, &result, true));
+    bool over = right ? top ^ ((result >> (width - 2)) & 1) : top ^ carry;
+    *flags = (*flags & ~(uint64_t)(CF | OF)) | (carry ? CF : 0) | (over ? OF : 0);
+    return OK;
+}
+
 static X86Step execute(Decode *d)
 {
     X86System *s = d->cpu;
@@ -3846,7 +4467,7 @@ static X86Step execute(Decode *d)
     bool compare_string = (op & 0xf6) == 0xa6;
     if (f2 && op != 0x0f && !compare_string) STOP;
     if (repeat && op == 0x90 && !lock && !d->rex) return OK; // PAUSE
-    if (repeat && !compare_string && op != 0xc3 && op != 0x0f && op != 0xaa && op != 0xab && op != 0xa4 && op != 0xa5) STOP;
+    if (repeat && !compare_string && op != 0xc3 && op != 0x0f && op != 0xaa && op != 0xab && op != 0xa4 && op != 0xa5 && op != 0xac && op != 0xad) STOP;
     unsigned size = d->rex & 8 ? 8 : s->real_mode ? (small ? 4 : 2) : (small ? 2 : 4);
     unsigned imm = size == 8 ? 4 : size;
     unsigned index = (op & 7) + ((d->rex & 1) << 3);
@@ -3871,6 +4492,7 @@ static X86Step execute(Decode *d)
         op |= 0x100;
         if (op == 0x13a) {
             TRY(fetch(d,1,&m));
+            if (m==0x0f && !small && !lock && !repeat && !f2) return mmx_ssse3(d,true,0);
             if (!small || lock || repeat || f2) STOP;
             if (m>=8 && m<=11) return vector_round(d,m);
             if (m!=0x0f) return vector_sse4(d,true,(unsigned)m);
@@ -3889,15 +4511,19 @@ static X86Step execute(Decode *d)
             if (op == 0x1f0) return vector_memory(d,va,s->xmm[r],16,false);
             return vector_memory(d,va,&s->frame.gpr[r],d->rex&8 ? 8 : 4,true);
         }
-        if (!small && !repeat && !f2 && mmx_opcode(op)) {
+        if (!small && !repeat && !f2 && op != 0x1f7 && mmx_opcode(op)) {
             if (lock) STOP;
             return mmx_op(d,op);
         }
         if (op == 0x138) {
             TRY(fetch(d,1,&m));
-            if (!small || lock || repeat || f2) STOP; // no MMX forms
+            if (!small && !lock && !repeat && !f2 && ssse3_opcode((unsigned)m)) return mmx_ssse3(d,false,(unsigned)m);
+            if (!small || lock || repeat || f2) STOP;
             return vector_sse4(d,false,(unsigned)m);
         }
+        if (!lock && ((op == 0x1f7 && !repeat && !f2) || (op == 0x1d6 && !small && repeat != f2) ||
+                      ((op == 0x12a || op == 0x12c || op == 0x12d) && small && !repeat && !f2)))
+            return mmx_exchange(d, (unsigned)op, small, f2);
         switch (op) {
         case 0x12e: case 0x12f:
             if (lock || f2 || repeat) STOP;
@@ -3930,7 +4556,9 @@ static X86Step execute(Decode *d)
             if (lock) STOP;
             return vector_op(d, op, small, repeat, f2);
         }
-        if (repeat || f2) STOP;
+        // TZCNT and LZCNT are BSF and BSR here: a processor without them
+        // ignores the prefix, and compilers rely on that.
+        if ((repeat && op != 0x1bc && op != 0x1bd) || f2) STOP;
     }
     if (user_mode(s)) {
         if (op == 0x101 && !lock && !small) {
@@ -3950,7 +4578,10 @@ static X86Step execute(Decode *d)
             op == 0xf4 || op == 0xfa || op == 0xfb ||
             op == 0xcb || op == 0xcf || op == 0x100 || op == 0x101 ||
             op == 0x106 || op == 0x107 || op == 0x109 || op == 0x120 ||
-            op == 0x122 || op == 0x130 || op == 0x132) STOP;
+            op == 0x122 || op == 0x130 || op == 0x132) {
+            d->fault = FAULT_PROTECTION;
+            STOP;
+        }
     }
     if (op >= 0x1c8 && op <= 0x1cf) {
         if (lock || size == 2) STOP;
@@ -3958,10 +4589,14 @@ static X86Step execute(Decode *d)
         g[index] = size == 8 ? __builtin_bswap64(g[index]) : __builtin_bswap32(g[index]);
         return OK;
     }
-    bool lock_alu = (op < 0x38 && (op & 7) < 2) ||
+    if (uncommon_opcode(s, op)) {
+        if (lock) STOP;
+        return uncommon(d, op, size, repeat);
+    }
+    bool lock_alu = (op < 0x38 && (op & 7) < 2) || op == 0xf6 || op == 0xf7 ||
                     op == 0x80 || op == 0x81 || op == 0x83 || op == 0xfe || op == 0xff;
     if (lock && !lock_alu && op != 0x1c7 && op != 0x86 && op != 0x87 && (op & ~1u) != 0x1c0 && (op & ~1u) != 0x1b0 &&
-        op != 0x1ab && op != 0x1b3 && op != 0x1ba) STOP;
+        op != 0x1ab && op != 0x1b3 && op != 0x1bb && op != 0x1ba) STOP;
     if ((op >= 0x70 && op < 0x80) || (op >= 0x180 && op < 0x190) ||
         op == 0xe8 || op == 0xe9 || op == 0xeb) {
         if (small) STOP;
@@ -3983,7 +4618,11 @@ static X86Step execute(Decode *d)
         return OK;
     }
     if (op >= 0x50 && op < 0x60) {
-        if (small) STOP;
+        if (small) {
+            if (op < 0x58) return push_sized(d, g[index], 2);
+            TRY(pop_sized(d, &a, 2));
+            return access_op(d, (Operand){ .reg = index }, 2, &a, true);
+        }
         if (op < 0x58) return push(d, g[index]);
         TRY(pop(d, &a));
         g[index] = a;
@@ -4114,9 +4753,13 @@ static X86Step execute(Decode *d)
     case 0xfa: *flags &= ~UINT64_C(512); return OK;
     case 0xfc: *flags &= ~(uint64_t)DF; return OK;
     case 0x68: case 0x6a:
-        if (small) STOP;
+        if (small) {
+            TRY(fetch(d, op == 0x68 ? 2 : 1, &a));
+            return push_sized(d, op == 0x68 ? a : (uint64_t)(int8_t)a, 2);
+        }
         TRY(fetch(d, op == 0x68 ? 4 : 1, &a));
         return push(d, op == 0x68 ? (int32_t)a : (int8_t)a);
+    case 0xcc: return interrupt(d, 3, NULL, SOFTWARE);
     case 0xcd:
         TRY(fetch(d, 1, &a));
         return interrupt(d, a, NULL, SOFTWARE);
@@ -4186,8 +4829,11 @@ static X86Step execute(Decode *d)
     TRY(fetch(d, 1, &m));
     unsigned field = (m >> 3) & 7;
     Operand rm, reg = { .reg = field + ((d->rex & 4) << 1) };
+    // POP forms its address with the incremented stack pointer. A fault
+    // leaves the old one: the caller restarts from its copy.
+    if (op == 0x8f) g[SP] = narrow(d, g[SP] + (small ? 2 : s->code64 ? 8 : 4));
     TRY(modrm(d, m, &rm));
-    if (lock && (!rm.memory || (op == 0xff && field > 1) ||
+    if (lock && (!rm.memory || (op == 0xff && field > 1) || ((op == 0xf6 || op == 0xf7) && field != 2 && field != 3) ||
                  ((op == 0x80 || op == 0x81 || op == 0x83) && field == 7)))
         STOP;
     if (op < 0x40 && (op & 7) < 4) {
@@ -4205,9 +4851,9 @@ static X86Step execute(Decode *d)
         return access_op(d, rm, 1, &a, true);
     }
     switch (op) {
-    case 0x1a3: case 0x1ab: case 0x1b3: case 0x1ba: {
+    case 0x1a3: case 0x1ab: case 0x1b3: case 0x1bb: case 0x1ba: { // BT, BTS, BTR, BTC
         unsigned kind = op == 0x1ba ? field : (op >> 3) & 7;
-        if (kind < 4 || kind > 6 || (lock && (!rm.memory || kind == 4))) STOP;
+        if (kind < 4 || (lock && (!rm.memory || kind == 4))) STOP;
         if (op == 0x1ba) {
             TRY(fetch(d, 1, &b));
         } else {
@@ -4226,7 +4872,7 @@ static X86Step execute(Decode *d)
                 uint8_t *ram = d->mem->ram + mo.physical[0];
                 a = smp_load_size(ram, size);
                 for (;;) {
-                    uint64_t nv = kind == 5 ? (a | mask) : (a & ~mask);
+                    uint64_t nv = kind == 5 ? a | mask : kind == 6 ? a & ~mask : a ^ mask;
                     if (smp_cas_size(ram, size, &a, nv)) break;
                 }
                 snoop(s, mo.physical[0], size);
@@ -4235,7 +4881,7 @@ static X86Step execute(Decode *d)
                 os_unfair_lock_lock(&s->smp->platform_lock);
                 __atomic_thread_fence(__ATOMIC_SEQ_CST);
                 { X86Step rd_ = access_op(d, rm, size, &a, false); if (rd_.status) { os_unfair_lock_unlock(&s->smp->platform_lock); return rd_; } }
-                uint64_t nv = kind == 5 ? (a | mask) : (a & ~mask);
+                uint64_t nv = kind == 5 ? a | mask : kind == 6 ? a & ~mask : a ^ mask;
                 X86Step wr = access_op(d, rm, size, &nv, true);
                 __atomic_thread_fence(__ATOMIC_SEQ_CST);
                 os_unfair_lock_unlock(&s->smp->platform_lock);
@@ -4247,7 +4893,7 @@ static X86Step execute(Decode *d)
         TRY(access_op(d, rm, size, &a, false));
         *flags = (*flags & ~(uint64_t)CF) | (a & mask ? CF : 0);
         if (kind == 4) return OK;
-        a = kind == 5 ? a | mask : a & ~mask;
+        a = kind == 5 ? a | mask : kind == 6 ? a & ~mask : a ^ mask;
         return access_op(d, rm, size, &a, true);
     }
     case 0x1c7: {
@@ -4312,9 +4958,8 @@ static X86Step execute(Decode *d)
     }
     case 0x1c0: case 0x1b0: case 0x1c1: case 0x1b1: {
         if (!(op&1)) size = 1;
-        if (!rm.memory) STOP;
         TRY(access_op(d, reg, size, &b, false));
-        if (s->smp) {
+        if (s->smp && rm.memory) {
             uint64_t va = address(d, rm) + (d->gs ? s->gs_base : 0);
             X86Operand mo;
             TRY(smp_resolve_ram_write(d, va, size, &mo));
@@ -4458,18 +5103,11 @@ static X86Step execute(Decode *d)
         if (!rm.memory) STOP;
         a = address(d, rm);
         return access_op(d, reg, size, &a, true);
-    case 0x8f: {
-        // POP r/m. A memory operand addressed through a SIB byte may use the
-        // stack pointer, which the instruction increments before forming
-        // the address; leave that form to the reference path.
-        if (small || field || (rm.memory && (m & 7) == 4)) STOP;
-        unsigned n = s->code64 ? 8 : 4;
-        uint64_t sp = g[SP];
-        TRY(data(d, narrow(d, sp), n, &a, false));
-        g[SP] = narrow(d, sp + n);
-        X86Step r = access_op(d, rm, n, &a, true);
-        if (r.status) g[SP] = sp;
-        return r;
+    case 0x8f: { // POP r/m: the stack pointer has already moved, see above
+        if (field) STOP;
+        unsigned n = small ? 2 : s->code64 ? 8 : 4;
+        TRY(data(d, narrow(d, g[SP] - n), n, &a, false));
+        return access_op(d, rm, n, &a, true);
     }
     case 0x88: case 0x89: case 0x8a: case 0x8b:
         if (!(op & 1)) size = 1;
@@ -4522,7 +5160,7 @@ static X86Step execute(Decode *d)
             TRY(access_op(d,rm,size,&a,false));
             uint32_t value = size==1 ? (uint16_t)g[AX] :
                              ((uint32_t)g[DX]<<16) | (uint16_t)g[AX];
-            if (!a || value/a > width_mask(size)) STOP;
+            if (!a || value/a > width_mask(size)) DIVIDE_ERROR;
             uint64_t q=value/a, r=value%a;
             if (size==1) q |= r<<8;
             else TRY(access_op(d,(Operand){.reg=DX},2,&r,true));
@@ -4552,9 +5190,9 @@ static X86Step execute(Decode *d)
             __uint128_t bits = ((__uint128_t)g[DX] << (size * 8)) |
                                (g[AX] & width_mask(size));
             __int128 dividend = size == 4 ? (int64_t)bits : (__int128)bits;
-            if (!divisor || (divisor == -1 && bits == ((__uint128_t)1 << 127))) STOP;
+            if (!divisor || (divisor == -1 && bits == ((__uint128_t)1 << 127))) DIVIDE_ERROR;
             __int128 quotient = dividend / divisor;
-            if (quotient != (size == 4 ? (int32_t)quotient : (int64_t)quotient)) STOP;
+            if (quotient != (size == 4 ? (int32_t)quotient : (int64_t)quotient)) DIVIDE_ERROR;
             g[AX] = (uint64_t)quotient & width_mask(size);
             g[DX] = (uint64_t)(dividend % divisor) & width_mask(size);
             return OK;
@@ -4562,13 +5200,14 @@ static X86Step execute(Decode *d)
         if (field == 6 && size >= 4) {
             TRY(access_op(d, rm, size, &a, false));
             uint64_t hi = g[DX] & width_mask(size);
-            if (hi >= a) STOP; // #DE including zero divisor
+            if (hi >= a) DIVIDE_ERROR; // zero divisor included
             __uint128_t dividend = ((__uint128_t)hi << (size * 8)) |
                                    (g[AX] & width_mask(size));
             g[AX] = dividend / a;
             g[DX] = dividend % a;
             return OK;
         }
+        if (lock) return locked_unary(d, rm, size, field == 3);
         if (field == 3) {
             TRY(access_op(d, rm, size, &a, false));
             b = -a;
@@ -4596,6 +5235,10 @@ static X86Step execute(Decode *d)
             *flags = (*flags & ~(uint64_t)CF) | a;
             return OK;
         }
+        if (small && field == 6) {
+            TRY(access_op(d, rm, 2, &a, false));
+            return push_sized(d, a, 2);
+        }
         if (small || (field != 2 && field != 4 && field != 6)) STOP;
         TRY(access_op(d, rm, s->code64 ? 8 : 4, &a, false));
         if (field == 6) return push(d, a);
@@ -4605,7 +5248,7 @@ static X86Step execute(Decode *d)
         if (!(op & 1)) TRY(fetch(d, 1, &b));
         b &= size == 8 ? 63 : 31;
         TRY(access_op(d, rm, size, &a, false));
-        if (!b) return OK;
+        if (!b) return size == 4 && !rm.memory ? access_op(d, rm, 4, &a, true) : OK;
         unsigned rest = (size*8-b) & (size == 8 ? 63 : 31);
         uint64_t src = g[reg.reg] & width_mask(size);
         uint64_t value, carry_bits = a;
@@ -4626,15 +5269,28 @@ static X86Step execute(Decode *d)
     }
     case 0xd0: case 0xd2: case 0xd3: case 0xc0: case 0xc1: case 0xd1: {
         if (!(op & 1)) size = 1;
-        if (field > 1 && field != 4 && field != 5 && field != 7) STOP;
+        if (field == 6) STOP;
         b = (op & ~1u) == 0xd2 ? g[CX] : 1;
         if (op == 0xc0 || op == 0xc1) TRY(fetch(d, 1, &b));
         b &= size == 8 ? 63 : 31;
-        if (b >= size * 8) STOP;
+        if (field == 2 || field == 3) return rotate_carry(d, rm, size, b, field == 3);
         TRY(access_op(d, rm, size, &a, false));
-        if (!b) return OK;
+        if (!b) return size == 4 && !rm.memory ? access_op(d, rm, 4, &a, true) : OK;
+        if (b >= size * 8 && field >= 4) { // 8 and 16 bits: shifted out
+            bool sign = field == 7 && a >> (size * 8 - 1);
+            bool last = field == 7 ? sign : b == size * 8 && (field == 4 ? a & 1 : a >> (size * 8 - 1));
+            uint64_t gone = sign ? width_mask(size) : 0;
+            TRY(access_op(d, rm, size, &gone, true));
+            *flags = arithmetic_flags(*flags, gone, 0, gone, size, false) | (last ? CF : 0);
+            return OK;
+        }
         if (field <= 1) {
             unsigned width = size * 8;
+            if (!(b %= width)) { // whole turns: the value stays
+                bool carry = field == 0 ? a & 1 : a >> (width - 1);
+                *flags = (*flags & ~(uint64_t)(CF | OF)) | (carry ? CF : 0);
+                return OK;
+            }
             unsigned count = field == 0 ? b : width - b;
             uint64_t result = ((a << count) | (a >> (width - count))) & width_mask(size);
             bool carry = field == 0 ? result & 1 : result >> (width - 1);
@@ -4690,8 +5346,10 @@ static X86Step interrupt(Decode *d, unsigned vector, const X86Step *pf, enum Ent
     s->frame.rflags &= ~UINT64_C(0x34100);
     if (!(lo & (1ull << 40))) s->frame.rflags &= ~UINT64_C(512);
     if (pf) {
-        s->cr2 = pf->address;
-        ++s->page_faults;
+        if (vector == 14) {
+            s->cr2 = pf->address;
+            ++s->page_faults;
+        }
     } else if (entry == EXTERNAL) {
         if (s->smp) {
             if (vector != 2) {
@@ -4867,6 +5525,22 @@ int x86_block_events(X86System *s,X86Memory *mem)
     return vec != 0;
 }
 
+// The first few, for the log: an instruction missing here looks the same to
+// the program as one its CPU never had.
+static void report_refusal(X86Memory *mem, const X86System *s, unsigned vector)
+{
+    static unsigned reported;
+    if (__atomic_fetch_add(&reported, 1u, __ATOMIC_RELAXED) >= 16) return;
+    char bytes[15*3+1] = "";
+    for (unsigned i = 0; i < 15; i++) {
+        uint8_t byte;
+        if (!x86_peek(mem, s->frame.rip + i, &byte, 1, true)) break;
+        snprintf(bytes + 3*i, 4, " %02x", byte);
+    }
+    fprintf(stderr, "program exception %u rip=%#llx c64=%u bytes%s\n", vector,
+            (unsigned long long)s->frame.rip, s->code64, bytes);
+}
+
 X86Step x86_system_step(X86Memory *mem, X86System *cpu)
 {
     if (!cpu || !mem || !mem->ram || !mem->size || (mem->size & 4095))
@@ -4890,7 +5564,7 @@ X86Step x86_system_step(X86Memory *mem, X86System *cpu)
                 return OK;
             }
             cpu->frame=old;
-            if (r.status!=STEP_REDISPATCH && r.status!=STEP_PAGE_FAULT) return r;
+            if (r.status!=STEP_REDISPATCH && r.status!=STEP_PAGE_FAULT && !user_mode(cpu)) return r;
         }
     }
     X86System next = *cpu;
@@ -4909,7 +5583,8 @@ X86Step x86_system_step(X86Memory *mem, X86System *cpu)
     } else {
         next.shadow = false;
         X86Step step = execute(&d);
-        if (step.status == STEP_PAGE_FAULT && (cpu->code64 || user_mode(cpu)) && cpu->idt_limit >= 239) {
+        bool refused = user_mode(cpu) && (step.status == STEP_UNSUPPORTED || step.status == STEP_NONCANONICAL);
+        if ((refused || (step.status == STEP_PAGE_FAULT && (cpu->code64 || user_mode(cpu)))) && cpu->idt_limit >= 239) {
             // Restore restartable state while keeping this tick's timer event.
             uint64_t deadline = next.deadline;
             uint8_t pending = next.pending;
@@ -4923,7 +5598,16 @@ X86Step x86_system_step(X86Memory *mem, X86System *cpu)
             next.hpet_status = status;
             memcpy(next.hpet_fired, fired, sizeof(fired));
             d.pc = next.frame.rip;
-            TRY(interrupt(&d, 14, &step, EXCEPTION));
+            if (refused) {
+                // A program's own mistake (or an instruction this CPU does
+                // not have) ends that program, not the machine.
+                X86Step original = step;
+                bool protection = step.status == STEP_NONCANONICAL || d.fault == FAULT_PROTECTION;
+                unsigned vector = protection ? 13 : d.fault == FAULT_DIVIDE ? 0 : 6;
+                step.error = 0;
+                report_refusal(mem, cpu, vector);
+                if (interrupt(&d, vector, protection ? &step : NULL, EXCEPTION).status) return original;
+            } else TRY(interrupt(&d, 14, &step, EXCEPTION));
         } else if (step.status) return step;
     }
     next.frame.rip = narrow(&d, d.pc);

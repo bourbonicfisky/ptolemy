@@ -149,8 +149,9 @@ int main(void) {
         dr.aa_config = 0;
         dr.aa_samples = 0;
         /* Reused VRAM (Tiger u195 T2 #326): a colour target still GPU-owned, then a tiled ZB at the same address. A read
-         * there exported the stale depth into the owned pages - "busy" - and the device stopped for good. Now the
-         * colour owner is exported, the depth dropped, and the next draw works. */
+         * there exported the depth into the owned pages - "busy" - and the device stopped for good. The depth is the
+         * later write, so it is what the read finds (the colour surface was let go when the draw bound its depth;
+         * Snow Leopard samples such depth, optics-depth-texture), and the next draw works. */
         enum {
             C3 = 0x700000,
             Z4 = 0x800000
@@ -165,7 +166,7 @@ int main(void) {
         assert(!m->materialize(x, d, C3, C3 + N * N * 4, 0));
         uint8_t g[4];
         assert(!pt_radeon_vram(d, C3 + (N / 2 * N + N / 2) * 4, g, 4, 0));
-        assert((g[0] | g[1] << 8 | g[2] << 16 | (uint32_t)g[3] << 24) == 0xff00ff00u); /* the colour owner's pixel */
+        assert(optics_depth_pack(2, 0.3f, 0, want) && !memcmp(g, want, 4));
         draw(x, d, C0, 0x900000, 0.5f, 0, 0, 1);
         assert(pixel(x, d, C0) == 0xff0000ffu);
         /* Colour first, then an explicit Z clear inside it. Depth written afterwards

@@ -54,10 +54,14 @@ it, and the R100 cards into the Radeon 9000.
 - Multisampling (FSAA in games, multisampled OpenGL contexts): 2 and 4 samples, resolved on the GPU with the gamma and
   alpha settings the driver asks for.
 - Render targets in ARGB8888, half-float ARGB16161616, 2:10:10:10 and the narrow formats (1555, 565, 4444, I8, UV88);
+  the one-, two- and four-component 16- and 32-bit forms (unsigned, half and float) that Snow Leopard's driver uses
+  for float framebuffers, `glReadPixels` of floats and copies of depth textures;
   in video memory and in guest RAM (OpenGL readback, `glReadPixels`); drawn at the guest's size or larger
   (internal resolution, [metal.md](metal.md)).
 - Depth and stencil, also read by the CPU (`glReadPixels` of depth, lens flares): a CPU read of a depth buffer
   exports the rows it reads first.
+- Depth textures (shadow maps): a 24- or 16-bit depth buffer sampled where it was drawn, with all its bits
+  (`tests/optics-depth-texture.c`). Depth drawn over VRAM that an older colour surface held replaces that surface.
 - Blending with constant colours, and the blender's discard of unchanged pixels (only while blending, as on the R300:
   Halo's shadow blur draws with it set and blending off); face culling, polygon offset, scissor.
 - Occlusion queries (Halo), fences and the command processor's scratch registers.
@@ -68,6 +72,12 @@ it, and the R100 cards into the Radeon 9000.
 |---|---|
 | The R300's 3- and 6-sample modes and its sample positions | Drawn with 4 samples; Metal's own sample positions where the R300's cannot be set exactly |
 | CPU reads of a multisampled depth buffer | Exported only for 2 samples (the tiled D24S8 layout Leopard's driver reads, as in Chess); other sample counts are not exported and the CPU sees the bytes in video memory |
+
+Cinebench 11.5's OpenGL test does not start in Snow Leopard ("Your GFX-card does not support the required features").
+Everything it tries on the card at launch succeeds; it stops at a limit Apple's X1600 driver reports,
+`GL_MAX_PROGRAM_NATIVE_TEX_INDIRECTIONS_ARB` = 4. Ptolemy does not set that number, and it has not been compared with a
+real X1600 Mac. With a larger number reported by a diagnostic library the test starts, but its picture is too dark to
+match Cinebench's reference: 32 draws were refused with "unsupported US instruction or code range". The CPU test runs.
 
 Signed texture components (`TX_FORMAT1` SIGNED bits) are read as unsigned. Tiger's OpenGL on this card offers no
 signed texture format: no extension in its list provides one (`gl-features` prints the list), so a program cannot

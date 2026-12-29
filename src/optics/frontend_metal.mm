@@ -73,9 +73,27 @@ enum { COLOUR_FP16 = 26 };
 /* COLOUR_RGB10A2: a 32-bit target drawn with OUT_FMT C_2_10_10_10 - C0, C1, C2 in 10 bits from bit 0 and C3 in 31:30 of
  * a little-endian word (Tiger's GL_RGB10_A2 FBO: red read back as R = 255 of 1023, u195/u202 #22). */
 enum { COLOUR_RGB10A2 = 27 };
+/* The remaining OUT_FMTs of r300_reg.h with components wider than a byte: C_k one after another from byte 0, little-endian.
+ * Snow Leopard's driver draws them for float FBOs, glReadPixels of floats and copies of depth textures. As every other
+ * target they are RGBA8 in Metal: values outside [0,1] clamp. */
+enum { COLOUR_WIDE = 28 };
+static const struct {
+    uint8_t format, out, comps, kind;
+} colour_wide[] = {/* COLORFORMAT, OUT_FMT, components, kind: 0 unorm16, 1 half, 2 float */
+                   {13, 3, 1, 0},  {6, 4, 2, 0},     {13, 16, 1, 1},  {6, 17, 2, 1},
+                   {6, 19, 1, 2},  {10, 20, 2, 2},   {7, 21, 4, 2}};
+static unsigned colour_wide_size(unsigned f) {
+    return colour_wide[f - COLOUR_WIDE].kind == 2 ? 4 : 2;
+}
 /* Bytes per pixel of a colour format: 8 (the 64-bit ones), 4 (ARGB8888, RGB10A2), 1 (format 9), else 2. */
 static unsigned colour_bytes(unsigned f) {
+    if (f >= COLOUR_WIDE)
+        return colour_wide[f - COLOUR_WIDE].comps * colour_wide_size(f);
     return f == 10 || f == COLOUR_FP16 ? 8 : f == 6 || f == COLOUR_RGB10A2 ? 4 : f == 9 ? 1 : 2;
+}
+/* The same after wide_to_bytes. */
+static unsigned colour_compact(unsigned f) {
+    return f >= COLOUR_WIDE || colour_bytes(f) == 8 ? 4 : colour_bytes(f);
 }
 static unsigned colour_channel(unsigned sel, unsigned k) {
     unsigned s = (sel ? sel : 0x1b) >> (2 * k) & 3;
@@ -83,7 +101,12 @@ static unsigned colour_channel(unsigned sel, unsigned k) {
 } /* RGBA index of C_k */
 static OpticsPixelLayout colour_layout(unsigned f, unsigned sel) {
     OpticsPixelLayout l = {OPTICS_PIXEL_RGBA8, {2, 1, 0, 3}};
-    if (f == 6 || f == 10 || f == COLOUR_FP16 || f == COLOUR_RGB10A2)
+    if (f >= COLOUR_WIDE) {
+        for (unsigned k = 0; k < 4; k++)
+            l.component[k] = k == 3 ? 5 : 4;
+        for (unsigned k = colour_wide[f - COLOUR_WIDE].comps; k--;)
+            l.component[colour_channel(sel, k)] = (uint8_t)k;
+    } else if (f == 6 || f == 10 || f == COLOUR_FP16 || f == COLOUR_RGB10A2)
         for (unsigned k = 0; k < 4; k++)
             l.component[colour_channel(sel, k)] = (uint8_t)k; /* ARGB16161616: its high bytes, compacted first */
     else if (f == 3 || f == 4 || f == 15) {
@@ -106,6 +129,17 @@ static OpticsPixelLayout colour_layout(unsigned f, unsigned sel) {
 static void colour_pack(unsigned f, unsigned sel, const uint8_t *p, uint8_t *o) { /* one RGBA8 pixel -> guest bytes */
     auto q = [&](unsigned c, unsigned max) { return ((unsigned)p[c] * max + 127) / 255; };
     unsigned v = 0;
+    if (f >= COLOUR_WIDE) {
+        unsigned size = colour_wide_size(f), kind = colour_wide[f - COLOUR_WIDE].kind;
+        for (unsigned k = 0; k < colour_wide[f - COLOUR_WIDE].comps; k++) {
+            unsigned b = p[colour_channel(sel, k)];
+            float x = b / 255.0f;
+            __fp16 h = (__fp16)x;
+            uint16_t u = (uint16_t)(b * 257);
+            memcpy(o + size * k, kind == 0 ? (const void *)&u : kind == 1 ? (const void *)&h : &x, size);
+        }
+        return;
+    }
     switch (f) {
     case 6:
         for (unsigned k = 0; k < 4; k++)
@@ -180,6 +214,24 @@ static void pack_readback(const Surface &s, const uint8_t *pixels, size_t stride
 /* An 8-byte-per-pixel target's guest bytes -> four bytes a pixel, in place: unorm16 keeps each high byte, halves their
  * value (clamped to [0,1], rounded). */
 static void wide_to_bytes(std::vector<uint8_t> &rows, size_t pixels, unsigned f) {
+    if (f >= COLOUR_WIDE) {
+        unsigned size = colour_wide_size(f), kind = colour_wide[f - COLOUR_WIDE].kind, comps = colour_wide[f - COLOUR_WIDE].comps;
+        std::vector<uint8_t> out(pixels * 4);
+        for (size_t i = 0; i < pixels; i++)
+            for (unsigned k = 0; k < comps; k++) {
+                const uint8_t *q = &rows[(i * comps + k) * size];
+                float x = q[1] / 255.0f;
+                if (kind == 1) {
+                    __fp16 h;
+                    memcpy(&h, q, 2);
+                    x = (float)h;
+                } else if (kind == 2)
+                    memcpy(&x, q, 4);
+                out[4 * i + k] = (uint8_t)(!(x > 0.0f) ? 0 : x >= 1.0f ? 255 : lrintf(x * 255.0f));
+            }
+        rows.swap(out);
+        return;
+    }
     if (f == COLOUR_RGB10A2) /* C0..C3 bytes, as colour_layout reads them */
         for (size_t i = 0; i < pixels; i++) {
             uint8_t *b = &rows[4 * i];
@@ -314,14 +366,20 @@ static std::vector<float> float_texels(const OpticsTexture *t, const uint8_t *p,
             for (uint32_t x = 0; x < w; x++) {
                 const uint8_t *q = p + lv->offset[l] + (size_t)y * lv->row[l] + (size_t)x * t->bpp;
                 float c[4] = {0, 0, 0, 1};
-                for (unsigned i = 0; i < comps; i++) {
-                    if (k < 3) {
-                        __fp16 h16;
-                        memcpy(&h16, q + 2 * i, 2);
-                        c[i] = (float)h16;
-                    } else
-                        memcpy(&c[i], q + 4 * i, 4);
-                }
+                if (t->floating == 7) { /* Y8X24 */
+                    c[0] = (q[1] | q[2] << 8 | q[3] << 16) / 16777215.0f;
+                    c[1] = q[0] / 255.0f;
+                } else if (t->floating == 8) /* X16 */
+                    c[0] = (q[0] | q[1] << 8) / 65535.0f;
+                else
+                    for (unsigned i = 0; i < comps; i++) {
+                        if (k < 3) {
+                            __fp16 h16;
+                            memcpy(&h16, q + 2 * i, 2);
+                            c[i] = (float)h16;
+                        } else
+                            memcpy(&c[i], q + 4 * i, 4);
+                    }
                 for (int j = 0; j < 4; j++) {
                     unsigned s = t->select[j];
                     out.push_back(s < 4 ? c[s] : s == 4 ? 0.0f : 1.0f);
@@ -801,10 +859,13 @@ struct Exec {
         MTLClearColor c = MTLClearColorMake((color >> 16 & 255) / 255.0, (color >> 8 & 255) / 255.0,
                                             (color & 255) / 255.0, (color >> 24) / 255.0);
         if (s.fmt != 6 && s.fmt != 10 && s.fmt != COLOUR_FP16) { /* a narrow format's clear value in its own bytes (unverified: the low ones) */
-            const uint8_t b[4] = {(uint8_t)color, (uint8_t)(color >> 8), (uint8_t)(color >> 16),
-                                  (uint8_t)(color >> 24)};
+            std::vector<uint8_t> b(16);
+            for (unsigned i = 0; i < 16; i++)
+                b[i] = (uint8_t)(color >> 8 * (i & 3));
+            if (s.fmt >= COLOUR_WIDE)
+                wide_to_bytes(b, 1, s.fmt); /* a format over 32 bits: the word repeated (exact for zero) */
             uint8_t q[4];
-            if (optics_pixel_reference(colour_layout(s.fmt, s.sel), b, q))
+            if (optics_pixel_reference(colour_layout(s.fmt, s.sel), b.data(), q))
                 c = MTLClearColorMake(q[0] / 255.0, q[1] / 255.0, q[2] / 255.0, q[3] / 255.0);
         }
         static unsigned shown;
@@ -1387,7 +1448,7 @@ struct Exec {
                         return [renderer textureWidth:W
                                                height:H
                                                 bytes:rows.data()
-                                             rowBytes:(size_t)W * (bpp == 8 ? 4 : bpp)
+                                             rowBytes:(size_t)W * colour_compact(fmt)
                                                layout:l
                                                 error:&e];
                     });
@@ -1516,7 +1577,7 @@ struct Exec {
                         return [renderer textureWidth:W
                                                height:H
                                                 bytes:rows.data()
-                                             rowBytes:(size_t)W * (bpp == 8 ? 4 : bpp)
+                                             rowBytes:(size_t)W * colour_compact(fmt)
                                                layout:l
                                                 error:&e];
                     });
@@ -1806,7 +1867,34 @@ struct Exec {
             forget_depth(depths.front());
             depths.erase(depths.begin());
         }
-        unsigned bpp = linear_io ? optics_depth_bytes(d->depth_clear_format & 15) : 4;
+        unsigned bpp = optics_depth_bytes(d->depth_clear_format & 15);
+        if (!bpp)
+            bpp = 4;
+        /* VRAM that an older colour surface held and the driver now uses for depth (a freed texture's place: Cinebench
+         * 11.5, any program that makes framebuffer objects in turn): that surface is written back and let go. Kept, it
+         * looked like the newer owner and the depth was dropped when it was sampled. Only a surface that shares half
+         * of the smaller of the two ranges: heights come from scissors, so neighbours can seem to touch. */
+        if (!linear_io) {
+            uint64_t end = start + (uint64_t)(pitch ? pitch : W) * H * bpp;
+            for (size_t i = 0; i < owned.size();) {
+                uint64_t a = std::max(start, owned[i].start), b = std::min(end, owned[i].end);
+                if (owned[i].gpu == d->cb_offset || b <= a ||
+                    2 * (b - a) < std::min(end - start, owned[i].end - owned[i].start)) {
+                    i++;
+                    continue;
+                }
+                bool ok;
+                @autoreleasepool {
+                    ok = apply_clear(owned[i]) && write_back(owned[i]);
+                }
+                if (!ok) {
+                    *code = failhard(why, "colour export before its VRAM becomes depth", nil);
+                    return nullptr;
+                }
+                forget(owned[i]);
+                owned.erase(owned.begin() + i);
+            }
+        }
         Depth z = {d->zb_offset, start, start + (uint64_t)(pitch ? pitch : W) * H * bpp,
                    pitch,        W,     storage_height,
                    storage,      0,     PtR2IoToken{},
@@ -2063,6 +2151,11 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
             cfmt = COLOUR_FP16; /* a draw that writes no colour may carry another context's output format */
         if (cfmt == 6 && d->cb_rgb10a2 && d->color_mask)
             cfmt = COLOUR_RGB10A2;
+        for (unsigned i = 0; i < sizeof colour_wide / sizeof *colour_wide; i++)
+            if (colour_wide[i].format == cfmt && (cfmt == 7 || (d->color_mask && colour_wide[i].out == d->cb_out))) {
+                cfmt = (uint8_t)(COLOUR_WIDE + i);
+                break;
+            }
         if (!W || !H || W > 8192 || H > 8192)
             return fail(why, "target size", nil);
         bool ram = !optics_frontend_vram_offset(dev, d->cb_offset, &start);
@@ -2078,8 +2171,8 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
                 return nullptr;
             for (auto &s : owned)
                 if (s.gpu == d->cb_offset && s.width == W && s.aa == aa && s.height >= H &&
-                    (s.fmt == cfmt || (cfmt == 10 && s.fmt == COLOUR_FP16 && !d->color_mask) ||
-                     (cfmt == 6 && s.fmt == COLOUR_RGB10A2 && !d->color_mask)))
+                    (s.fmt == cfmt ||
+                     (!d->color_mask && s.fmt >= COLOUR_FP16 && colour_bytes(s.fmt) == colour_bytes(cfmt))))
                     return &s;
             return nullptr;
         };
@@ -2195,6 +2288,15 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
                 [textures addObject:[NSNull null]];
                 continue;
             }
+            OpticsTexture deep;
+            if (t->format == 0x1 && !t->cube && !t->depth)
+                for (auto &z : depths)
+                    if (z.zb == t->offset) { /* X16 is a 16-bit depth buffer here: a shadow map needs all its bits */
+                        deep = *t;
+                        deep.floating = 8;
+                        t = &deep;
+                        break;
+                    }
             if (t->absent) {
                 static const uint8_t black[4] = {0, 0, 0, 255};
                 OpticsPixelLayout l = {OPTICS_PIXEL_RGBA8, {0, 1, 2, 3}};
@@ -2341,7 +2443,7 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
                     t->width,
                     t->height,
                     t->pitch,
-                    t->format,
+                    t->format | (uint32_t)t->floating << 8,
                     (uint32_t)t->select[0] | t->select[1] << 8 | t->select[2] << 16 | (uint32_t)t->select[3] << 24,
                     (uint32_t)t->linear | (uint32_t)t->levels << 8 | t->depth << 16,
                     (uint32_t)t->layout | (uint32_t)t->swap << 8 | (uint32_t)t->cube << 16 | (uint32_t)t->tile << 24};
@@ -2428,8 +2530,8 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
                     }
                 }
                 size_t m = n;
-                if (t->format == 0xe ||
-                    t->format == 0x1) { /* W16Z16Y16X16 and X16 LE: high bytes, in place; every offset and row halves */
+                if (t->format == 0xe || t->format == 0x4 ||
+                    (t->format == 0x1 && !t->floating)) { /* W16Z16Y16X16, Y16X16 and X16 LE: high bytes, in place; every offset and row halves */
                     for (size_t i = 0; i < n / 2; i++)
                         texels[i] = texels[2 * i + 1];
                     m = n / 2;

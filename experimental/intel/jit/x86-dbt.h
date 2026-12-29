@@ -41,6 +41,17 @@ bool x86_dbt_hvf_smp_stats(const X86DBT *, uint64_t out[11]);
 void x86_dbt_xflush_stats(const X86DBT *, uint64_t out[12]);
 void x86_dbt_hvf_limit_hist(const X86DBT *, uint64_t out[65]);
 void x86_dbt_compile_stats(const X86DBT *, uint64_t out[16]);
+uint64_t x86_dbt_rebound(const X86DBT *c); // stale blocks used again without compiling
+// Writes to pages of code, those that cleared the address space, blocks
+// closed, opened again, dropped while closed, pages no longer tracked, and
+// blocks compiled again because their bytes changed; and changes of one
+// mapping that left an address space's others alone; pages dropped whole after
+// a bulk write; jumps that met an old copy of a block;
+// and, with two processors, how often pages the other one marked left this
+// one's mappings alone, and how often they did not.
+void x86_dbt_page_stats(const X86DBT *c, uint64_t out[16]);
+void x86_dbt_narrow_stats(const X86DBT *c, uint64_t out[4]);
+unsigned x86_dbt_longest_chain(const X86DBT *c);
 void x86_dbt_flush_sites(const X86DBT *, uint64_t out[16]);
 unsigned x86_dbt_hvf_stops(const X86DBT *, uint64_t *out, unsigned max, uint64_t totals[11]);
 bool x86_dbt_hvf_stats(const X86DBT *, uint64_t *steps, uint64_t *entries,

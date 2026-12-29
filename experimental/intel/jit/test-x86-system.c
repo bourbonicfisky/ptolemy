@@ -155,8 +155,15 @@ static void pop_memory(void)
     advance(1);
     assert(pages[6][0] == 0x99aabbccddeeff00ull && s.frame.gpr[4] == 0x9010 && s.frame.rip == 0x4005);
     step = x86_system_step(&mem, &s);
-    assert(step.status == STEP_UNSUPPORTED ||
-           (step.status == STEP_OK && s.frame.gpr[3] == 0x0123456789abcdefull && s.frame.gpr[4] == 0x9018));
+    assert(step.status == STEP_OK && s.frame.gpr[3] == 0x0123456789abcdefull && s.frame.gpr[4] == 0x9018);
+    static const uint8_t stack[] = { 0x8f,0x84,0x24,0x10,0,0,0, 0x66,0xff,0x73,2 }; // pop [rsp+0x10]; push word [rbx+2]
+    setup(stack, sizeof(stack));
+    pages[9][0] = 0x1122334455667788ull;
+    s.frame.gpr[3] = 0x9018;
+    advance(1);
+    assert(pages[9][3] == 0x1122334455667788ull && s.frame.gpr[4] == 0x9008); // addressed from the new stack pointer
+    advance(1);
+    assert(s.frame.gpr[4] == 0x9006 && ((uint16_t *)pages[9])[3] == 0x5566);
 }
 
 static void gate(unsigned vector)
@@ -614,6 +621,27 @@ static void images(void)
         for (unsigned j = 0; j < length; j++) sum += table[j];
         assert(!(sum & 255));
     }
+    // SMBIOS: both checksums, and records that fill the table exactly.
+    {
+        const uint8_t *e=m.ram+0xf0000, *t;
+        unsigned sum=0, inner=0, records=0;
+        for (unsigned j=0;j<31;j++) { sum+=e[j]; if (j>=16) inner+=e[j]; }
+        assert(!memcmp(e,"_SM_",4) && !memcmp(e+16,"_DMI_",5) && !(sum&255) && !(inner&255));
+        uint32_t at;
+        memcpy(&at,e+24,4);
+        t=m.ram+at;
+        const uint8_t *end=t+(e[22]|e[23]<<8);
+        bool model=false;
+        while (t<end) {
+            const uint8_t *q=t+t[1];
+            assert(t[1]>=4 && t[1]<=e[8] && t[2]==records);
+            while (q[0] || q[1]) { model|=t[0]==1 && !strcmp((const char *)q,"PTOLEMY0,1"); q++; }
+            if (t[0]==127) assert(q+2==end);
+            t=q+2;
+            records++;
+        }
+        assert(t==end && records==e[28] && model);
+    }
     assert(!xnu_load(fat, sizeof(fat)-1, NULL, 0, &m, &s, NULL));
     assert(!xnu_load(image, 320, fat, sizeof(fat), &m, &s, NULL));
     assert(xnu_load(image, 320, NULL, 0, &m, &s, NULL));
@@ -750,6 +778,157 @@ static void userspace(void)
     s.frame.rip=0x4000;
     advance(1);
     assert(s.cr2==0x4000 && s.page_faults==2 && pages[11][508]==21);
+}
+
+// A program that makes a mistake gets the processor's exception, and the
+// machine goes on: undefined and privileged instructions, a breakpoint, a
+// division by zero, an address that is none. TZCNT is an old BSF.
+static void user_mistakes(void)
+{
+    static const struct { uint8_t code[5]; unsigned vector; bool error, after; } cases[] = {
+        {{0x0f,0x0b},6,false,false},           // ud2
+        {{0x0f,0xff},6,false,false},           // ud0
+        {{0xc4,0xe2,0x78,0xf2,0xc1},6,false,false}, // andn: no BMI
+        {{0xcc},3,false,true},                 // int3
+        {{0xf7,0xf1},0,false,false},           // div ecx
+        {{0xf7,0xf9},0,false,false},           // idiv ecx
+        {{0xf6,0xf1},0,false,false},           // div cl
+        {{0xf4},13,true,false},                // hlt
+        {{0xfa},13,true,false},                // cli
+        {{0x48,0x8b,0x03},13,true,false},      // mov rax,[rbx]
+    };
+    for (unsigned smp=0;smp<2;smp++) for (unsigned i=0;i<sizeof cases/sizeof *cases;i++) {
+        setup((const uint8_t *)"",1);
+        s.gdt=0x6000; s.gdt_limit=63;
+        pages[6][1]=UINT64_C(0x00af9b000000ffff);
+        pages[6][6]=UINT64_C(0x00008b0070000067);
+        s.tr=48;
+        uint64_t rsp0=0xc000;
+        memcpy((char *)pages[7]+4,&rsp0,8);
+        for (int n=0;n<3;n++) pages[n][0]|=4;
+        pages[3][5]|=4;
+        memcpy(pages[5],cases[i].code,5);
+        s.idt=0xd000; s.idt_limit=4095;
+        pages[13][cases[i].vector*2]=UINT64_C(0x0000ee0000084000);
+        s.segment[1]=43; s.segment[2]=35;
+        s.frame.rip=0x5000; s.frame.gpr[4]=0xb000;
+        s.frame.gpr[3]=UINT64_C(0x8000000000000000);
+        static X86SMP both;
+        if (smp) {
+            memset(&both,0,sizeof both);
+            assert(x86_smp_init(&both,2,sizeof pages));
+            s.smp=&both;
+        }
+        advance(1);
+        unsigned top=512-(cases[i].error ? 6 : 5);
+        assert(s.segment[1]==8 && s.frame.rip==0x4000 && s.frame.gpr[4]==0xb000+top*8);
+        if (cases[i].error) assert(pages[11][top]==0);
+        assert(pages[11][507]==(cases[i].after ? 0x5001 : 0x5000) && pages[11][508]==43 && pages[11][510]==0xb000);
+        assert(s.page_faults==0 && s.cr2==0);
+        s.smp=NULL;
+        if (smp) x86_smp_destroy(&both);
+    }
+    static const uint8_t scan[]={0xf3,0x0f,0xbc,0xc1, 0xf3,0x0f,0xbd,0xd1};
+    setup(scan,sizeof scan);
+    s.frame.gpr[1]=0x00800100;
+    advance(2);
+    assert(s.frame.gpr[0]==8 && s.frame.gpr[2]==23 && s.frame.rip==0x4008);
+}
+
+// Instructions compilers rarely emit. The results are a processor's.
+static void uncommon_instructions(void)
+{
+    struct { uint8_t code[8]; uint64_t ax,cx,flags; uint64_t ax_after,cx_after,flags_after; bool legacy; } t[]={
+        {{0xd0,0xd0},0x81,0,3, 0x03,0,0x803,false},          // rcl al,1
+        {{0xc1,0xd8,4},0x12345678,0,3, 0x11234567,0,3,false},   // rcr eax,4
+        {{0xd3,0xd8},UINT64_C(0x1122334455667788),32,2, 0x55667788,32,2,false}, // rcr eax,cl by zero
+        {{0xd3,0xe0},UINT64_C(0x1122334455667788),32,2, 0x55667788,32,2,false}, // shl eax,cl by zero
+        {{0xd2,0xe0},0x1ff,8,2, 0x100,8,0x47,false},            // shl al,8
+        {{0xd2,0xf8},0x180,9,2, 0x1ff,9,0x87,false},            // sar al,9
+        {{0x9f},0x1234,0,0x8d7, 0xd734,0,0x8d7,false},          // lahf
+        {{0x9e},0xd700,0,0x802, 0xd700,0,0x8d7,false},          // sahf
+        {{0xf5},0,0,3, 0,0,2,false},{{0xf8},0,0,3, 0,0,2,false},{{0xf9},0,0,2, 0,0,3,false},
+        {{0x0f,0xc1,0xc8},5,7,2, 12,5,6,false},                 // xadd eax,ecx
+        {{0x0f,0xb1,0xc9},7,7,2, 7,7,0x46,false},               // cmpxchg ecx,ecx
+        {{0xe2,0},0,1,2, 0,0,2,false},{{0xe3,0},0,0,2, 0,0,2,false},
+        {{0x0f,0xbb,0xc8},8,3,2, 0,3,3,false},                  // btc eax,ecx
+        {{0x27},0x9a,0,2, 0x00,0,0x57,true},                    // daa
+        {{0x2f},0x1b,0,0x12, 0x15,0,0x12,true},                 // das
+        {{0x37},0x000b,0,2, 0x0101,0,0x13,true},                // aaa
+        {{0xd4,10},0x0025,0,2, 0x0307,0,2,true},                // aam
+        {{0xd5,10},0x0307,0,2, 0x0025,0,2,true},                // aad
+    };
+    for (unsigned i=0;i<sizeof t/sizeof *t;i++) {
+        setup(t[i].code,8);
+        if (t[i].legacy) { s.code64=false; s.segment[1]=27; for (int n=0;n<3;n++) pages[n][0]|=4; for (int n=4;n<16;n++) pages[3][n]|=4; }
+        s.frame.gpr[0]=t[i].ax; s.frame.gpr[1]=t[i].cx; s.frame.rflags=t[i].flags;
+        advance(1);
+        uint64_t mask=i<6 ? 0x8c7 : 0xcd7;
+        if (i==4 || i==5 || i==1) mask=0xc7;
+        if (s.frame.gpr[0]!=t[i].ax_after || s.frame.gpr[1]!=t[i].cx_after || ((s.frame.rflags^t[i].flags_after)&mask))
+            printf("uncommon %u: %#llx %#llx %#llx\n",i,(unsigned long long)s.frame.gpr[0],(unsigned long long)s.frame.gpr[1],(unsigned long long)s.frame.rflags);
+        assert(s.frame.gpr[0]==t[i].ax_after && s.frame.gpr[1]==t[i].cx_after && !((s.frame.rflags^t[i].flags_after)&mask));
+    }
+    // rep lodsb; xlatb; enter 16,1; push ax; pop dx; lock not [rbx]; lock neg [rbx]
+    static const uint8_t memory[]={0xf3,0xac, 0xd7, 0xc8,16,0,1, 0x66,0x50, 0x66,0x5a, 0xf0,0xf7,0x13, 0xf0,0xf7,0x1b};
+    setup(memory,sizeof memory);
+    memcpy(pages[5],"\x07\x08\x03",3);
+    s.frame.gpr[1]=3; s.frame.gpr[6]=0x5000; s.frame.gpr[3]=0x5000; s.frame.gpr[5]=0x1234;
+    advance(3);
+    assert((s.frame.gpr[0]&255)==3 && s.frame.gpr[6]==0x5003 && !s.frame.gpr[1] && s.frame.rip==0x4002);
+    advance(1);
+    assert((s.frame.gpr[0]&255)==0);
+    advance(1);
+    assert(s.frame.gpr[5]==0x8ff8 && s.frame.gpr[4]==0x8ff0-16 && pages[8][511]==0x1234 && pages[8][510]==0x8ff8);
+    s.frame.gpr[0]=0xabcd;
+    advance(2);
+    assert(s.frame.gpr[2]==0xabcd && s.frame.gpr[4]==0x8ff0-16);
+    advance(2);
+    assert((uint32_t)pages[5][0]==0x00030808);
+
+    // x87: 1/0, 3/2, fcomp, fxam, fsincos, the state saved and restored
+    static const uint8_t fp[]={
+        0xd9,0xe8, 0xd9,0xee, 0xd8,0xf9, 0xde,0xf9, // fld1; fldz; fdivr st,st(1); fdivp: inf, then 1/inf
+        0xd9,0xe5, 0xdd,0x7b,0x20, 0xdb,0xe2, 0xd9,0xe8, 0xd8,0xd9, 0xdd,0x7b,0x22, // fxam; fnstsw; fnclex; fld1; fcomp st(1); fnstsw
+        0xd9,0xfb, 0xdd,0x33, 0xdd,0x23, 0xd9,0xf4 // fsincos; fnsave; frstor; fxtract
+    };
+    setup(fp,sizeof fp);
+    s.fpu_initialized=true; s.fcw=0x37f; s.cr4|=512;
+    s.frame.gpr[3]=0x5000;
+    advance(3);
+    assert(s.st[6][8]==0xff && s.st[6][9]==0x7f && (s.fsw&4)); // infinity, zero divide
+    advance(1);
+    assert(s.ftw==0x80 && !memcmp(s.st[7],"\0\0\0\0\0\0\0\0\0",10));
+    advance(2);
+    assert((((uint16_t *)pages[5])[16]&0x4700)==0x4000); // a zero
+    advance(4);
+    assert(!(s.fsw&0x4500) && !(s.fsw&0x7f) && s.ftw==0x80);  // 1 > 0
+    advance(1);
+    assert(s.ftw==0xc0 && s.st[6][9]==0x3f && s.st[6][8]==0xff);
+    advance(1);
+    assert(!s.ftw && ((uint16_t *)pages[5])[4]==0x4fff);
+    advance(1);
+    assert(s.ftw==0xc0 && ((s.fsw>>11)&7)==6 && s.st[6][9]==0x3f);
+    advance(1);
+    assert(s.ftw==0xe0 && s.st[5][9]==0x3f && s.st[5][8]==0xff && !s.st[6][9]); // 1.0 = 1.0 * 2^0
+
+    static const uint8_t mmx[]={0x0f,0x38,0x00,0xc1, 0xf2,0x0f,0xd6,0xd1, 0x66,0x0f,0x2a,0xd9, 0x0f,0xf7,0xc2};
+    setup(mmx,sizeof mmx);
+    s.fpu_initialized=true; s.cr4|=512;
+    memcpy(s.st[0],"\x10\x11\x12\x13\x14\x15\x16\x17",8);
+    memcpy(s.st[1],"\x07\x80\x05\x04\x03\x02\x01\x00",8);
+    memset(s.xmm[1],0x80,8);
+    s.frame.gpr[7]=0x5003;
+    advance(1); // pshufb mm0,mm1
+    assert(!memcmp(s.st[0],"\x17\x00\x15\x14\x13\x12\x11\x10",8));
+    advance(1); // movdq2q mm2,xmm1
+    assert(!memcmp(s.st[2],s.xmm[1],8));
+    advance(1); // cvtpi2pd xmm3,mm1
+    double two[2];
+    memcpy(two,s.xmm[3],16);
+    assert(two[0]==(double)0x04058007 && two[1]==(double)0x00010203);
+    advance(1); // maskmovq mm0,mm2
+    assert(!memcmp((uint8_t *)pages[5]+3,s.st[0],8));
 }
 
 static void calendar(void)
@@ -1514,6 +1693,8 @@ int main(void)
     idle_deadlines();
     calendar();
     userspace();
+    user_mistakes();
+    uncommon_instructions();
     static const uint8_t power[]={0x66,0xef};
     setup(power,sizeof power);
     s.frame.gpr[2]=0x404;

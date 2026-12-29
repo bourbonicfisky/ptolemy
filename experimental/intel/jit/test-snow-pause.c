@@ -159,6 +159,24 @@ int main(void)
     snow_pause_set(false);
     assert(!pthread_join(a,NULL) && !pthread_join(b,NULL));
     assert(smp.host_t0_cnt-base>=elapsed && x86_smp_now_ticks(&smp)>=before);
+    // The Mac sleeps and wakes. A machine the user paused stays paused.
+    assert(!pthread_create(&a,NULL,worker,&smp) && !pthread_join(a,NULL));
+    snow_pause_set(true);
+    assert(!pthread_create(&a,NULL,worker,&smp));
+    assert(!pthread_create(&b,NULL,worker,&smp));
+    snow_pause_sleep(true);
+    assert(pauseGate.parked==2);
+    snow_pause_sleep(false);
+    usleep(20000);
+    assert(pauseGate.parked==2);
+    snow_pause_sleep(true);
+    snow_pause_set(false);
+    usleep(20000);
+    assert(pauseGate.parked==2);
+    base=smp.host_t0_cnt;
+    snow_pause_sleep(false);
+    assert(!pthread_join(a,NULL) && !pthread_join(b,NULL));
+    assert(smp.host_t0_cnt-base>=smp.cnt_freq/25); // both pauses are taken out
     snow_pause_set(true);
     assert(!pthread_create(&a,NULL,worker,NULL));
     wait_parked(1);
@@ -167,7 +185,7 @@ int main(void)
     snow_pause_set(true);
     snow_pause_point(NULL);
     x86_smp_destroy(&smp);
-    puts("PASS partial pause, rapid resume, dual clock freeze and exit while paused");
+    puts("PASS partial pause, rapid resume, dual clock freeze, sleep of the Mac and exit while paused");
     alarm(20);
     stall_guard(true,false,false);
     stall_guard(false,false,false); // guard off

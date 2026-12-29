@@ -10,8 +10,9 @@ int main(void)
     X86DBT *c=calloc(1,sizeof *c);
     X86HVF *h=calloc(1,sizeof *h);
     assert(c && h && hc.table);
-    HVFSlot sl={.valid_tag=5,.l1=calloc(1,sizeof(FastL1JC)),.l2=calloc(1,sizeof(FastL2JC))};
+    HVFSlot sl={.valid_tag=5,.cr4=512,.l1=calloc(1,sizeof(FastL1JC)),.l2=calloc(1,sizeof(FastL2JC))};
     h->code=calloc(10*MAX_WORDS,4);
+    h->tail_low=10*MAX_WORDS;
     h->alloc_cap=10;
     h->alloc_order=calloc(10,sizeof(HVFAllocEntry));
     assert(sl.l1 && sl.l2 && h->code && h->alloc_order);

@@ -304,15 +304,18 @@ static inline bool snow_hfs_open(SnowHfs *h, SnowHfsRead read, void *ctx, uint64
     return snow_hfs_mount(h,0,device_bytes);
 }
 
-// A whole file by absolute path, for the caller to free. *status is one of
-// SNOW_HFS_*. Nothing above limit bytes is read.
-static inline uint8_t *snow_hfs_file(SnowHfs *h, const char *path, size_t limit, size_t *bytes, int *status)
+// One item by absolute path: the first bytes of its catalog record.
+typedef struct {
+    bool folder;
+    uint32_t id, modified; // seconds since 1904, as the volume keeps them
+    uint8_t flags;         // the owner flags byte that marks compression
+    SnowHfsFork fork;      // files only
+} SnowHfsItem;
+static inline bool snow_hfs_item(SnowHfs *h, const char *path, SnowHfsItem *item)
 {
     uint32_t parent=2;
     SnowHfsNode n={0};
-    uint8_t *data=NULL;
-    *status=SNOW_HFS_MISSING;
-    *bytes=0;
+    bool found=false;
     while (*path=='/') path++;
     while (*path) {
         size_t length=strcspn(path,"/");
@@ -324,19 +327,89 @@ static inline uint8_t *snow_hfs_file(SnowHfs *h, const char *path, size_t limit,
         path+=length;
         while (*path=='/') path++;
         if (type==1 && size>=88 && *path) { parent=snow_hfs32(r+8); continue; }
-        if (type!=2 || size<248 || *path) break;
-        SnowHfsFork fork;
-        snow_hfs_fork(&fork,r+88);
-        uint32_t id=snow_hfs32(r+8);
-        if (r[41]&0x20) { *status=SNOW_HFS_COMPRESSED; break; }
-        if (fork.size>limit) { *status=SNOW_HFS_TOO_LARGE; break; }
-        *status=SNOW_HFS_DAMAGED;
-        if (!fork.size || !(data=malloc((size_t)fork.size))) break;
-        if (!snow_hfs_fork_read(h,&fork,id,0,0,data,(size_t)fork.size)) { free(data); data=NULL; break; }
-        *bytes=(size_t)fork.size;
-        *status=SNOW_HFS_OK;
+        if (*path || !((type==1 && size>=88) || (type==2 && size>=248))) break;
+        *item=(SnowHfsItem){ .folder=type==1, .id=snow_hfs32(r+8), .modified=snow_hfs32(r+16), .flags=r[41] };
+        if (type==2) snow_hfs_fork(&item->fork,r+88);
+        found=true;
         break;
     }
     free(n.node);
+    return found;
+}
+
+// The names in a folder that begin with prefix (ASCII), in catalog order.
+// each() gets a name of up to 127 ASCII characters; longer ones and others
+// are passed over. It returns false to stop.
+typedef bool (*SnowHfsEach)(void *ctx, const char *name);
+static inline void snow_hfs_names(SnowHfs *h, uint32_t folder, const char *prefix, SnowHfsEach each, void *ctx)
+{
+    SnowHfsNode n={0};
+    SnowHfsName first={folder,prefix,strlen(prefix)};
+    uint32_t index=h->catalog_root;
+    for (unsigned depth=0;depth<16 && index;depth++) {
+        if (!snow_hfs_node(h,&h->catalog,4,h->catalog_node,index,&n)) goto done;
+        int8_t kind=(int8_t)n.node[8];
+        if (kind==-1) break;
+        if (kind) goto done;
+        uint32_t child=0;
+        for (unsigned i=0;i<n.records;i++) {
+            uint32_t bytes;
+            const uint8_t *r=snow_hfs_record(&n,i,&bytes);
+            if (!r || bytes<2) goto done;
+            uint32_t key=2u+snow_hfs16(r);
+            key+=key&1;
+            if (key>bytes || bytes-key<4) goto done;
+            if (child && snow_hfs_name_order(r+2,snow_hfs16(r),&first)>0) break;
+            child=snow_hfs32(r+key);
+        }
+        index=child;
+    }
+    // Leaves are linked. A folder's names are adjacent.
+    for (unsigned leaves=0;index && leaves<4096 && n.node && (int8_t)n.node[8]==-1;leaves++) {
+        for (unsigned i=0;i<n.records;i++) {
+            uint32_t bytes;
+            const uint8_t *r=snow_hfs_record(&n,i,&bytes);
+            if (!r || bytes<8) goto done;
+            uint32_t key=2u+snow_hfs16(r);
+            if (key>bytes || key<8) goto done;
+            if (snow_hfs_name_order(r+2,snow_hfs16(r),&first)<0) continue;
+            uint32_t length=snow_hfs16(r+6);
+            if (snow_hfs32(r+2)!=folder || length>(key-8)/2 || length<first.length) goto done;
+            char name[128];
+            bool plain=length<sizeof name;
+            for (uint32_t j=0;j<length && plain;j++) {
+                uint16_t c=snow_hfs16(r+8+2*j);
+                plain=c>0 && c<128;
+                name[j]=(char)c;
+            }
+            for (size_t j=0;j<first.length;j++)
+                if (snow_hfs_fold(snow_hfs16(r+8+2*j))!=snow_hfs_fold((uint8_t)prefix[j])) goto done;
+            if (!plain) continue;
+            name[length]=0;
+            if (!each(ctx,name)) goto done;
+        }
+        index=snow_hfs32(n.node);
+        if (index && !snow_hfs_node(h,&h->catalog,4,h->catalog_node,index,&n)) goto done;
+    }
+done:
+    free(n.node);
+}
+
+// A whole file by absolute path, for the caller to free. *status is one of
+// SNOW_HFS_*. Nothing above limit bytes is read.
+static inline uint8_t *snow_hfs_file(SnowHfs *h, const char *path, size_t limit, size_t *bytes, int *status)
+{
+    SnowHfsItem item;
+    uint8_t *data;
+    *status=SNOW_HFS_MISSING;
+    *bytes=0;
+    if (!snow_hfs_item(h,path,&item) || item.folder) return NULL;
+    if (item.flags&0x20) { *status=SNOW_HFS_COMPRESSED; return NULL; }
+    if (item.fork.size>limit) { *status=SNOW_HFS_TOO_LARGE; return NULL; }
+    *status=SNOW_HFS_DAMAGED;
+    if (!item.fork.size || !(data=malloc((size_t)item.fork.size))) return NULL;
+    if (!snow_hfs_fork_read(h,&item.fork,item.id,0,0,data,(size_t)item.fork.size)) { free(data); return NULL; }
+    *bytes=(size_t)item.fork.size;
+    *status=SNOW_HFS_OK;
     return data;
 }

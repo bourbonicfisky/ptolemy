@@ -38,6 +38,10 @@ clang -arch arm64 -std=c11 -O2 -Wall -Wextra -Werror jit/test-snow-beam.c -o "$w
 # GUID table and an Apple partition map, a directory large enough for index
 # nodes, and a file in more than eight pieces.
 clang -arch arm64 -std=c11 -O2 -Wall -Wextra -Werror jit/test-snow-hfs.c -o "$work/test-hfs"
+clang -arch arm64 -std=c11 -O1 -g -fsanitize=address,undefined -Wall -Wextra -Werror jit/test-snow-ddc.c -o "$work/test-ddc"
+"$work/test-ddc"
+clang -arch arm64 -std=c11 -O1 -g -fsanitize=address,undefined -Wall -Wextra -Werror jit/test-snow-kernelcache.c -o "$work/test-kernelcache"
+"$work/test-kernelcache"
 if [ -n "${PT_TEST_DESKTOP:-}" ]; then
     # The diagnostic runner enables profiling. Also check the actual
     # viewer without it, with and without the native graphics backend.
@@ -72,6 +76,40 @@ if [ -n "${PT_TEST_DESKTOP:-}" ]; then
             /mach_kernel -fragmented /System/Library/Missing -missing /System/Library/Many/Nothing -missing | sed "s/^PASS/PASS $layout/"
         rm -f "$work/mach_kernel" "$work/Other" "$work/File Number 777.txt" "$work/hfs-$layout.dmg" "$work/hfs-$layout.raw.cdr"
     done
+    # The prelinked kernel, on volumes: found beside other names, refused
+    # when older than the Extensions folder or made for another kernel, and
+    # never taken from an interrupted kextcache's leftover.
+    mkdir -p "$work/kc"
+    "$work/test-kernelcache" make "$work/kc"
+    for case in good stale other leftover none; do
+        hdiutil create -quiet -size 24m -fs HFS+ -layout GPTSPUD -volname "PtolemyCache$$" "$work/kc-$case.dmg"
+        mounted=$(hdiutil attach -nobrowse -noautoopen "$work/kc-$case.dmg" 2>/dev/null)
+        device=$(printf '%s\n' "$mounted" | awk 'NR==1 {print $1}')
+        volume=$(printf '%s\n' "$mounted" | sed -n 's|.*\(/Volumes/PtolemyCache.*\)$|\1|p' | head -1)
+        test -d "$volume"
+        startup="$volume/System/Library/Caches/com.apple.kext.caches/Startup"
+        mkdir -p "$startup" "$volume/System/Library/Extensions"
+        i=0
+        while [ $i -lt 300 ]; do : > "$startup/aaa cache $i"; : > "$startup/zzz cache $i"; i=$((i+1)); done
+        cp "$work/kc/kernel" "$volume/mach_kernel"
+        name=kernelcache_x86_64.0A1B2C3D; from=good; stamp=202601020304.06; want=-
+        case $case in
+            good) want="$work/kc/plain"; cp "$work/kc/other" "$startup/kernelcache_x86_64.00000001"
+                  touch -t $stamp "$startup/kernelcache_x86_64.00000001" ;;
+            stale) stamp=202601020304.05 ;;
+            other) from=other ;;
+            leftover) name=kernelcache_x86_64.0A1B2C3D.v0tj ;;
+            none) name=Extensions.mkext ;;
+        esac
+        cp "$work/kc/$from" "$startup/$name"
+        touch -t $stamp "$startup/$name"
+        touch -t 202601020304.05 "$volume/System/Library/Extensions"
+        hdiutil detach -quiet "$device"
+        hdiutil convert -quiet -format UDTO -o "$work/kc-$case.raw" "$work/kc-$case.dmg"
+        "$work/test-kernelcache" volume "$work/kc-$case.raw.cdr" "$work/kc/kernel" "$want"
+        rm -f "$work/kc-$case.dmg" "$work/kc-$case.raw.cdr"
+    done
+    echo "PASS kernel cache on a volume: current one found, stale, foreign and leftover ones refused"
     # The host's writer for the sharing helper, on journaled volumes made by
     # this Mac: checked by fsck_hfs after every round, then mounted and read.
     clang -arch arm64 -std=c11 -O1 -g -fsanitize=address,undefined -Wall -Wextra -Werror jit/test-snow-hfs-write.c -o "$work/test-hfs-write"

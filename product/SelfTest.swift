@@ -36,7 +36,7 @@ func productSelfTest() throws {
     try check(NativeSnow.memory(choice: 0) == 1 && NativeSnow.memory(choice: 3) == 1 && NativeSnow.memory(choice: 4) == 4
               && NativeSnow.memoryEnvironment(1).isEmpty && NativeSnow.memoryEnvironment(2) == ["PT_XNU_RAM": "2"]
               && NativeSnow.memoryEnvironment(4) == ["PT_XNU_RAM": "4"] && NativeSnow.specs(for: 1, memory: 4).contains("· 4 GB ·"),
-              "1 GB by default; 2 and 4 GB reach the machine")
+              "1 GB unless chosen; 2 and 4 GB reach the machine")
     // A blank disk for a new installation, started from an installer image without separate boot files.
     do {
         let fm = FileManager.default
@@ -160,6 +160,10 @@ func productSelfTest() throws {
     try check(freshSnow.id != template.id && freshSnow.processors == template.processors && freshSnow.panel == template.panel &&
               freshSnow.network == SnowNetwork.off.rawValue && freshSnow.disk == nil && freshSnow.keepChanges == nil && freshSnow.installer == nil && freshSnow.bootFiles == SnowSetup.noFolder.path,
               "A new Snow Leopard machine inherits hardware settings without another machine’s media")
+    var large = template
+    large.memory = 4
+    try check(machines[0].memory == 1 && template.newMachine(for: nil).memory == 2 && large.newMachine(for: nil).memory == 4,
+              "A new machine has 2 GB at least; one from before keeps its memory")
     SnowLibrary.activate(freshSnow, in: scratch)
     try check(scratch.url(forKey: NativeSnow.smcKey) == localKey, "New machines share AppleSMC")
     try check(NativeSnow.savesChanges(in: scratch), "New disks default to saving even after a temporary machine")

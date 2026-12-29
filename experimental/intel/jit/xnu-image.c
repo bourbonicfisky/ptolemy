@@ -52,6 +52,47 @@ static void table(uint8_t *p, const char *signature, uint32_t length, uint8_t re
     checksum(p, length, 9);
 }
 
+// The smallest SMBIOS 2.4 description a Mac's drivers accept: the firmware,
+// the system, the end. AppleSMBIOS starts from it, and it has to exist:
+// AppleACPIPlatform waits up to five seconds for that driver before it
+// publishes each PCI device, so three devices without it cost 15 seconds of
+// every boot, the disk controller's among them. The model is the one that
+// driver made of the ACPI table names before there was an SMBIOS: programs
+// and the guest's driver caches know the machine by it. No serial number,
+// as before, and no board identifier.
+enum { SMBIOS = 0xf0000, SMBIOS_TABLE = 0xf0100 };
+static void smbios(uint8_t *ram)
+{
+    static const char bios_text[]="Ptolemy\0001.0\00001/01/2008\0"; // a second zero ends the strings
+    static const char system_text[]="Ptolemy\0PTOLEMY0,1\0001.0\0";
+    uint8_t *t=ram+SMBIOS_TABLE, *p=t;
+    p[0]=0; p[1]=24; p[2]=0;            // BIOS information, handle 0
+    p[4]=1; p[5]=2; p[8]=3;             // vendor, version, release date
+    p[7]=0xf0;                          // starting segment 0xf000
+    p[10]=8;                            // PCI is supported
+    p[20]=1; p[22]=p[23]=0xff;          // no embedded controller
+    memcpy(p+24,bios_text,sizeof bios_text);
+    p+=24+sizeof bios_text;
+    p[0]=1; p[1]=27; p[2]=1;            // system information, handle 1
+    p[4]=1; p[5]=2; p[6]=3;             // manufacturer, product, version
+    p[24]=6;                            // woken by the power switch
+    memcpy(p+27,system_text,sizeof system_text);
+    p+=27+sizeof system_text;
+    p[0]=127; p[1]=4; p[2]=2;           // end of table, handle 2
+    p+=6;
+    uint8_t *e=ram+SMBIOS;
+    memcpy(e,"_SM_",4);
+    e[5]=31; e[6]=2; e[7]=4;
+    e[8]=64;                            // no record is larger
+    memcpy(e+16,"_DMI_",5);
+    e[22]=(uint8_t)(p-t); e[23]=(uint8_t)((p-t)>>8);
+    put32(e+24,SMBIOS_TABLE);
+    e[28]=3;                            // records
+    e[30]=0x24;
+    checksum(e+16,15,5);
+    checksum(e,31,4);
+}
+
 static void acpi(uint8_t *ram, bool desktop)
 {
     uint8_t *p = ram + RSDP;
@@ -266,6 +307,11 @@ bool xnu_select_panel(const char *mode)
 #define PT_WIDTH XNU_FB_WIDTH
 #define PT_HEIGHT XNU_FB_HEIGHT
 #include "../optics/rv-panel.h"
+const uint8_t *xnu_panel_edid(void)
+{
+    selectPanel();
+    return panel;
+}
 #endif
 #include "../optics/rv-properties.h"
 #endif
@@ -460,10 +506,13 @@ static void boot_tables(uint8_t *ram, uint8_t *args, uint32_t archive, uint32_t 
     if (runtime) p = property(p,"system-id",root_guid,16);
     uint64_t fsb = 100000000;
     p = property(p, "FSBFrequency", &fsb, sizeof(fsb));
-    p = node(p, "configuration-table", 0, 1);
+    p = node(p, "configuration-table", 0, 2);
     p = node(p, "8868E871-E4F1-11D3-BC22-0080C73C8881", 1, 0);
     uint64_t rsdp = RSDP;
     p = property(p, "table", &rsdp, sizeof(rsdp));
+    p = node(p, "EB9D2D31-2D88-11D3-9A16-0090273FC14D", 1, 0);
+    uint64_t eps = SMBIOS;
+    p = property(p, "table", &eps, sizeof(eps));
     // AppleEFINVRAM must create /options itself to register and publish
     // the hardware UUID. With no runtime, create it here for IODTNVRAM.
     // Both stores last one session. The Installer ends by naming the new
@@ -471,6 +520,7 @@ static void boot_tables(uint8_t *ram, uint8_t *args, uint32_t archive, uint32_t 
     // cannot, although every file is in place.
     if (!runtime) p = node(p, "options", 0, 0);
     acpi(ram, ram_size >= XNU_DESKTOP_RAM);
+    smbios(ram);
     put32(args + 0x42c, TREE);
     put32(args + 0x430, p - tree);
 }

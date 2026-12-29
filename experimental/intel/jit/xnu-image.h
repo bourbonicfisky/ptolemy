@@ -6,6 +6,7 @@
 #include "../optics/rv-modes.h"
 extern const PtPanelMode *xnu_panel;
 bool xnu_select_panel(const char *mode);
+const uint8_t *xnu_panel_edid(void); // the selected panel's 128 bytes
 #define XNU_FB_WIDTH (xnu_panel->width)
 #define XNU_FB_HEIGHT (xnu_panel->height)
 #else

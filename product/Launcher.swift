@@ -1518,7 +1518,10 @@ enum NativeSnow {
         _ = network
         return processors(choice: selected)
     }
-    // Memory in GB: 1 (the default, and the best tested), 2 or 4.
+    // Memory in GB: 1, 2 or 4. A new machine gets 2, the most a Mac with this
+    // graphics card held: with 1 a present-day browser makes Snow Leopard swap,
+    // and it stands still for seconds. Machines from before keep the 1 they had.
+    static let newMachineMemory = 2
     static let memoryKey = "NativeSnowMemory"
     static let memoryChoices = [1, 2, 4]
     static func memory(choice: Int) -> Int { memoryChoices.contains(choice) ? choice : 1 }
@@ -1862,6 +1865,7 @@ struct SnowMachine: Codable, Equatable {
         fresh.disk = nil
         fresh.network = SnowNetwork.off.rawValue
         fresh.keepChanges = nil
+        fresh.memory = max(memory ?? 1, NativeSnow.newMachineMemory)
         fresh.installer = nil
         fresh.bootFiles = SnowSetup.noFolder.path
         return fresh
@@ -1937,6 +1941,9 @@ enum SnowLibrary {
         var first = SnowMachine()
         capture(&first, from: d)
         if let disk = first.diskURL { first.name = disk.deletingPathExtension().lastPathComponent }
+        #if SNOW_PRIMARY
+        if first.disk == nil, d.object(forKey: NativeSnow.memoryKey) == nil { first.memory = NativeSnow.newMachineMemory }
+        #endif
         save([first], to: d)
         d.set(first.id, forKey: activeKey)
         return [first]

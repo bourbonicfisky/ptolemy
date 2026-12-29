@@ -15,6 +15,8 @@ void pt_xnu_detach_gpu(void);
 #endif
 #include "../../../include/hid.h"
 void pt_xnu_pause(bool pause);
+// The Mac is about to sleep or has woken: hold the machine still meanwhile.
+void pt_xnu_sleep(bool asleep);
 // Target CPU speed in percent (1..100). Pass 0 to query the current speed.
 unsigned pt_xnu_cpu_speed(unsigned percent);
 // Hard reset: the session ends with status 78 and main restarts it.

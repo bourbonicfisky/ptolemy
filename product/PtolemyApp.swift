@@ -1407,7 +1407,10 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
                 guard response == .alertFirstButtonReturn, self.intel == nil || self.liveSnow != machine.id else { return }
                 let wasActive = self.activeSnow == at
                 self.snowMachines.removeAll { $0.id == machine.id }
-                if self.snowMachines.isEmpty { self.snowMachines = [SnowMachine()] }
+                if self.snowMachines.isEmpty {
+                    self.snowMachines = [SnowMachine()]
+                    self.snowMachines[0].memory = NativeSnow.newMachineMemory
+                }
                 SnowLibrary.save(self.snowMachines, to: .standard)
                 if wasActive, self.intel == nil { self.activateSnow(min(at, self.snowMachines.count - 1)) }
                 self.index = self.urls.count + min(at, self.snowMachines.count - 1)

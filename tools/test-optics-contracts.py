@@ -115,6 +115,7 @@ test(
 )
 test('optics-depth-metal', {'OPTICS_DEPTH_IO': '1'})  # the product default: its tiled-ZB check needs depth I/O on
 test('optics-mip-levels')
+test('optics-depth-texture', {'OPTICS_DEPTH_IO': '1'})
 test('optics-dxt')
 test('optics-colour-formats')
 test('optics-lines-blend')

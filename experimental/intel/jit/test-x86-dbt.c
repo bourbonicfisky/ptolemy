@@ -1062,6 +1062,16 @@ static void guarded_paths(void)
             RUN(s,1,0xe6,0x21);
             RUN(s,1,0xe4,0x21);
         }
+        // 32-bit shifts by a count that is zero after masking
+        s.frame.gpr[1]=0x12340020;
+        s.frame.gpr[0]=wide ? 0x1122334455667788ull : 0x55667788;
+        for (unsigned modrm=0xc0;modrm<=0xf8;modrm+=8) {
+            if (modrm==0xf0 || modrm==0xd0 || modrm==0xd8) continue; // RCL and RCR are stepped
+            RUN(s,1,0xd3,modrm);
+            RUN(s,1,0xc1,modrm,32);
+        }
+        RUN(s,1,0x0f,0xa5,0xd0);
+        RUN(s,1,0x0f,0xad,0xd0);
         s.frame.gpr[1]=5;
         RUN(s,1,0xd3,0x23);
         s.frame.gpr[1]=0;
@@ -1516,7 +1526,7 @@ static void narrow_and_flags(void)
     }
     s.frame.gpr[3]=0x6040;
     s.frame.gpr[1]=-5;
-    for (unsigned op=0xa3;op<=0xb3;op+=8) {
+    for (unsigned op=0xa3;op<=0xbb;op+=8) {
         RUN(s,1,0x0f,op,0xc8);
         RUN(s,1,0x66,0x0f,op,0x0b);
         RUN(s,1,0x0f,op,0x0b);
@@ -1593,7 +1603,10 @@ static void integer_vectors(void)
                 RUN(s,1,0x0f,op,0xc9);
                 RUN(s,1,0x0f,op,0x03);
                 RUN(s,1,0x66,0x0f,op,0xc1);
+                RUN(s,1,0xf3,0x0f,op,0xc1);
+                RUN(s,1,0xf3,0x0f,op,0x03);
                 if (wide) RUN(s,1,0x48,0x0f,op,0xc1);
+                if (wide) RUN(s,1,0xf3,0x48,0x0f,op,0xc1);
             }
             for (unsigned pre=0xf2;pre<=0xf3;pre++) {
                 RUN(s,1,pre,0x0f,0x2a,0xc1);
@@ -1609,6 +1622,60 @@ static void integer_vectors(void)
         X86System before=s;
         for (unsigned n=0;n<4;n++) assert(!x86_dbt_run(jit,&mem,&s,1,watch));
         assert(!memcmp(&before,&s,sizeof s));
+    }
+}
+
+static void graphics_vectors(void)
+{
+    static const uint8_t ops[]={0x00,0x01,0x02,0x04,0x29,0x38,0x39,0x3a,0x3b,0x3c,0x3d,0x3e,0x3f,0x40};
+    setup();
+    for (unsigned wide=0;wide<2;wide++) {
+        X86System s=cpu();
+        s.code64=wide;
+        s.segment[1]=wide ? 8 : 27;
+        s.frame.gpr[3]=0x6000;
+        for (unsigned n=0;n<24;n++) {
+            for (unsigned x=0;x<8;x++) for (unsigned j=0;j<2;j++) {
+                uint64_t v=random64();
+                if (n&1) v&=UINT64_C(0x8f0f8f0f8f0f8f0f); // table indices
+                if (n%8==2) v=x&1 ? UINT64_C(0x807f80807fff8080) : UINT64_MAX; // the ends of the ranges
+                memcpy((uint8_t *)s.xmm[x]+8*j,&v,8);
+            }
+            uint64_t v[2]={random64(),random64()&UINT64_C(0x8f0f8f0f8f0f8f0f)};
+            memcpy(mem.ram+0x6000,v,16);
+            for (unsigned j=0;j<sizeof ops;j++) {
+                RUN(s,1,0x66,0x0f,0x38,ops[j],0xc1);
+                RUN(s,1,0x66,0x0f,0x38,ops[j],0xd2);
+                RUN(s,1,0x66,0x0f,0x38,ops[j],0x1b);
+                if (wide) RUN(s,1,0x66,0x45,0x0f,0x38,ops[j],0xc1);
+            }
+            for (unsigned op=0x12;op<=0x16;op+=4) {
+                RUN(s,1,0xf3,0x0f,op,0xc1);
+                RUN(s,1,0xf3,0x0f,op,0xd2);
+                RUN(s,1,0xf3,0x0f,op,0x1b);
+            }
+            static const uint8_t moves[]={0x15,0x16,0x17,0x22};
+            for (unsigned j=0;j<sizeof moves;j++) for (unsigned lane=0;lane<9;lane+=1+n%3) {
+                RUN(s,1,0x66,0x0f,0x3a,moves[j],0xc1,lane);
+                RUN(s,1,0x66,0x0f,0x3a,moves[j],0xd6,lane);
+                RUN(s,1,0x66,0x0f,0x3a,moves[j],0x13,lane);
+                if (!wide) continue;
+                RUN(s,1,0x66,0x48,0x0f,0x3a,moves[j],0xc1,lane);
+                RUN(s,1,0x66,0x4d,0x0f,0x3a,moves[j],0xd6,lane);
+                RUN(s,1,0x66,0x48,0x0f,0x3a,moves[j],0x13,lane);
+            }
+            s.frame.gpr[0]=random64();
+            s.frame.gpr[1]=random64();
+            s.frame.gpr[1]=(s.frame.gpr[1]&~UINT64_C(255)) | n*3;
+            if (!wide) { s.frame.gpr[0]=(uint32_t)s.frame.gpr[0]; s.frame.gpr[1]=(uint32_t)s.frame.gpr[1]; }
+            for (unsigned field=0;field<2;field++) {
+                RUN(s,1,0x66,0xd3,0xc0+8*field);
+                RUN(s,1,0x66,0xd3,0x03+8*field);
+                RUN(s,1,0xd2,0xc0+8*field);
+                RUN(s,1,0xd2,0xc4+8*field);
+                RUN(s,1,0xd2,0x03+8*field);
+            }
+        }
     }
 }
 
@@ -1932,9 +1999,148 @@ static void scalar_arithmetic(void)
         for (unsigned mode=0;mode<4;mode++) {
             s=original;
             s.mxcsr|=(unsigned[]){0x40,0x8000,0x2000,0x4000}[mode];
-            assert(!x86_dbt_run(jit,&mem,&s,3,watch));
+            // Flushing modes run natively (in one mode or the other on a
+            // core without FEAT_AFP). Other rounding modes never do.
+            if (mode>=2) assert(!x86_dbt_run(jit,&mem,&s,3,watch));
         }
     }
+}
+
+static uint64_t flush_seed=0x9e3779b97f4a7c15ull;
+static uint64_t flush_random(void)
+{
+    flush_seed^=flush_seed<<13; flush_seed^=flush_seed>>7; flush_seed^=flush_seed<<17;
+    return flush_seed;
+}
+
+// Mostly values around the subnormal border, so that sums and products of
+// two of them fall on both sides of it.
+static uint64_t flush_value(bool wide)
+{
+    uint64_t r=flush_random(), sign=r&1;
+    unsigned kind=(r>>1)&7;
+    if (wide) {
+        uint64_t f=flush_random()&((UINT64_C(1)<<52)-1);
+        uint64_t e=kind<3 ? 0 : kind<5 ? 1+(r>>8)%3 : kind==5 ? 500+(r>>8)%24 : 1000+(r>>8)%48;
+        if (kind==0) f>>=(r>>16)%52;
+        return sign<<63 | e<<52 | f;
+    }
+    uint64_t f=flush_random()&0x7fffff, e=kind<3 ? 0 : kind<5 ? 1+(r>>8)%3 : kind==5 ? 60+(r>>8)%8 : 120+(r>>8)%16;
+    if (kind==0) f>>=(r>>16)%23;
+    return sign<<31 | e<<23 | f;
+}
+
+// Fill three XMM registers and 32 bytes of memory, then run the program that
+// Core Audio's filters are made of, under each flushing mode.
+static const uint8_t flush_code[]={
+    0xf2,0x0f,0x59,0xc1,             // mulsd xmm0,xmm1
+    0xf2,0x0f,0x58,0x03,             // addsd xmm0,[ebx]
+    0xf2,0x0f,0x5a,0xd0,             // cvtsd2ss xmm2,xmm0
+    0xf3,0x0f,0x59,0x53,0x10,        // mulss xmm2,[ebx+16]
+    0xf3,0x0f,0x5a,0xda,             // cvtss2sd xmm3,xmm2
+    0xf2,0x0f,0x5c,0xd9,             // subsd xmm3,xmm1
+    0x0f,0x59,0x63,0x10,             // mulps xmm4,[ebx+16]
+    0x0f,0x58,0xec,                  // addps xmm5,xmm4
+    0x66,0x0f,0x59,0x33,             // mulpd xmm6,[ebx]
+    0x66,0x0f,0x5c,0xfe,             // subpd xmm7,xmm6
+    0xf3,0x0f,0x5d,0x53,0x14,        // minss xmm2,[ebx+20]
+    0xf2,0x0f,0x5f,0x5b,0x08,        // maxsd xmm3,[ebx+8]
+    0x0f,0x5d,0xec,                  // minps xmm5,xmm4
+    0x66,0x0f,0x5f,0xfe,             // maxpd xmm7,xmm6
+    0x0f,0xc2,0xe5,0x01,             // cmpltps xmm4,xmm5
+    0xf2,0x0f,0xc2,0xf3,0x00,        // cmpeqsd xmm6,xmm3
+    0xf3,0x0f,0x2c,0xc2,             // cvttss2si eax,xmm2
+    0x66,0x0f,0x2f,0xd9,             // comisd xmm3,xmm1
+    0xcc};
+enum { FLUSH_STEPS=18 };
+
+static void flush_state(X86System *s, uint8_t *data)
+{
+    for (unsigned x=0;x<8;x++) {
+        bool wide=x!=2 && x!=4 && x!=5;
+        for (unsigned i=0;i<16;i+=wide ? 8 : 4) {
+            uint64_t v=flush_value(wide);
+            memcpy(s->xmm[x]+i,&v,wide ? 8 : 4);
+        }
+    }
+    for (unsigned i=0;i<16;i+=8) { uint64_t v=flush_value(true); memcpy(data+i,&v,8); }
+    for (unsigned i=16;i<32;i+=4) { uint32_t v=(uint32_t)flush_value(false); memcpy(data+i,&v,4); }
+}
+
+// MIN and MAX of a subnormal operand: zero with denormals-are-zero, itself
+// with flush-to-zero alone. As an x86 processor answers.
+static void flush_select(void)
+{
+    setup();
+    static const uint8_t code[]={
+        0xf3,0x0f,0x5d,0xc1,        // minss xmm0,xmm1
+        0xf2,0x0f,0x5d,0xd3,        // minsd xmm2,xmm3
+        0x0f,0x5d,0xe1,             // minps xmm4,xmm1
+        0x66,0x0f,0x5d,0xeb,        // minpd xmm5,xmm3
+        0xcc};
+    for (unsigned n=0;n<8;n++) {
+        unsigned mode=(unsigned[]){0,0x40,0x8000,0x8040}[n&3];
+        X86System s=cpu();
+        s.mxcsr=0x1f80 | mode;
+        for (unsigned i=0;i<16;i+=4) {
+            uint32_t small=0x75, one=0x3f800000;
+            memcpy(s.xmm[0]+i,&small,4); memcpy(s.xmm[4]+i,&small,4); memcpy(s.xmm[1]+i,&one,4);
+        }
+        for (unsigned i=0;i<16;i+=8) {
+            uint64_t small=0x75, one=UINT64_C(0x3ff0000000000000);
+            memcpy(s.xmm[2]+i,&small,8); memcpy(s.xmm[5]+i,&small,8); memcpy(s.xmm[3]+i,&one,8);
+        }
+        memcpy(pages[4],code,sizeof code);
+        for (unsigned done=0;done<4;) {
+            unsigned ran=n<4 ? x86_dbt_run(jit,&mem,&s,4-done,NULL) : 0;
+            if (!ran) { assert(x86_system_step(&mem,&s).status==STEP_OK); ran=1; }
+            done+=ran;
+        }
+        uint32_t f; uint64_t d;
+        const unsigned want=mode&0x40 ? 0 : 0x75;
+        memcpy(&f,s.xmm[0],4); assert(f==want);
+        memcpy(&d,s.xmm[2],8); assert(d==want);
+        for (unsigned i=0;i<16;i+=4) { memcpy(&f,s.xmm[4]+i,4); assert(f==want); }
+        for (unsigned i=0;i<16;i+=8) { memcpy(&d,s.xmm[5]+i,8); assert(d==want); }
+    }
+}
+
+static void flush_modes(void)
+{
+    flush_select();
+    setup();
+    unsigned native=0;
+    for (unsigned n=0;n<20000;n++) {
+        X86System s=cpu(), want;
+        s.code64=n&1;
+        s.segment[1]=n&1 ? 43 : 27;
+        s.frame.gpr[3]=0x6000;
+        s.mxcsr=0x1f80 | (unsigned[]){0,0x40,0x8000,0x8040}[(n>>1)&3];
+        flush_state(&s,(uint8_t *)pages[6]);
+        memcpy(pages[4],flush_code,sizeof flush_code);
+        want=s;
+        x86_dbt_flush(jit);
+        for (unsigned j=0;j<FLUSH_STEPS;j++) assert(x86_system_step(&mem,&want).status==STEP_OK);
+        for (unsigned done=0;done<FLUSH_STEPS;) {
+            unsigned ran=x86_dbt_run(jit,&mem,&s,FLUSH_STEPS-done,NULL);
+            native+=ran;
+            if (!ran) { assert(x86_system_step(&mem,&s).status==STEP_OK); ran=1; }
+            done+=ran;
+        }
+        if (memcmp(s.xmm,want.xmm,sizeof s.xmm) || s.mxcsr!=want.mxcsr || s.frame.gpr[0]!=want.frame.gpr[0] ||
+            s.frame.rflags!=want.frame.rflags) {
+            fprintf(stderr,"flush mode case %u: mxcsr %x want %x\n",n,s.mxcsr,want.mxcsr);
+            for (unsigned x=0;x<8;x++) fprintf(stderr," xmm%u %016llx%016llx want %016llx%016llx\n",x,
+                ((unsigned long long *)s.xmm[x])[1],((unsigned long long *)s.xmm[x])[0],
+                ((unsigned long long *)want.xmm[x])[1],((unsigned long long *)want.xmm[x])[0]);
+            assert(0);
+        }
+        uint64_t fpcr;
+        __asm__ volatile("mrs %0,fpcr" : "=r"(fpcr));
+        assert(!fpcr);
+    }
+    printf("PASS flushing modes: %u of %u instructions ran translated\n",native,20000*FLUSH_STEPS);
+    // No NaN or infinity is generated: with FEAT_AFP nothing falls back.
 }
 
 static void carry_chains(void)
@@ -2680,14 +2886,17 @@ static void fast_x87_paths(void)
             };
             install(code,sizeof code);
             compare_fast_x87(base,2,false);
-            // FDIV by 0 (1/0) must stop cleanly at FDIVP without mutating state
+            // FDIV by 0 (1/0): infinity, or a clean stop at FDIVP when the
+            // program has unmasked the exception
             uint8_t div0[]={
                 0xd9,0xe8,             // fld1
                 0xd9,0xee,             // fldz
                 0xde,0xf9,             // fdivp st(1),st(0)       (1/0 -> fallback)
             };
             install(div0,sizeof div0);
+            compare_fast_x87(base,3,false);
             X86System s0=base;
+            s0.fcw&=(uint16_t)~4;
             s0.fast_x87=true;
             unsigned r0=0;
             for (unsigned heat=0;heat<3 && !r0;heat++) r0=x86_dbt_run(jit,&mem,&s0,3,watch);
@@ -2753,10 +2962,10 @@ static void hvf_compare(X86DBT *hjit, X86Memory *hm, X86Memory *rm,
     while (done<steps) {
         unsigned n=x86_dbt_dispatch(hjit,hm,&got,steps-done,NULL);
         if (!n) {
-            X86Step st=x86_system_step(hm,&got);
+            // As the machine does it: what the step did not touch stays.
+            X86Step st=x86_dbt_precise_step(hjit,hm,&got);
             if (expect_pf && st.status==STEP_PAGE_FAULT) break;
             assert(st.status==STEP_OK);
-            x86_dbt_flush(hjit);
             n=1;
         }
         done+=n;
@@ -2929,6 +3138,46 @@ static void hvf_compat32_paths(void)
         memcpy(hram+0x4000,code,sizeof code);
         x86_dbt_flush(hjit);
         hvf_compare(hjit,&hm,&rm,base,14,false);
+    }
+
+    {
+        const uint8_t code[]={
+            0x8f,0x07,                 // pop [edi]
+            0x8f,0x44,0x24,0x10,       // pop [esp+16]
+            0x50, 0x8f,0x47,0x04,      // push eax; pop [edi+4]
+            0xcc
+        };
+        memcpy(hram+0x4000,code,sizeof code);
+        x86_dbt_flush(hjit);
+        hvf_compare(hjit,&hm,&rm,base,4,false);
+    }
+
+    // A thread without the FPU (CR0.TS), in a loop that jumps over its only
+    // vector instruction: it runs at full speed, and the same code with the
+    // FPU takes the other path.
+    {
+        const uint8_t code[]={
+            0x83,0xf8,0x05,            // cmp eax,5
+            0x74,0x03,                 // je +3
+            0x0f,0x28,0xc8,            // movaps xmm1,xmm0
+            0x49, 0x75,0xf5,           // dec ecx; jnz back
+            0xeb,0xfe
+        };
+        memcpy(hram+0x4000,code,sizeof code);
+        x86_dbt_flush(hjit);
+        X86System off=base, on=base;
+        off.cr0|=8;
+        off.frame.gpr[0]=5;
+        off.frame.gpr[1]=on.frame.gpr[1]=100;
+        on.frame.gpr[0]=6;
+        uint64_t before[11], after[11], opcodes[8];
+        x86_dbt_hvf_stops(hjit,opcodes,0,before);
+        for (unsigned j=0;j<3;j++) {
+            hvf_compare(hjit,&hm,&rm,off,300,false);
+            hvf_compare(hjit,&hm,&rm,on,300,false);
+        }
+        x86_dbt_hvf_stops(hjit,opcodes,0,after);
+        assert(after[2]==before[2]); // never sent away for want of the FPU
     }
 
     // Packed doubles from both RAM and live XMM registers. The final
@@ -3157,6 +3406,35 @@ static void hvf_compat32_paths(void)
         memcpy(hram+0x4000,code9,sizeof code9);
         x86_dbt_flush(hjit);
         hvf_compare(hjit,&hm,&rm,base,11,false);
+    }
+
+    // Subnormal flushing under the hypervisor, and back: the slot's FPCR
+    // must follow MXCSR.
+    memcpy(hram+0x4000,flush_code,sizeof flush_code);
+    x86_dbt_flush(hjit);
+    for (unsigned n=0;n<20000;n++) {
+        X86System s=base;
+        s.mxcsr=0x1f80 | (unsigned[]){0,0x40,0x8000,0x8040}[n&3];
+        flush_state(&s,hram+0x6000);
+        hvf_compare(hjit,&hm,&rm,s,FLUSH_STEPS,false);
+    }
+
+    // An indirect jump ends the block: address spaces with other MXCSR modes
+    // may share it, but not where MIN and MAX need another translation.
+    {
+        const uint8_t select[]={
+            0xf3,0x0f,0x5d,0x53,0x14,        // minss xmm2,[ebx+20]
+            0x66,0x0f,0x5f,0xfe,             // maxpd xmm7,xmm6
+            0xff,0xe1};                      // jmp ecx
+        memcpy(hram+0x4000,select,sizeof select);
+        x86_dbt_flush(hjit);
+        for (unsigned n=0;n<400;n++) {
+            X86System s=base;
+            s.frame.gpr[1]=0x4000;
+            s.mxcsr=0x1f80 | (unsigned[]){0,0x40,0x8000,0x8040}[n&3];
+            flush_state(&s,hram+0x6000);
+            hvf_compare(hjit,&hm,&rm,s,6,false);
+        }
     }
 
     // Exercise narrow products inside HVF with lazy flags, aliased
@@ -3762,7 +4040,7 @@ static void hvf_user64_paths(void)
     // and memory INC/DEC with live CF must not leave stale e->nzcv=3.
     {
         const uint8_t code[]={
-            0xd3,0xe0,                         // shl eax,cl  (flags dead -> !preserve; cl&31==0 must preserve RAX[63:32])
+            0xd3,0xe0,                         // shl eax,cl  (flags dead -> !preserve; a zero count still clears RAX[63:32])
             0xd3,0xea,                         // shr edx,cl
             0xd3,0xfe,                         // sar esi,cl
             0xd3,0xc7,                         // rol edi,cl
@@ -3804,6 +4082,285 @@ static void hvf_user64_paths(void)
            (unsigned long long)hfilled,(unsigned long long)hexits);
     assert(hsteps>=80 && hentries>0 && hfilled>0 && hexits>0);
 
+    x86_dbt_destroy(hjit);
+    munmap(hram,ram_size);
+    munmap(rram,ram_size);
+}
+
+// Programs that patch their code and move it between addresses, through
+// other mappings of the same pages and tables, in several address spaces.
+static void hvf_changing_code(unsigned spaces)
+{
+    enum { SPACES=5, FRAMES=8, PAGES=4, TURNS=20, TABLES=0x10000, CODE=0x80000,
+           LAST=0x90000, MAIN=0x91000, DATA=0x92000, SPARE=0x93000, VALUES=0x98000, ENTRY=64 };
+    const uint64_t VA=0x400000, WINDOW=VA+0x10000, TABLE_WINDOW=VA+0x20000;
+    const uint64_t VALUE_VA=0x600000, VALUE_WINDOW=VA+0x28000; // data has a table of its own
+    size_t ram_size=256*4096;
+    uint8_t *hram=mmap(NULL,ram_size,PROT_READ|PROT_WRITE,MAP_ANON|MAP_PRIVATE,-1,0);
+    uint8_t *rram=mmap(NULL,ram_size,PROT_READ|PROT_WRITE,MAP_ANON|MAP_PRIVATE,-1,0);
+    assert(hram!=MAP_FAILED && rram!=MAP_FAILED);
+    X86Memory hm={.ram=hram,.size=ram_size};
+    X86Memory rm={.ram=rram,.size=ram_size};
+    for (unsigned i=0;i<SPACES;i++) {
+        uint64_t *t=(uint64_t *)(hram+TABLES+i*0x5000), at=TABLES+i*0x5000;
+        t[0]=(at+0x1000) | 0x27;
+        t[512]=(at+0x2000) | 0x27;
+        t[1024+2]=(at+0x3000) | 0x27;
+        for (unsigned j=0;j<PAGES;j++) t[1536+j]=(CODE+((i+j)%FRAMES)*0x1000) | 0x25;
+        t[1536+4]=LAST | 0x25;
+        t[1536+5]=MAIN | 0x25;
+        t[1536+6]=DATA | 0x67;
+        t[1536+7]=SPARE | 0x67;
+        t[1024+3]=(at+0x4000) | 0x27;
+        for (unsigned j=0;j<3;j++) t[2048+j]=(VALUES+((i+j)%4)*0x1000) | 0x67;
+        for (unsigned j=0;j<FRAMES;j++) t[1536+16+j]=(CODE+j*0x1000) | 0x67;
+        for (unsigned j=0;j<SPACES;j++) t[1536+32+j]=(TABLES+j*0x5000+0x3000) | 0x67;
+        for (unsigned j=0;j<SPACES;j++) t[1536+40+j]=(TABLES+j*0x5000+0x4000) | 0x67;
+    }
+    // Each page is a chain of blocks: direct jumps, a conditional one, one
+    // through a register, and an instruction that ends in the next page.
+    for (unsigned k=0;k<FRAMES;k++) {
+        uint8_t *f=hram+CODE+k*0x1000;
+        const uint8_t a[]={0x48,0x05,1,0,0,0, 0xe9,0x31,0,0,0};
+        const uint8_t b[]={0x48,0x35,2,0,0,0, 0x0f,0x85,0x34,0,0,0, 0xeb,0x32};
+        const uint8_t c[]={0x48,0xc1,0xc0,5, 0x48,0x8d,0x1d,0x35,0,0,0, 0xff,0xe3};
+        const uint8_t d[]={0x48,0x05,3,0,0,0, 0xe9,0x33,0x0f,0,0};
+        memcpy(f+4,a,sizeof a); memcpy(f+0x40,b,sizeof b);
+        memcpy(f+0x80,c,sizeof c); memcpy(f+0xc0,d,sizeof d);
+        f[0]=f[6]=f[0x42]=f[0xc2]=(uint8_t)(k+4);
+        f[0xffe]=0x48; f[0xfff]=0x05;
+    }
+    const uint8_t last[]={9,0,0,0, 0xe9,0x07,0x10,0,0}; // jmp main+0x10
+    memcpy(hram+LAST,last,sizeof last);
+    const uint8_t enter[]={0xe9,0xff,0xaf,0xff,0xff}; // jmp page 0, +4
+    const uint8_t change[]={
+        0x4c,0x8b,0x06, 0x4c,0x8b,0x4e,0x08, 0x45,0x89,0x08,                  // mov [r8],r9d
+        0x4c,0x8b,0x46,0x10, 0x4c,0x8b,0x56,0x18, 0x4c,0x8b,0x4e,0x20,
+        0x4d,0x89,0x10, 0x4d,0x89,0x08,                                       // mov [r8],r10; mov [r8],r9
+        0x49,0x03,0x04,0x24, 0x49,0x03,0x84,0x24,0,0x10,0,0,                  // add rax,[r12]; add rax,[r12+4096]
+        0x49,0x89,0x45,0, 0x50, 0x41,0x8f,0x45,8,                             // mov [r13],rax; push rax; pop [r13+8]
+        0x50, 0x8f,0x44,0x24,0xf0,                                            // push rax; pop [rsp-16]
+        0x51, 0x56, 0x48,0x8b,0x7e,0x28, 0x48,0x8b,0x4e,0x38, 0x48,0x8b,0x76,0x30,
+        0xf3,0xa4, 0x5e, 0x59,                                                // rep movsb, as the entry says
+        0x48,0x83,0xc6,0x40, 0xff,0xc9, 0x0f,0x85,0,0,0,0, 0xeb,0xfe };
+    memcpy(hram+MAIN,enter,sizeof enter);
+    memcpy(hram+MAIN+0x10,change,sizeof change);
+    int32_t back=-(int32_t)(0x10+sizeof change-2);
+    memcpy(hram+MAIN+0x10+sizeof change-6,&back,4);
+
+    X86DBT *hjit=x86_dbt_create();
+    assert(hjit);
+    x86_dbt_set_coherent(hjit,true);
+    X86System base=cpu();
+    base.code64=true;
+    base.segment[1]=0x2b;
+    base.segment[2]=0x23;
+    base.mxcsr=0x1f80;
+    base.fpu_initialized=true;
+    base.fcw=0x037f;
+    unsigned random=11;
+#define NEXT(n) ((random=random*1103515245u+12345u,(random>>16)%(n)))
+    static const uint16_t places[]={0,6,0x42,0xc2};
+    for (unsigned n=0;n<500;n++) {
+        unsigned bytes=0;
+        for (unsigned j=0;j<TURNS;j++) {
+            uint64_t e[8]={VA+0x7000,j,VA+0x7100,0,j,VA+0x7200,VA+0x7300,0};
+            unsigned kind=NEXT(8);
+            if (kind<3) { // few values, so that old code often comes back
+                e[0]=WINDOW+NEXT(FRAMES)*0x1000;
+                e[0]+=places[NEXT(4)];
+                e[1]=1+NEXT(3);
+            }
+            if (kind>=2 && kind<5) {
+                e[2]=TABLE_WINDOW+NEXT(spaces)*0x1000;
+                e[2]+=8*NEXT(PAGES);
+                e[4]=(CODE+NEXT(FRAMES)*0x1000) | 0x25;
+                e[3]=NEXT(2) ? 0 : e[4];
+            }
+            if (kind>=5) { // data pages, the third one writable
+                unsigned page=NEXT(3);
+                e[2]=VALUE_WINDOW+NEXT(spaces)*0x1000;
+                e[2]+=8*page;
+                e[4]=VALUES+NEXT(4)*0x1000;
+                e[4]|=page<2 && NEXT(2) ? 0x25 : 0x67;
+                e[3]=NEXT(2) ? 0 : e[4];
+            }
+            unsigned bulk=NEXT(6);
+            if (bulk==0) { // part of one page of code onto another
+                unsigned at=8*NEXT(28);
+                e[5]=WINDOW+NEXT(FRAMES)*0x1000;
+                e[5]+=at;
+                e[6]=WINDOW+NEXT(FRAMES)*0x1000;
+                e[6]+=at;
+                e[7]=1+NEXT(64);
+            } else if (bulk==1) { // entries of one space's table onto another's
+                uint64_t window=NEXT(2) ? VALUE_WINDOW : TABLE_WINDOW;
+                e[5]=window+NEXT(spaces)*0x1000;
+                e[6]=window+NEXT(spaces)*0x1000;
+                e[7]=window==VALUE_WINDOW ? 24 : 32;
+            }
+            bytes+=(unsigned)e[7];
+            memcpy(hram+DATA+j*ENTRY,e,sizeof e);
+        }
+        if (!NEXT(3)) { // a disk writes: one function, a mapping of data, or a whole page
+            unsigned kind=NEXT(3), k=NEXT(FRAMES);
+            uint64_t pa=CODE+k*0x1000;
+            if (kind==0) {
+                pa+=places[NEXT(4)];
+                hram[pa]=(uint8_t)(1+NEXT(3));
+                x86_dbt_ram_written(hjit,pa,1);
+            } else if (kind==1) {
+                pa=TABLES+NEXT(spaces)*0x5000+0x4000;
+                pa+=8*NEXT(2);
+                uint64_t entry=(VALUES+NEXT(4)*0x1000) | 0x67;
+                memcpy(hram+pa,&entry,8);
+                x86_dbt_ram_written(hjit,pa,8);
+            } else {
+                memcpy(hram+pa,hram+CODE+NEXT(FRAMES)*0x1000,4096);
+                x86_dbt_ram_written(hjit,pa,4096);
+            }
+        }
+        hm.cr3=TABLES+NEXT(spaces)*0x5000;
+        base.frame.rip=VA+0x5000;
+        base.frame.gpr[0]=n;
+        base.frame.gpr[1]=TURNS;
+        base.frame.gpr[4]=VA+0x6ff0;
+        base.frame.gpr[6]=VA+0x6000;
+        base.frame.gpr[12]=VALUE_VA;
+        base.frame.gpr[13]=VALUE_VA+0x2000;
+        hvf_compare(hjit,&hm,&rm,base,1440+bytes+NEXT(40),false);
+    }
+#undef NEXT
+    uint64_t v[16];
+    x86_dbt_page_stats(hjit,v);
+    printf("PASS HVF code changed in place, %u address spaces (%llu changes, %llu cleared all; %llu blocks closed, %llu opened, %llu recompiled, %llu untracked pages)\n",
+           spaces,(unsigned long long)v[0],(unsigned long long)v[1],(unsigned long long)v[2],
+           (unsigned long long)v[3],(unsigned long long)v[6],(unsigned long long)v[5]);
+    assert(x86_dbt_longest_chain(hjit)<=6);
+    if (spaces==1) assert(v[0]>1000 && v[1]<v[0]/10 && v[2]>1000 && v[3]>100 && v[6]>100 && v[7]>1000 && v[8]>500 && v[9]>100);
+    x86_dbt_destroy(hjit);
+    munmap(hram,ram_size);
+    munmap(rram,ram_size);
+}
+
+// Forty processes (more than the engine keeps) with one page of code in
+// common and, where its direct jumps lead, a different page in each of three
+// kinds at the same address: blocks are used again across address spaces, their
+// jumps must not be.
+// A program makes a function again and again at one address, as a compiler for
+// scripts does, and calls it from code that never changes. However often that
+// was, the call must not go through what the function used to be.
+static void hvf_remade_code(void)
+{
+    enum { TURNS=3000, TABLES=0x10000, CODE=0x20000, MAIN=0x21000, STACK=0x22000 };
+    const uint64_t VA=0x400000;
+    size_t ram_size=64*4096;
+    uint8_t *hram=mmap(NULL,ram_size,PROT_READ|PROT_WRITE,MAP_ANON|MAP_PRIVATE,-1,0);
+    uint8_t *rram=mmap(NULL,ram_size,PROT_READ|PROT_WRITE,MAP_ANON|MAP_PRIVATE,-1,0);
+    assert(hram!=MAP_FAILED && rram!=MAP_FAILED);
+    X86Memory hm={.ram=hram,.size=ram_size,.cr3=TABLES};
+    X86Memory rm={.ram=rram,.size=ram_size};
+    uint64_t *t=(uint64_t *)(hram+TABLES);
+    t[0]=(TABLES+0x1000) | 0x27;
+    t[512]=(TABLES+0x2000) | 0x27;
+    t[1024+2]=(TABLES+0x3000) | 0x27;
+    t[1536+0]=CODE | 0x25;
+    t[1536+1]=MAIN | 0x25;
+    t[1536+2]=STACK | 0x67;
+    t[1536+3]=CODE | 0x67;
+    const uint8_t function[]={0x05,0,0,0,0, 0xc3};      // add eax,imm; ret
+    const uint8_t program[]={0x89,0x4b,0x01,            // mov [rbx+1],ecx
+        0xe8,0xf8,0xef,0xff,0xff, 0x41,0xff,0xd1,       // call the function; call r9
+        0xff,0xc9, 0x75,0xf1, 0xeb,0xfe};               // dec ecx; jnz start; jmp here
+    memcpy(hram+CODE,function,sizeof function);
+    memcpy(hram+MAIN,program,sizeof program);
+    X86DBT *hjit=x86_dbt_create();
+    assert(hjit);
+    x86_dbt_set_coherent(hjit,true);
+    X86System base=cpu();
+    base.code64=true;
+    base.segment[1]=0x2b;
+    base.segment[2]=0x23;
+    base.mxcsr=0x1f80;
+    base.fpu_initialized=true;
+    base.fcw=0x037f;
+    base.frame.rip=VA+0x1000;
+    base.frame.gpr[1]=TURNS;
+    base.frame.gpr[3]=VA+0x3000;
+    base.frame.gpr[4]=VA+0x2800;
+    base.frame.gpr[9]=VA;
+    hvf_compare(hjit,&hm,&rm,base,TURNS*9+4,false);
+    uint64_t v[16];
+    x86_dbt_page_stats(hjit,v);
+    unsigned chain=x86_dbt_longest_chain(hjit);
+    printf("PASS HVF function made %u times at one address (%llu translations, at most %u jumps to the last)\n",TURNS,
+           (unsigned long long)v[6],chain);
+    assert(v[6]>TURNS/2 && chain<=4);
+    x86_dbt_destroy(hjit);
+    munmap(hram,ram_size);
+    munmap(rram,ram_size);
+}
+
+static void hvf_shared_code(void)
+{
+    enum { SPACES=40, KINDS=3, TABLES=0x40000, SHARED=0x80000, OWN=0x81000, STACK=0x90000 };
+    const uint64_t VA=0x400000;
+    size_t ram_size=256*4096;
+    uint8_t *hram=mmap(NULL,ram_size,PROT_READ|PROT_WRITE,MAP_ANON|MAP_PRIVATE,-1,0);
+    uint8_t *rram=mmap(NULL,ram_size,PROT_READ|PROT_WRITE,MAP_ANON|MAP_PRIVATE,-1,0);
+    assert(hram!=MAP_FAILED && rram!=MAP_FAILED);
+    X86Memory hm={.ram=hram,.size=ram_size};
+    X86Memory rm={.ram=rram,.size=ram_size};
+    for (unsigned k=0;k<KINDS;k++) {
+        uint64_t *t=(uint64_t *)(hram+TABLES+k*0x3000); // PDPT, PD, PT
+        t[0]=(TABLES+k*0x3000+0x1000) | 0x27;
+        t[512+2]=(TABLES+k*0x3000+0x2000) | 0x27;
+        t[1024+0]=SHARED | 0x25;
+        t[1024+1]=(OWN+k*0x1000) | 0x25;
+        t[1024+2]=STACK | 0x67;
+        // own: add rax,<16,256,4096>; dec ecx; jnz shared; shared+0x40 when done
+        uint8_t own[]={0x48,0x05,0,0,0,0, 0xff,0xc9, 0x0f,0x85,0,0,0,0, 0xe9,0,0,0,0};
+        uint32_t add=16u<<(4*k), back=(uint32_t)-(0x1000+14), done=(uint32_t)(0x40-(0x1000+19));
+        memcpy(own+2,&add,4); memcpy(own+10,&back,4); memcpy(own+15,&done,4);
+        memcpy(hram+OWN+k*0x1000,own,sizeof own);
+    }
+    // shared: inc rax; jmp own.  shared+0x40: add rdx,rax; mov ecx,3; jmp shared
+    const uint8_t first[]={0x48,0xff,0xc0, 0xe9,0xf8,0x0f,0,0};
+    const uint8_t second[]={0x48,0x01,0xc2, 0xb9,3,0,0,0, 0xeb,0xb6};
+    memcpy(hram+SHARED,first,sizeof first);
+    memcpy(hram+SHARED+0x40,second,sizeof second);
+    for (unsigned i=0;i<SPACES;i++) *(uint64_t *)(hram+i*0x1000)=(TABLES+i%KINDS*0x3000) | 0x27;
+
+    X86DBT *hjit=x86_dbt_create();
+    assert(hjit);
+    x86_dbt_set_coherent(hjit,true);
+    X86System base=cpu();
+    base.code64=true;
+    base.segment[1]=0x2b;
+    base.segment[2]=0x23;
+    base.mxcsr=0x1f80;
+    base.fpu_initialized=true;
+    base.fcw=0x037f;
+    base.frame.gpr[4]=VA+0x2800;
+    base.frame.rip=VA;
+    base.frame.gpr[0]=base.frame.gpr[2]=0;
+    unsigned random=7;
+    for (unsigned n=0;n<600;n++) {
+        random=random*1103515245u+12345u;
+        unsigned i=(random>>16)%SPACES;
+        if (n%7==6) { // the process changes kind: its page tables are written behind the engine
+            *(uint64_t *)(hram+i*0x1000)=(TABLES+(random>>8)%KINDS*0x3000) | 0x27;
+            x86_dbt_flush(hjit);
+        }
+        hm.cr3=i*0x1000;
+        base.frame.gpr[1]=1+n%5;
+        hvf_compare(hjit,&hm,&rm,base,40+n%7,false);
+    }
+    uint64_t v[16];
+    x86_dbt_page_stats(hjit,v);
+    assert(x86_dbt_rebound(hjit)>100 && v[14]>100);
+    printf("PASS HVF code shared by %u address spaces (%llu blocks used again, %llu linked ahead)\n",SPACES,
+           (unsigned long long)x86_dbt_rebound(hjit),(unsigned long long)v[14]);
     x86_dbt_destroy(hjit);
     munmap(hram,ram_size);
     munmap(rram,ram_size);
@@ -4214,13 +4771,54 @@ static void precise_step_paths(void)
         s0.frame.rip=0x4000;
         step_run(j0,&m0,&s0,3);
         assert((uint32_t)s0.frame.gpr[0]==0x44444444u);
+        // A mark in the shared table goes when what it stood for does, by a
+        // store to the page (as soon as its owner runs, here elsewhere) or a
+        // flush, and comes back with the next use.
+        memcpy(mem.ram+0x5000,(uint8_t[]){0xeb,0xfe},2);
+        s1.frame.rip=0x5000;
+        step_run(j1,&m1,&s1,2);
+        assert(!(smp.code_pages[4]&0x02) && (smp.code_pages[4]&0x01));
+        s1.frame.rip=0x4000;
+        step_run(j1,&m1,&s1,3);
+        assert((uint32_t)s1.frame.gpr[0]==0x44444444u && (smp.code_pages[4]&0x02));
+        x86_dbt_flush(j1);
+        assert(!(smp.code_pages[4]&0x22) && (smp.code_pages[4]&0x01));
+        s1.frame.rip=0x4000;
+        step_run(j1,&m1,&s1,3);
+        assert(smp.code_pages[4]&0x02);
+        // Nor is a store missed that comes after that.
+        step_store(0x4040,0x4001,0x55555555u,wide);
+        x86_dbt_ram_written(j0,0x4000,4096);
+        s0.frame.rip=0x4040;
+        assert(x86_dbt_precise_step(j0,&m0,&s0).status==STEP_OK);
+        s1.frame.rip=0x4000;
+        step_run(j1,&m1,&s1,3);
+        assert((uint32_t)s1.frame.gpr[0]==0x55555555u);
+        // Or one that crosses into the page: a single step of its own.
+        memcpy(mem.ram+0x5000,(uint8_t[]){0xb8,0x11,0x11,0x11,0x11,0xeb,0xf9},7);
+        x86_dbt_ram_written(j0,0x5000,4096);
+        x86_dbt_ram_written(j1,0x5000,4096);
+        s1.frame.rip=0x5000;
+        step_run(j1,&m1,&s1,4);
+        assert((uint32_t)s1.frame.gpr[0]==0x11111111u);
+        step_store(0x4040,0x4fff,0x6666b8f4u,wide);     // hlt; mov eax,0x11116666
+        x86_dbt_ram_written(j0,0x4000,4096);
+        s0.frame.rip=0x4040;
+        assert(x86_dbt_dispatch(j0,&m0,&s0,1,NULL)==1 && s0.frame.rip==0x404a);
+        s1.frame.rip=0x5000;
+        step_run(j1,&m1,&s1,2);
+        if ((uint32_t)s1.frame.gpr[0]!=0x11116666u) {
+            fprintf(stderr,"store across pages: peer ran stale code, eax=%llx\n",s1.frame.gpr[0]);
+            abort();
+        }
         cases+=2;
         x86_dbt_destroy(j0);
         x86_dbt_destroy(j1);
         x86_smp_destroy(&smp);
     }
-    // 5. Exceptions. An interpreted store that faults enters the kernel and
-    //    takes the whole flush; the write log does not leak into later
+    // 5. Exceptions. An interpreted store that faults enters the kernel; of
+    //    the translations, only those from the page its frame went to are
+    //    dropped, here code; the write log does not leak into later
     //    steps; and a translated block that faults after a targeted
     //    invalidation still recovers the precise state.
     {
@@ -4249,19 +4847,32 @@ static void precise_step_paths(void)
         // 0x4080: mov eax,[0x4001]; mov [0xa010],eax (faults); the block is new after the patch.
         memcpy(mem.ram+0x4080,(uint8_t[]){0xa1,0x01,0x40,0,0,0xa3,0x10,0xa0,0,0},10);
         pages[3][10]=0;
+        // Where the frame will hold RIP: mov al,1; jmp. Afterwards: inc eax, twice.
+        memcpy(mem.ram+0x8fd8,(uint8_t[]){0xb0,1,0xeb,0xfc},4);
         X86System expected=s, user=s;
         memcpy(mirror,pages,sizeof pages);
         step_run(j,&mem,&s,9);
         step_reference(&expected,9);
+        s.frame.rip=expected.frame.rip=0x8fd8;
+        step_run(j,&mem,&s,8);
+        step_reference(&expected,8);
+        assert((expected.frame.gpr[0]&255)==1);
         s.frame.rip=expected.frame.rip=0x4040;
         assert(x86_dbt_precise_step(j,&mem,&s).status==STEP_OK);
         step_reference(&expected,1);
         assert(expected.code64 && expected.frame.rip==0x4100 && !(expected.segment[1]&3));
         step_same(&s,&expected,"faulting store");
-        step_expect(j,1,0);
+        step_expect(j,0,1);
         step_run(j,&mem,&s,2);
         step_reference(&expected,2);
         step_same(&s,&expected,"handler");
+        s=expected=user;
+        s.frame.gpr[0]=expected.frame.gpr[0]=0x100;
+        s.frame.rip=expected.frame.rip=0x8fd8;
+        step_run(j,&mem,&s,2);
+        step_reference(&expected,2);
+        assert(expected.frame.gpr[0]==0x102);
+        step_same(&s,&expected,"code under the frame");
         // Back in user mode: targeted again, then a fault inside a translated block.
         s=expected=user;
         s.frame.rip=expected.frame.rip=0x4000;
@@ -4270,7 +4881,7 @@ static void precise_step_paths(void)
         s.frame.rip=expected.frame.rip=0x4060;
         assert(x86_dbt_precise_step(j,&mem,&s).status==STEP_OK);
         step_reference(&expected,1);
-        step_expect(j,1,1);
+        step_expect(j,0,2);
         step_run(j,&mem,&s,3);                              // jmp, mov eax, faulting store
         step_reference(&expected,3);
         assert(expected.frame.rip==0x4100 && (uint32_t)expected.frame.gpr[0]==0x22222222u);
@@ -4621,6 +5232,183 @@ static void smp_dual_vcpu_paths(void)
     free(sram);
 }
 
+#ifdef PT_X86_HVF
+typedef struct {
+    X86DBT *dbt;
+    X86System cpu;
+    X86Memory mem;
+    uint64_t end;
+    bool late;
+} SMPCodeArg;
+
+static void *smp_code_thread(void *opaque)
+{
+    SMPCodeArg *a=opaque;
+    uint64_t start=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    while (a->cpu.frame.rip!=a->end) {
+        if (!x86_dbt_dispatch(a->dbt,&a->mem,&a->cpu,4096,NULL)) {
+            X86Step st=x86_dbt_precise_step(a->dbt,&a->mem,&a->cpu);
+            assert(st.status==STEP_OK);
+        }
+        if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-start>UINT64_C(60000000000)) { a->late=true; break; }
+    }
+    return NULL;
+}
+
+// Two processors take turns changing one instruction of a chain of functions
+// that both call, before and after the change. The one that waits keeps
+// counting on the pages the functions are on. Each starts the chain on a page
+// of its own, which the other one writes to. The program checks each sum.
+// With remap, each page has two versions, and half of the changes are to the
+// page table that selects one.
+static void smp_changing_code(bool remap)
+{
+    enum { FRAMES=6, OWN=FRAMES, ALL=FRAMES+2, TURNS=6000, TABLES=0x10000, MAIN=0x20000, SYNC=0x21000, STACK=0x22000,
+           CODE=0x30000, LISTS=0x100000, ENTRY=48 };
+    const uint64_t VA=0x400000, MAIN_VA=VA+0x10000, SYNC_VA=VA+0x11000, STACK_VA=VA+0x12000,
+                   WINDOW=VA+0x20000, LIST_VA=0x600000;
+    const size_t ram_size=2u<<20;
+    uint8_t *ram=mmap(NULL,ram_size,PROT_READ|PROT_WRITE,MAP_ANON|MAP_PRIVATE,-1,0);
+    assert(ram!=MAP_FAILED);
+    uint64_t *t=(uint64_t *)(ram+TABLES);
+    t[0]=(TABLES+0x1000) | 0x27;
+    t[512]=(TABLES+0x2000) | 0x27;
+    t[1024+2]=(TABLES+0x3000) | 0x27;
+    t[1024+3]=(TABLES+0x4000) | 0x27;
+    for (unsigned k=0;k<ALL;k++) t[1536+k]=(CODE+k*0x1000) | 0x25;
+    for (unsigned k=0;k<2*ALL;k++) t[1536+32+k]=(CODE+k*0x1000) | 0x67;
+    t[1536+48]=(TABLES+0x3000) | 0x67;
+    t[1536+16]=MAIN | 0x25;
+    t[1536+17]=SYNC | 0x67;
+    t[1536+18]=STACK | 0x67;
+    for (unsigned k=0;k<256;k++) t[2048+k]=(LISTS+k*0x1000) | 0x67;
+    uint32_t versions[2][ALL][2];
+    unsigned shown[ALL]={0};
+    uint64_t sum=0;
+    for (unsigned at=0;at<2*ALL;at++) {
+        unsigned version=at/ALL, k=at%ALL;
+        uint32_t (*values)[2]=versions[version];
+        // add rax,imm; jmp +0x40.  +0x40: add rax,imm; jmp the next page, or return
+        const uint8_t a[]={0x48,0x05,0,0,0,0, 0xe9,0x35,0,0,0};
+        const uint8_t b[]={0x48,0x05,0,0,0,0, 0xe9,0xb5,0x0f,0,0};
+        uint8_t *f=ram+CODE+at*0x1000;
+        memcpy(f,a,sizeof a); memcpy(f+0x40,b,sizeof b);
+        if (k==FRAMES-1) f[0x46]=0xc3;
+        if (k>=OWN) { // jmp page 0
+            int32_t to=-(int32_t)(k*0x1000+0x4b);
+            memcpy(f+0x47,&to,4);
+        }
+        for (unsigned j=0;j<2;j++) {
+            values[k][j]=1+at*2+j;
+            if (at<OWN) sum+=values[k][j];
+            memcpy(f+2+j*0x40,&values[k][j],4);
+        }
+    }
+    static const uint8_t program[]={
+        0x4c,0x8b,0x46,0x10,                        // mov r8,[rsi+16]
+        0x49,0xff,0x00, 0x49,0xff,0xc5,             // inc qword [r8]; inc r13
+        0x3b,0x3b, 0x75,0xf6,                       // cmp edi,[rbx]; jne the inc
+        0x53, 0x31,0xc0, 0x0f,0xa2, 0x5b,           // push rbx; xor eax,eax; cpuid; pop rbx
+        0x31,0xc0, 0xff,0x54,0x24,0x08,             // xor eax,eax; call [rsp+8]
+        0x48,0x2b,0x46,0x18, 0x49,0x09,0xc6,        // sub rax,[rsi+24]; or r14,rax
+        0x4c,0x8b,0x0e, 0x44,0x8b,0x56,0x08,        // mov r9,[rsi]; mov r10d,[rsi+8]
+        0x45,0x89,0x11, 0xeb,0x00,                  // mov [r9],r10d; jmp next
+        0x31,0xc0, 0xff,0x54,0x24,0x08,             // xor eax,eax; call [rsp+8]
+        0x48,0x2b,0x46,0x20, 0x49,0x09,0xc6,        // sub rax,[rsi+32]; or r14,rax
+        0x8d,0x57,0x01, 0x89,0x13,                  // lea edx,[rdi+1]; mov [rbx],edx
+        0x83,0xc7,0x02, 0x48,0x83,0xc6,ENTRY,       // add edi,2; add rsi,48
+        0x41,0xff,0xcf, 0x75,0xb5, 0xeb,0xfe};      // dec r15d; jne start; jmp here
+    memcpy(ram+MAIN,program,sizeof program);
+    unsigned random=getenv("SEED") ? (unsigned)atoi(getenv("SEED")) : 11;
+#define NEXT(n) ((random=random*1103515245u+12345u,(random>>16)%(n)))
+    unsigned used=1+NEXT(FRAMES); // few pages collide more often
+    for (unsigned n=0;n<2*TURNS;n++) {
+        unsigned cpu=n&1, k=NEXT(3) ? NEXT(used) : OWN+NEXT(2), j=NEXT(2);
+        unsigned version=remap ? NEXT(2) : 0;
+        uint32_t (*values)[2]=versions[version];
+        uint64_t e[6]={WINDOW+(version*ALL+k)*0x1000+2+j*0x40,1+NEXT(1000),WINDOW+0x800+cpu*64,0,0,0};
+#define FIRST (versions[shown[OWN+cpu]][OWN+cpu][0]+versions[shown[OWN+cpu]][OWN+cpu][1])
+        e[2]+=(NEXT(2) ? NEXT(used) : OWN+!cpu)*0x1000;
+        e[3]=sum+FIRST;
+        if (remap && NEXT(2)) {
+            const uint32_t *from=versions[shown[k]][k], *to=versions[shown[k]^=1][k];
+            if (k<OWN) sum+=(uint64_t)to[0]+to[1]-from[0]-from[1];
+            e[0]=VA+0x30000+k*8;
+            e[1]=(CODE+(shown[k]*ALL+k)*0x1000) | 0x25;
+        } else {
+            if (k<OWN && version==shown[k]) sum+=e[1]-values[k][j];
+            values[k][j]=(uint32_t)e[1];
+        }
+        e[4]=sum+FIRST;
+#undef FIRST
+        memcpy(ram+LISTS+cpu*0x80000+(n>>1)*ENTRY,e,sizeof e);
+    }
+#undef NEXT
+    const char *old=getenv("PT_XNU_SMP_HVF");
+    char saved[16]="";
+    if (old) snprintf(saved,sizeof saved,"%s",old);
+    setenv("PT_XNU_SMP_HVF","1",1);
+    X86SMP smp;
+    assert(x86_smp_init(&smp,2,ram_size));
+    SMPCodeArg a[2]={0};
+    pthread_t threads[2];
+    uint64_t t0=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    for (unsigned i=0;i<2;i++) {
+        a[i].dbt=x86_dbt_create();
+        assert(a[i].dbt);
+        x86_dbt_set_coherent(a[i].dbt,true);
+        a[i].mem=(X86Memory){.ram=ram,.size=ram_size,.cr3=TABLES};
+        a[i].cpu=cpu();
+        a[i].cpu.code64=true;
+        a[i].cpu.segment[1]=0x2b;
+        a[i].cpu.segment[2]=0x23;
+        a[i].cpu.mxcsr=0x1f80;
+        a[i].cpu.svr=0x1ff;
+        a[i].cpu.apic_id=i;
+        a[i].cpu.smp=&smp;
+        a[i].cpu.frame.rip=MAIN_VA;
+        a[i].cpu.frame.gpr[3]=SYNC_VA;
+        a[i].cpu.frame.gpr[4]=STACK_VA+0x400+i*0x400;
+        a[i].cpu.frame.gpr[6]=LIST_VA+i*0x80000;
+        a[i].cpu.frame.gpr[7]=i;
+        a[i].cpu.frame.gpr[13]=a[i].cpu.frame.gpr[14]=0;
+        a[i].cpu.frame.gpr[15]=TURNS;
+        uint64_t first=VA+(OWN+i)*0x1000;
+        memcpy(ram+STACK+0x400+i*0x400+8,&first,8);
+        a[i].end=MAIN_VA+sizeof program-2;
+    }
+    for (unsigned i=0;i<2;i++) assert(!pthread_create(&threads[i],NULL,smp_code_thread,&a[i]));
+    uint64_t reclaims=0, entries=0, st[11], mapped=0, tables=0;
+    for (unsigned i=0;i<2;i++) {
+        pthread_join(threads[i],NULL);
+        if (x86_dbt_hvf_smp_stats(a[i].dbt,st)) { reclaims+=st[9]; entries+=st[1]; }
+        else assert(!"the hypervisor path did not run");
+        uint64_t v[16];
+        x86_dbt_page_stats(a[i].dbt,v);
+        mapped+=v[12];
+        tables+=v[13];
+    }
+    for (unsigned i=0;i<2;i++) {
+        uint64_t counted=0;
+        for (unsigned k=0;k<ALL;k++) counted+=*(uint64_t *)(ram+CODE+k*0x1000+0x800+i*64);
+        if (a[i].late || a[i].cpu.frame.gpr[14] || counted!=a[i].cpu.frame.gpr[13])
+            fprintf(stderr,"cpu %u: late %d, wrong sums %#llx, counted %llu of %llu, turn %u, left %llu\n",i,a[i].late,
+                    (unsigned long long)a[i].cpu.frame.gpr[14],(unsigned long long)counted,
+                    (unsigned long long)a[i].cpu.frame.gpr[13],*(uint32_t *)(ram+SYNC),
+                    (unsigned long long)a[i].cpu.frame.gpr[15]);
+        assert(!a[i].late && !a[i].cpu.frame.gpr[14] && counted==a[i].cpu.frame.gpr[13]);
+    }
+    printf("PASS HVF code changed%s by either of two processors (%u changes, %u pages; %llu single mappings, %llu whole tables, %llu entries, %llu pages given back, %.0f ms)\n",
+           remap ? " or remapped" : "",2*TURNS,used,(unsigned long long)mapped,(unsigned long long)tables,(unsigned long long)entries,(unsigned long long)reclaims,
+           (double)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-t0)/1e6);
+    for (unsigned i=0;i<2;i++) x86_dbt_destroy(a[i].dbt);
+    x86_smp_destroy(&smp);
+    if (saved[0]) setenv("PT_XNU_SMP_HVF",saved,1); else unsetenv("PT_XNU_SMP_HVF");
+    munmap(ram,ram_size);
+    cases++;
+}
+#endif
+
 int main(void)
 {
     setup();
@@ -4658,6 +5446,7 @@ int main(void)
     slice_reuse();
     exchange_and_shift();
     scalar_moves_and_time();
+    flush_modes();
     carry_chains();
     cross_page_code();
     device_moves();
@@ -4682,6 +5471,7 @@ int main(void)
     narrow_and_flags();
     integer_vectors();
     division_other_widths();
+    graphics_vectors();
     division32();
     absolute_moves();
     comparison_guards();
@@ -4713,6 +5503,12 @@ int main(void)
 #ifdef PT_X86_HVF
     hvf_compat32_paths();
     hvf_user64_paths();
+    hvf_shared_code();
+    hvf_remade_code();
+    hvf_changing_code(1);
+    hvf_changing_code(2);
+    hvf_changing_code(5);
+    smp_changing_code(false); smp_changing_code(true);
 #endif
     ordered_scalar_runs();
     ordered_mixed_access();

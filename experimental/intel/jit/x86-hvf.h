@@ -12,6 +12,7 @@ enum {
     HVF_SLOTS         = 32,
     HVF_SETS          = 65536,
     HVF_WAYS          = 4,
+    HVF_EDGES         = 4,
     HVF_PT_POOL_PAGES = 8192,               // 32 MiB of 4 KiB L1/L2/L3 tables
     HVF_ARENA_WORDS   = 32 << 20,           // 128 MiB HVF code arena (100% within ±32M B range)
     HVF_L1JC_STRIDE   = 135168u,            // 33 * 4 KiB (>= sizeof(FastL1JC))
@@ -47,10 +48,21 @@ _Static_assert((HVF_ENG_SIZE & 16383u) == 0, "HVF_ENG_SIZE must be 16 KiB aligne
 _Static_assert(HVF_ENG_SIZE <= (1u << 30), "HVF engine exceeds single 1 GiB L1 block");
 
 typedef struct {
-    uint32_t arena_word, arena_words;
+    uint32_t arena_word, tail_word;
+    uint32_t entry_word; // the first word, while the block is closed
+    uint32_t door;       // where its older copies jump to (hvf_door), or 0
     uint16_t arm_off[MAX_INS + 1];
     uint8_t offsets[MAX_INS];
     uint8_t bytes[MAX_BYTES];
+    // The jumps that may lead straight into other blocks, to point them
+    // elsewhere when the block is used again (hvf_rebind).
+    uint8_t edge_count;
+    struct {
+        uint64_t target_pc;
+        uint32_t slow; // the word that starts the lookup in place of the jump
+        uint16_t pos;
+        bool bare;     // emitted for a known target: there is no lookup
+    } edges[HVF_EDGES];
 } HVFBlockData;
 
 typedef struct {
@@ -58,6 +70,12 @@ typedef struct {
     uint32_t valid_gen;
     uint32_t flags;
     uint8_t len, count, heat;
+    // Closed: a page it was translated from was written or unmapped, and its
+    // first word leads to an exit. Shared: more than one live address space
+    // may jump to it, so none of them can open it again for the others.
+    bool closed, shared;
+    bool simd_first; // starts with the vector instruction it is marked for
+    bool daz; // compiled for denormals-are-zero; matters only with BF_SIMD
     uint64_t entry_va;
     HVFBlockData *data;
 } HVFBlock;
@@ -70,8 +88,16 @@ typedef struct {
     uint16_t arm_off[MAX_INS + 1];
 } HVFAllocEntry;
 
+// The blocks of a guest page, so that a write to it closes those and no
+// others. A block whose only instruction crosses into the next page is in two
+// lists. Numbers are one more than the index; zero ends a list.
+typedef struct { uint32_t page, next, prev; } HVFPageLink;
+enum { HVF_PAGES = (int)((UINT64_C(6) << 30) >> 12) };
+#define HVF_PAGE_COARSE 0x80000000u // code from it runs that no list holds
+
 typedef struct {
     bool valid, wide, pt_dirty, code_dirty;
+    bool asid_dirty; // entries of the shadow tables went: the TLB may hold them
     bool jc_has_math;
     uint64_t cr3, cr0, cr4, efer, lru;
     uint32_t mxcsr_ctl, valid_tag;
@@ -79,6 +105,21 @@ typedef struct {
     FastL1JC *l1;
     FastL2JC *l2;
 } HVFSlot;
+
+// The kernel lends a thread the FPU at its first vector instruction. Until
+// then blocks end before one: a loop with a vector instruction on a path it
+// does not take would otherwise leave for the interpreter at every step.
+static inline bool hvf_no_simd(const HVFSlot *sl)
+{
+    return (sl->cr0 & 12) || !(sl->cr4 & 512);
+}
+
+// MIN and MAX return an operand unchanged, or zero for a subnormal one with
+// MXCSR.DAZ. That costs two more instructions, only spent on those programs.
+static inline bool hvf_daz(const HVFSlot *sl)
+{
+    return (sl->mxcsr_ctl & 0x40) != 0;
+}
 
 typedef struct X86HVF {
     hv_vcpu_t vcpu;
@@ -103,6 +144,17 @@ typedef struct X86HVF {
     uint64_t stub_x0;    // x0 as the last stub left it
     uint64_t vt_distance; // mach_absolute_time() - CNTVCT_EL0 the vCPU offset was set from
     uint32_t ext_slots;
+    // Single entries of such pages that a peer is changing (under ext_lock).
+    struct { uint64_t old; uint32_t pfn, off; } ext_entries[32];
+    os_unfair_lock ext_lock;
+    uint32_t ext_entry_n;
+    struct UnsettledEntry *unsettled; // this vCPU's own (peer_store_landed)
+    unsigned unsettled_n;
+    // Where each page is mapped writable: generation, MANY, slot and page
+    // number. Of the present generation only when it may be mapped at all.
+    uint64_t *rw_home;
+    uint32_t rw_gen;
+    uint64_t stats_narrow[4]; // one mapping: revoked, could not be; peer entry: followed, whole space
     uint64_t stats_ext_flushes, stats_quiesce, stats_quiesce_timeouts;
     // Why the path handed control back: no translation for the next block
     // (by its first two opcode bytes), slice budget, FP state.
@@ -117,14 +169,25 @@ typedef struct X86HVF {
     uint32_t tramp[TRAMP_COUNT];
     uint32_t *code;
     uint32_t code_used, tramp_words;
+    uint32_t tail_low; // the exits of all blocks grow down from the arena's end
     uint64_t slot_clock, last_ttbr, last_x15;
+    uint32_t last_fpcr;
     uint64_t last_abort_pc, last_abort_cr3;
     uint32_t slot_tag_gen;
     HVFSlot slots[HVF_SLOTS];
     HVFBlock blocks[HVF_SETS][HVF_WAYS];
     HVFBlockData *block_data;
+    uint32_t *page_head;
+    HVFPageLink *page_links;
+    uint32_t *page_base; // for a guest page table: the 2 MB it maps, plus one
+    bool page_lists;
+    uint64_t stats_page[8]; // writes, coarse writes, closed, opened, replaced, made coarse, recompiled, single mappings dropped
     HVFAllocEntry *alloc_order;
     unsigned alloc_count, alloc_cap;
+    // Code written since the guest last ran, to be made visible in one go.
+    struct { uint32_t at, words; } fresh[64];
+    unsigned fresh_count;
+    uint64_t stats_ahead, stats_marks_shared;
     PendingLink links[LINK_SETS][LINK_WAYS];
     uint64_t stats_entries, stats_steps, stats_faults_filled, stats_faults_exit, stats_flushes;
 } X86HVF;
@@ -325,12 +388,15 @@ static inline unsigned hvf_alloc_asid(X86HVF *h)
     return h->asid_next++;
 }
 
+enum { HVF_RW_SHIFT = 41, HVF_RW_GENS = 1 << 23 };
+#define HVF_RW_MANY (UINT64_C(1) << 40)
+
 static inline void hvf_slot_clear_pt(X86HVF *h, HVFSlot *sl)
 {
     unsigned si = (unsigned)(sl - h->slots);
     memset(hvf_slot_l0(h, si), 0, 4096u);
     sl->asid = hvf_alloc_asid(h);
-    sl->pt_dirty = false;
+    sl->pt_dirty = sl->asid_dirty = false;
 }
 
 static inline void hvf_slot_clear_code(X86HVF *h, HVFSlot *sl)
@@ -354,8 +420,12 @@ static inline void hvf_flush_all_pt_now(X86HVF *h)
 {
     memset(hvf_slot_l0(h, 0), 0, (size_t)HVF_SLOTS * 4096u);
     for (unsigned i = 0; i < HVF_SLOTS; i++)
-        h->slots[i].pt_dirty = false;
+        h->slots[i].pt_dirty = h->slots[i].asid_dirty = false;
     h->pt_pool_used = 0;
+    if (++h->rw_gen >= HVF_RW_GENS) {
+        if (h->rw_home) memset(h->rw_home, 0, HVF_PAGES * sizeof *h->rw_home);
+        h->rw_gen = 1;
+    }
     hvf_tlbi_all(h);
     for (unsigned i = 0; i < HVF_SLOTS; i++) {
         if (h->slots[i].valid) h->slots[i].asid = hvf_alloc_asid(h);
@@ -373,6 +443,8 @@ static inline void hvf_flush_all_code_now(X86HVF *h)
 static inline void hvf_flush_arena_now(X86HVF *h)
 {
     hvf_flush_all_code_now(h);
+    if (h->page_head) memset(h->page_head, 0, HVF_PAGES * sizeof *h->page_head);
+    if (h->page_links) memset(h->page_links, 0, (size_t)HVF_SETS * HVF_WAYS * 2 * sizeof *h->page_links);
     for (unsigned s = 0; s < HVF_SETS; s++)
         for (unsigned w = 0; w < HVF_WAYS; w++) {
             HVFBlockData *d = h->blocks[s][w].data;
@@ -380,6 +452,7 @@ static inline void hvf_flush_arena_now(X86HVF *h)
         }
     memset(h->links, 0, sizeof h->links);
     h->code_used = h->tramp_words;
+    h->tail_low = HVF_ARENA_WORDS;
     h->alloc_count = 0;
     h->arena_dirty = false;
     h->stats_flushes++;
@@ -414,6 +487,97 @@ static inline PT_NO_SIMD void hvf_mark_cr3_dirty(X86HVF *h, uint64_t cr3, bool c
             h->slots[i].pt_dirty = true;
             if (code) h->slots[i].code_dirty = true;
         }
+    }
+}
+
+// Remember where the last table of a walk maps to, so that a write to one of
+// its entries is a write about one page. Returns true when the table was seen
+// at another place: what was mapped through it there has to go first.
+static inline bool hvf_note_table(X86HVF *h, const X86Path *path, uint64_t va)
+{
+    if (!h->page_base || path->count != 4) return false;
+    uint64_t pfn = path->slots[3] >> 12;
+    if (pfn >= HVF_PAGES) return false;
+    uint32_t base = (uint32_t)(va >> 21) + 1u, old = h->page_base[pfn];
+    h->page_base[pfn] = base;
+    return old && old != base;
+}
+
+// The shadow entry for a page of slot i, or NULL when no table leads there.
+static inline PT_NO_SIMD uint64_t *hvf_leaf(X86HVF *h, unsigned i, uint64_t va)
+{
+    uint64_t *table = hvf_slot_l0(h, i);
+    for (int shift = 39; table && shift > 12; shift -= 9) {
+        uint64_t d = table[(va >> shift) & 511u];
+        table = d & 1u ? (uint64_t *)(h->eng + ((d & UINT64_C(0xfffffffff000)) - h->ipa)) : NULL;
+    }
+    return table ? table + ((va >> 12) & 511u) : NULL;
+}
+
+// One page left an address space or changed: forget its shadow entry. A new
+// ASID stands in for the TLB invalidation, which would take a trip through
+// the guest; the other entries are only read again by the hardware.
+static inline PT_NO_SIMD void hvf_drop_leaf(X86HVF *h, unsigned i, uint64_t va)
+{
+    HVFSlot *sl = &h->slots[i];
+    if (!sl->valid || sl->pt_dirty) return;
+    uint64_t *leaf = hvf_leaf(h, i, va);
+    if (!leaf || !(*leaf & 1u)) return;
+    *leaf = 0;
+    sl->asid_dirty = true;
+}
+
+static inline PT_NO_SIMD void hvf_drop_page(X86HVF *h, uint64_t cr3, uint64_t va)
+{
+    h->stats_page[7]++;
+    for (unsigned i = 0; i < HVF_SLOTS; i++)
+        if (h->slots[i].valid && h->slots[i].cr3 == cr3) hvf_drop_leaf(h, i, va);
+}
+
+static inline PT_NO_SIMD bool hvf_maps_writable(X86HVF *h, uint64_t home, uint64_t pfn)
+{
+    unsigned i = (unsigned)(home >> 35) & 31u;
+    uint64_t *leaf = hvf_leaf(h, i, (home & ((UINT64_C(1) << 35) - 1u)) << 12);
+    return leaf && (*leaf & 0x81u) == 1u && ((*leaf & UINT64_C(0xfffffffff000)) >> 12) == pfn;
+}
+
+// Page pfn is now mapped writable at va in slot i.
+static inline void hvf_note_writable(X86HVF *h, unsigned i, uint64_t va, uint64_t pfn)
+{
+    if (!h->rw_home || pfn >= HVF_PAGES) return;
+    uint64_t gen = (uint64_t)h->rw_gen << HVF_RW_SHIFT, old = h->rw_home[pfn];
+    uint64_t home = gen | ((uint64_t)i << 35) | ((va >> 12) & ((UINT64_C(1) << 35) - 1u));
+    if (old == home) return;
+    if ((old >> HVF_RW_SHIFT) == h->rw_gen) {
+        if (old & HVF_RW_MANY) return;
+        if (hvf_maps_writable(h, old, pfn)) home = gen | HVF_RW_MANY;
+    }
+    h->rw_home[pfn] = home;
+}
+
+// Take write access to page pfn away from every address space. Returns false
+// when it is mapped in more places than one: then all mappings have to go.
+static inline PT_NO_SIMD bool hvf_revoke_writable(X86HVF *h, uint64_t pfn)
+{
+    if (!h || h->pt_dirty) return true;
+    if (!h->rw_home || pfn >= HVF_PAGES) return false;
+    uint64_t home = h->rw_home[pfn];
+    if ((home >> HVF_RW_SHIFT) != h->rw_gen) { h->stats_narrow[0]++; return true; }
+    if (home & HVF_RW_MANY) { h->stats_narrow[1]++; return false; }
+    if (hvf_maps_writable(h, home, pfn))
+        hvf_drop_leaf(h, (unsigned)(home >> 35) & 31u, (home & ((UINT64_C(1) << 35) - 1u)) << 12);
+    h->rw_home[pfn] = 0;
+    h->stats_narrow[0]++;
+    return true;
+}
+
+// Before slot sl runs (again): carry out what was asked for since.
+static inline void hvf_settle(X86HVF *h, HVFSlot *sl)
+{
+    if (h->pt_dirty) hvf_flush_all_pt_now(h);
+    else if (sl->asid_dirty) {
+        sl->asid = hvf_alloc_asid(h);
+        sl->asid_dirty = false;
     }
 }
 
@@ -782,6 +946,14 @@ static void hvf_init_trampolines(X86HVF *h)
     word(&e, 0xd2800020u); // movz x0,#1
     word(&e, 0x14000000u | (((int32_t)h->tramp[TRAMP_EXIT] - (int32_t)e.len) & 0x3ffffffu));
 
+    // TRAMP_MISS: a closed block. No lookup, it would lead back here; x1 is
+    // where the block's tail is, plus one. An ordinary miss leaves tmp zero.
+    h->tramp[TRAMP_MISS] = e.len;
+    transfer(&e, true, 1, 20, offsetof(Slice, tmp), 8);
+    transfer(&e, true, 2, 19, RIP, 8);
+    word(&e, 0xd2800000u); // movz x0,#0
+    word(&e, 0x14000000u | (((int32_t)h->tramp[TRAMP_EXIT] - (int32_t)e.len) & 0x3ffffffu));
+
     // TRAMP_X87_LD80: convert 80-bit s->st[w10] to IEEE binary64 in d2.
     // Input: w10 = slot 0..7, x19 = X86System*. Output: d2 = double, w10 = 1(ok)/0(fail).
     // Preserves ALL registers except x1, x2, x10, d2 and NZCV.
@@ -831,6 +1003,7 @@ static void hvf_init_trampolines(X86HVF *h)
     sys_icache_invalidate(h->code, 4u * e.len);
     h->tramp_words = e.len;
     h->code_used = e.len;
+    h->tail_low = HVF_ARENA_WORDS;
 }
 
 // Drop one engine's claim on the shared VM. The last one destroys it.
@@ -967,6 +1140,16 @@ static X86HVF *x86_hvf_ensure(X86HVF **hp, X86Memory *mem)
     h->eng = mmap(NULL, HVF_ENG_SIZE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     h->block_data = calloc((size_t)HVF_SETS * HVF_WAYS, sizeof(HVFBlockData));
     h->alloc_cap = 65536;
+    h->page_head = calloc(HVF_PAGES, sizeof *h->page_head);
+    h->page_links = calloc((size_t)HVF_SETS * HVF_WAYS * 2, sizeof *h->page_links);
+    env = getenv("PT_XNU_PAGE_MAPS");
+    if (!env || atoi(env)) h->page_base = calloc(HVF_PAGES, sizeof *h->page_base);
+    env = getenv("PT_XNU_NARROW"); // 0: any such change drops every mapping
+    if (!env || atoi(env)) h->rw_home = calloc(HVF_PAGES, sizeof *h->rw_home);
+    h->rw_gen = 1;
+    h->ext_lock = OS_UNFAIR_LOCK_INIT;
+    env = getenv("PT_XNU_PAGE_CODE");
+    h->page_lists = h->page_head && h->page_links && !(env && atoi(env) == 0);
     h->alloc_order = calloc(h->alloc_cap, sizeof(HVFAllocEntry));
     if (h->eng == MAP_FAILED || !h->block_data || !h->alloc_order) {
         if (h->eng && h->eng != MAP_FAILED) munmap(h->eng, HVF_ENG_SIZE);
@@ -1094,6 +1277,11 @@ static void x86_hvf_destroy(X86HVF *h)
     free(h->pt_mark);
     free(h->block_data);
     free(h->alloc_order);
+    free(h->page_head);
+    free(h->page_links);
+    free(h->page_base);
+    free(h->rw_home);
+    free(h->unsettled);
     free(h);
 }
 
@@ -1238,6 +1426,31 @@ static inline const HVFAllocEntry *hvf_lookup_abort_block(const X86HVF *h, uint3
     return NULL;
 }
 
+// The instruction cache may still hold what was in the arena. Invalidating is
+// cheap, waiting for it is not, so all changes since the last run share one
+// wait. Only this vCPU runs code from its arena.
+static inline void hvf_sync_code(X86HVF *h)
+{
+#if defined(__aarch64__)
+    if (!h->fresh_count) return;
+    __asm__ volatile("dsb ish");
+    for (unsigned k = 0; k < h->fresh_count; k++) {
+        uintptr_t p = (uintptr_t)(h->code + h->fresh[k].at) & ~(uintptr_t)63;
+        uintptr_t end = (uintptr_t)(h->code + h->fresh[k].at + h->fresh[k].words);
+        for (; p < end; p += 64) __asm__ volatile("ic ivau, %0" :: "r"(p));
+    }
+    __asm__ volatile("dsb ish\n\tisb");
+#endif
+    h->fresh_count = 0;
+}
+
+static inline void hvf_code_written(X86HVF *h, uint32_t at, uint32_t words)
+{
+    if (h->fresh_count == sizeof h->fresh / sizeof *h->fresh) hvf_sync_code(h);
+    h->fresh[h->fresh_count].at = at;
+    h->fresh[h->fresh_count++].words = words;
+}
+
 static inline void hvf_patch_pending(X86HVF *h, uint32_t vtag, uint64_t pc, uint32_t target_word)
 {
     unsigned s = (unsigned)((pc ^ (pc >> LINK_SET_BITS)) & LINK_MASK);
@@ -1247,7 +1460,7 @@ static inline void hvf_patch_pending(X86HVF *h, uint32_t vtag, uint64_t pc, uint
             uint32_t pw = row[k].patch_word;
             int32_t delta = (int32_t)target_word - (int32_t)pw;
             h->code[pw] = 0x14000000u | ((uint32_t)delta & 0x3ffffffu);
-            sys_icache_invalidate(h->code + pw, 4);
+            hvf_code_written(h, pw, 1);
             row[k].valid_tag = 0;
         }
     }
@@ -1318,6 +1531,7 @@ static int hvf_map_page(X86HVF *h, HVFSlot *sl, uint64_t va, uint64_t pa, bool w
     uint64_t old_leaf = l3[l3_idx];
     uint64_t leaf = (pa & ~UINT64_C(4095)) | (UINT64_C(3) << 53) | (UINT64_C(1) << 11) | (writable ? 0x703u : 0x783u);
     l3[l3_idx] = leaf;
+    if (writable) hvf_note_writable(h, si, va, pa >> 12);
     __atomic_thread_fence(__ATOMIC_RELEASE);
     if (status == 2) return 2;
     return (old_leaf & 1u) ? 1 : 0;
