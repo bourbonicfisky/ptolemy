@@ -151,11 +151,25 @@ The primary viewer uses a background disk worker for saved sessions on
 the SMP platform. Set `PT_XNU_ASYNC_COMMIT=0` to compare synchronous
 commits. Headless tests opt in with `PT_XNU_ASYNC_COMMIT=1` or the paired
 test's `--async-commit` flag. Snapshot save and restore are excluded.
-The worker commits one transaction per write with full synchronization.
-The controller holds the command open and suppresses idle clock jumps
-until it observes the result. Interrupt mask changes and acknowledgments
-can proceed while the disk syncs. New commands, flushes and resets still
-wait for the outstanding write. Compare Finder time, USB backlogs and
+With the worker the drive has a write cache, like a real one, and reports
+it to the guest. A write is complete once it is in the save's log, so it
+survives the end of the program. The guest's cache flush commands, which
+its journal and `fsync` depend on, sync the log before they complete, and so
+do standby, sleep and suspend. Writes the guest does not flush are synced in
+the background after a second or a megabyte. These syncs hand the data to
+the Mac's drive in order (`F_BARRIERFSYNC`) without waiting for the drive's
+own cache. If the Mac itself loses power, the save holds the guest's writes
+as an unbroken sequence in their order, and can lack the last ones, even
+some the guest had flushed. A failed background sync is reported by the next flush. A
+guest that turns the cache off gets one synced transaction per write, and so
+does `PT_XNU_WRITE_CACHE=0`. In three alternating pairs Finder started after
+8.6 instead of 10.3 s on two processors, and in two pairs after 11.3 instead
+of 12.5 s on one.
+
+While the worker commits or syncs, the controller holds the command open and
+suppresses idle clock jumps until it observes the result. Interrupt mask
+changes and acknowledgments can proceed meanwhile. New commands, flushes and
+resets still wait for the outstanding command. Compare Finder time, USB backlogs and
 audio warnings alongside commit time.
 `max_service_wait_us` measures host time waiting for the platform lock.
 

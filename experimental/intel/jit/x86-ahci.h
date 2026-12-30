@@ -31,6 +31,10 @@ bool snow_efi_capture(SnowAHCI *, const void *);
 // Only the platform owner may start or reap a write. The worker never
 // accesses guest memory. Keep clock storage alive through detach.
 bool snow_async_enable(SnowAHCI *,X86SMP *);
+// After snow_async_enable: give the drive a write cache. A write is then done
+// once it is in the save's log. The guest's flush commands sync the log, and
+// writes it does not flush are synced within about a second.
+bool snow_write_cache_enable(SnowAHCI *);
 void snow_ahci_poll(SnowAHCI *, bool wait);
 bool snow_attach(SnowAHCI *, const char *);
 bool snow_root_guid(SnowAHCI *, uint8_t guid[16]);

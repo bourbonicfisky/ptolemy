@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <fcntl.h>
+#include <limits.h>
 
 // This backend never follows a backing path. An unsupported image or
 // cluster descriptor fails the request rather than returning fabricated data.
@@ -31,6 +32,9 @@ typedef struct Changed {
 
 typedef struct {
     SnowOverlay *overlay;
+    int log;         // the write-ahead log's own descriptor
+    bool sync;       // a cache flush: sync the log, commit nothing
+    bool checkpoint; // fold the log into the save after this commit
     bool ok;
 #ifdef PT_XNU_PROFILE
     uint64_t elapsed;
@@ -61,6 +65,17 @@ struct SnowDisk {
     uint8_t *pending_header, *pending_rx, *ram;
     uint32_t pending_bytes;
     unsigned pending_slot;
+    // The drive's write cache. A write is committed to the log at once, so
+    // it survives this program; a flush syncs the log with a barrier, so what
+    // a power loss leaves is in order. Each commit has a number: synced is
+    // the last one handed to the drive. Only the platform owner commits,
+    // flushes and starts syncs.
+    bool cached;
+    int log, log_pages;
+    dispatch_group_t syncs;
+    uint64_t written, synced, sync_upto; // synced: atomic
+    uint64_t unsynced_bytes, unsynced_since;
+    bool syncing, sync_failed; // atomic
 #ifdef PT_XNU_PROFILE
     int changes;
     uint64_t started;
@@ -75,6 +90,9 @@ struct SnowDisk {
     // only its validated cluster descriptors, never overlay contents.
     ClusterSlot cache[CLUSTER_CACHE];
 };
+
+enum { LOG_PAGES = 1000, SYNC_BYTES = 1 << 20, INLINE_BYTES = 128 << 10 };
+#define SYNC_AFTER_NS UINT64_C(1000000000)
 
 static uint32_t be32(const uint8_t *p)
 {
@@ -230,6 +248,21 @@ void snow_test_commit_hook(SnowAHCI *a,int (*hook)(void *))
 }
 #endif
 
+#ifdef PT_AHCI_TEST
+static bool (*test_sync)(void);
+void snow_test_sync_hook(bool (*hook)(void)) { test_sync=hook; }
+#endif
+
+// The log's frames are chained by checksum, so whatever part of it reaches
+// the drive replays as a prefix of the guest's writes, never out of order.
+static bool sync_log(int fd)
+{
+#ifdef PT_AHCI_TEST
+    if (test_sync && !test_sync()) return false;
+#endif
+    return !fcntl(fd,F_BARRIERFSYNC,0) || !fsync(fd);
+}
+
 bool snow_async_enable(SnowAHCI *a,X86SMP *clock)
 {
     SnowDisk *d=a->disk;
@@ -245,11 +278,118 @@ static void commit_job(void *context)
 #ifdef PT_XNU_PROFILE
     uint64_t start=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 #endif
-    job->ok=overlay_sql(job->overlay,"COMMIT");
-    if (!job->ok) overlay_sql(job->overlay,"ROLLBACK");
+    if (job->sync) job->ok=sync_log(job->log);
+    else {
+        job->ok=overlay_sql(job->overlay,"COMMIT");
+        if (!job->ok) overlay_sql(job->overlay,"ROLLBACK");
+        // The write is saved either way. A checkpoint that fails is tried
+        // again after the next one.
+        else if (job->checkpoint)
+            sqlite3_wal_checkpoint_v2(job->overlay->db,NULL,SQLITE_CHECKPOINT_PASSIVE,NULL,NULL);
+    }
 #ifdef PT_XNU_PROFILE
     job->elapsed=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-start;
 #endif
+}
+
+static int log_grew(void *context,sqlite3 *db,const char *name,int pages)
+{
+    (void)db; (void)name;
+    ((SnowDisk *)context)->log_pages=pages;
+    return SQLITE_OK;
+}
+
+static bool cache_mode(SnowDisk *d,bool on)
+{
+    if (!overlay_sql(&d->saved,on ? "PRAGMA synchronous=NORMAL" : "PRAGMA synchronous=FULL")) return false;
+    d->cached=on;
+    return true;
+}
+
+bool snow_write_cache_enable(SnowAHCI *a)
+{
+    SnowDisk *d=a->disk;
+    if (!d || !d->commits || d->syncs || a->commands) return false;
+    // SQLite creates the log with its first write and keeps the file until
+    // the save is closed. Nothing takes locks on it. Its name must reach the
+    // drive too: a flush syncs only the file.
+    char path[PATH_MAX];
+    const char *name=sqlite3_db_filename(d->saved.db,"main");
+    struct stat st;
+    if (!name || snprintf(path,sizeof path,"%s-wal",name)>=(int)sizeof path ||
+        !overlay_sql(&d->saved,"UPDATE base_v1 SET fingerprint=fingerprint WHERE id=1")) return false;
+    int fd=open(path,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+    if (fd<0) return false;
+    char *slash=strrchr(path,'/');
+    if (slash) slash[slash==path]=0;
+    int folder=open(slash ? path : ".",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    bool named=folder>=0 && !fsync(folder);
+    if (folder>=0) close(folder);
+    if (!named || fstat(fd,&st) || !S_ISREG(st.st_mode) || !(d->syncs=dispatch_group_create())) { close(fd); return false; }
+    if (!cache_mode(d,true)) {
+        close(fd);
+        dispatch_release(d->syncs);
+        d->syncs=NULL;
+        return false;
+    }
+    d->log=fd;
+    sqlite3_wal_hook(d->saved.db,log_grew,d); // replaces SQLite's own checkpoints
+    return true;
+}
+
+static void mark_synced(SnowDisk *d,uint64_t upto)
+{
+    uint64_t was=__atomic_load_n(&d->synced,__ATOMIC_ACQUIRE);
+    while (was<upto && !__atomic_compare_exchange_n(&d->synced,&was,upto,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {}
+}
+
+static void note_write(SnowDisk *d,uint32_t bytes)
+{
+    if (!d->cached) return;
+    if (d->written==__atomic_load_n(&d->synced,__ATOMIC_ACQUIRE))
+        d->unsynced_since=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    d->written++;
+    d->unsynced_bytes+=bytes;
+}
+
+static void sync_job(void *context)
+{
+    SnowDisk *d=context;
+    if (sync_log(d->log)) mark_synced(d,d->sync_upto);
+    else __atomic_store_n(&d->sync_failed,true,__ATOMIC_RELEASE);
+    __atomic_store_n(&d->syncing,false,__ATOMIC_RELEASE);
+}
+
+// Like a drive emptying its cache when idle: writes the guest does not
+// flush are synced within about a second, without holding up any command.
+static void sync_behind(SnowDisk *d)
+{
+    if (!d->cached || d->written==__atomic_load_n(&d->synced,__ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&d->syncing,__ATOMIC_ACQUIRE)) return;
+    uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (d->unsynced_bytes<SYNC_BYTES && now-d->unsynced_since<SYNC_AFTER_NS) return;
+    d->unsynced_bytes=0;
+    d->unsynced_since=now;
+    d->sync_upto=d->written;
+    __atomic_store_n(&d->syncing,true,__ATOMIC_RELEASE);
+    dispatch_group_async_f(d->syncs,dispatch_get_global_queue(QOS_CLASS_UTILITY,0),d,sync_job);
+}
+
+// Everything the guest wrote was handed to the drive. A sync that failed behind
+// its back is reported once, by the first flush after it.
+static bool cache_clean(SnowDisk *d,bool *ok)
+{
+    *ok=!__atomic_exchange_n(&d->sync_failed,false,__ATOMIC_ACQ_REL);
+    return !*ok || d->written==__atomic_load_n(&d->synced,__ATOMIC_ACQUIRE);
+}
+
+static bool flush_now(SnowDisk *d)
+{
+    bool ok;
+    if (!d->cached || cache_clean(d,&ok)) return !d->cached || ok;
+    if (!sync_log(d->log)) return false;
+    mark_synced(d,d->written);
+    return true;
 }
 
 static bool saved_part(SnowDisk *d,uint64_t page,unsigned at,uint8_t *buf,size_t n,bool write)
@@ -536,7 +676,7 @@ bool snow_root_guid(SnowAHCI *a,uint8_t guid[16])
     return true;
 }
 
-static void identify(uint64_t sectors, bool probe, uint16_t *id)
+static void identify(uint64_t sectors, bool probe, bool cache, bool cached, uint16_t *id)
 {
     id[0] = 0x0040; id[1] = 16383; id[3] = 16; id[6] = 63;
     id[47] = 0x8010; id[49] = 0x0300; id[53] = 7;
@@ -546,6 +686,8 @@ static void identify(uint64_t sectors, bool probe, uint16_t *id)
     id[63] = 7; id[64] = 3;
     id[76] = 6; id[80] = 0x00f0; id[81] = 0x16;
     id[82] = id[85] = 0x4000;
+    if (cache) id[82] |= 0x20; // a write cache, and whether it is on
+    if (cached) id[85] |= 0x20;
     id[83] = id[86] = 0x7400; // LBA48, FLUSH CACHE and FLUSH CACHE EXT
     id[84] = id[87] = 0x4000;
     id[88] = 0x407f;
@@ -559,6 +701,32 @@ static void identify(uint64_t sectors, bool probe, uint16_t *id)
     uint8_t *raw=(uint8_t *)id;
     raw[510]=0xa5;
     for (unsigned i=0;i<511;i++) raw[511]-=raw[i];
+}
+
+// The worker finishes the command. snow_ahci_poll reports it to the guest.
+static void start_job(SnowAHCI *a,X86Memory *m,uint8_t *h,uint8_t *rx,uint32_t bytes)
+{
+    SnowDisk *d=a->disk;
+    d->pending_header=h;
+    d->pending_rx=rx;
+    d->pending_slot=__builtin_ctz(a->port[CI]);
+    d->pending_bytes=bytes;
+    d->ram=m->ram;
+    if (d->clock) __atomic_store_n(&d->clock->disk_wait,1,__ATOMIC_RELEASE);
+    dispatch_group_async_f(d->commits,
+        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),&d->job,commit_job);
+}
+
+static bool flush_cache(SnowAHCI *a,X86Memory *m,uint8_t *h,uint8_t *rx,uint32_t *port)
+{
+    SnowDisk *d=a->disk;
+    bool ok;
+    if (port!=a->port || !d->cached) return true;
+    if (port[CI] & (port[CI]-1)) return flush_now(d);
+    if (cache_clean(d,&ok)) return ok;
+    d->job=(CommitJob){.overlay=&d->saved,.log=d->log,.sync=true};
+    start_job(a,m,h,rx,0);
+    return true;
 }
 
 // Validate the entire scatter list and copy descriptors before DMA.
@@ -575,13 +743,18 @@ static bool issue(SnowAHCI *a, X86Memory *m, uint8_t *h, uint8_t *rx, uint32_t *
     if (!(f[1]&128)) return true; // software reset control FIS
     bool write = false, extended = false;
     switch (op) {
-    case 0xe6: // ATA SLEEP. The virtual disk has no spindle or volatile write cache.
+    case 0xe6: // ATA SLEEP. No spindle to stop, but a drive empties its cache first.
     case 0xe0: // STANDBY IMMEDIATE.
 #ifdef PT_NATIVE_PROBE
         printf("AHCI power command %#x on port %d\n",op,port!=a->port);
 #endif
-        return true;
-    case 0xe7: case 0xea: case 0xef: case 0x91: case 0xc6: return true;
+        return flush_cache(a,m,h,rx,port);
+    case 0xe7: case 0xea: return flush_cache(a,m,h,rx,port);
+    case 0xef: // SET FEATURES: 02h and 82h turn the write cache on and off.
+        if (port!=a->port || !a->disk->syncs || (f[3]&0x7f)!=2) return true;
+        if (f[3]==2) return a->disk->cached || cache_mode(a->disk,true);
+        return flush_now(a->disk) && cache_mode(a->disk,false);
+    case 0x91: case 0xc6: return true;
     case 0xec: break;
     case 0x35: case 0x34: extended=true; write=true; break;
     case 0x25: case 0x24: extended=true; break;
@@ -622,7 +795,7 @@ static bool issue(SnowAHCI *a, X86Memory *m, uint8_t *h, uint8_t *rx, uint32_t *
     }
     if (remaining) return false;
     uint16_t id[256] = {0};
-    if (op == 0xec) identify(capacity,port!=a->port,id);
+    if (op == 0xec) identify(capacity,port!=a->port,port==a->port && a->disk->syncs,port==a->port && a->disk->cached,id);
     SnowOverlay *saved=&a->disk->saved;
     if (write && port==a->port && !saved->db && !prepare_write(a->disk,lba*512,bytes))
         return false;
@@ -659,23 +832,22 @@ static bool issue(SnowAHCI *a, X86Memory *m, uint8_t *h, uint8_t *rx, uint32_t *
     if (cursor.stmt) sqlite3_reset(cursor.stmt);
     if (transaction) {
         SnowDisk *d=a->disk;
-        d->job.overlay=saved;
-        if (d->commits && !(port[CI] & (port[CI]-1))) {
-            d->pending_header=h;
-            d->pending_rx=rx;
-            d->pending_slot=__builtin_ctz(port[CI]);
-            d->pending_bytes=bytes;
-            d->ram=m->ram;
+        d->job=(CommitJob){.overlay=saved,.checkpoint=d->syncs && d->log_pages>=LOG_PAGES};
+        // With the cache on a commit only appends to the log. Do that here:
+        // the worker's answer would arrive up to a millisecond later. But a
+        // sync of the log may hold up an append, and this thread must not wait.
+        bool quick=d->cached && !d->job.checkpoint && bytes<=INLINE_BYTES &&
+            !__atomic_load_n(&d->syncing,__ATOMIC_ACQUIRE);
+        if (d->commits && !quick && !(port[CI] & (port[CI]-1))) {
 #ifdef PT_XNU_PROFILE
             d->changes=changes;
 #endif
-            if (d->clock) __atomic_store_n(&d->clock->disk_wait,1,__ATOMIC_RELEASE);
-            dispatch_group_async_f(d->commits,
-                dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),&d->job,commit_job);
+            start_job(a,m,h,rx,bytes);
             return true;
         }
         commit_job(&d->job);
         if (!d->job.ok) return false;
+        note_write(d,bytes);
 #ifdef PT_XNU_PROFILE
         a->commit_ns+=d->job.elapsed;
         if (d->job.elapsed>a->max_commit_ns) a->max_commit_ns=d->job.elapsed;
@@ -727,9 +899,14 @@ static void finish_slot(SnowAHCI *a,uint8_t *ram,unsigned slot,uint32_t *p,uint8
 void snow_ahci_poll(SnowAHCI *a,bool wait)
 {
     SnowDisk *d=a->disk;
-    if (!d || !d->pending_header) return;
+    if (!d) return;
+    if (!d->pending_header) { sync_behind(d); return; }
     if (dispatch_group_wait(d->commits,wait ? DISPATCH_TIME_FOREVER : DISPATCH_TIME_NOW)) return;
-    if (d->job.ok) {
+    if (d->job.sync) {
+        // No command could write while the flush was outstanding.
+        if (d->job.ok) mark_synced(d,d->written);
+    } else if (d->job.ok) {
+        note_write(d,d->pending_bytes);
         a->written_sectors+=d->pending_bytes/512;
         memcpy(d->pending_header+4,&d->pending_bytes,4);
         if (a->ram_written)
@@ -739,7 +916,7 @@ void snow_ahci_poll(SnowAHCI *a,bool wait)
     uint64_t elapsed=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-d->started;
     a->service_ns+=elapsed;
     if (elapsed>a->max_service_ns) a->max_service_ns=elapsed;
-    if (d->job.ok) {
+    if (d->job.ok && !d->job.sync) {
         a->write_ns+=elapsed;
         a->commit_ns+=d->job.elapsed;
         if (d->job.elapsed>a->max_commit_ns) a->max_commit_ns=d->job.elapsed;
@@ -798,8 +975,9 @@ bool snow_ahci_power_loss(SnowAHCI *a)
     // Reset discards port status, so propagate a failed commit separately.
     unsigned failures=a->failures;
     snow_ahci_poll(a,true);
+    bool flushed=!a->disk || flush_now(a->disk);
     reset(a);
-    return a->failures==failures;
+    return flushed && a->failures==failures;
 }
 
 static bool mmio(X86Bus *bus, X86Memory *mem, uint64_t pa, unsigned bytes, uint64_t *v, bool store)
@@ -961,6 +1139,12 @@ bool snow_detach(SnowAHCI *a)
             if (a->disk->clock) __atomic_store_n(&a->disk->clock->disk_wait,0,__ATOMIC_RELEASE);
         }
         dispatch_release(a->disk->commits);
+    }
+    if (a->disk->syncs) {
+        dispatch_group_wait(a->disk->syncs,DISPATCH_TIME_FOREVER);
+        ok=!a->disk->sync_failed && ok;
+        dispatch_release(a->disk->syncs);
+        close(a->disk->log);
     }
     if (ok && a->disk->saved.db && a->disk->nvram_dirty)
         ok=snow_nvram_store(a->disk);

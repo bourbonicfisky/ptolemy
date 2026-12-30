@@ -94,7 +94,8 @@ static bool overlay_open(SnowOverlay *o,const char *path,int base)
         sqlite3_step(identity)==(fresh ? SQLITE_DONE : SQLITE_ROW);
     sqlite3_finalize(identity);
     // Change journal mode only after checking the base fingerprint under
-    // the exclusive lock. Keep FULL sync and one commit per ATA write.
+    // the exclusive lock. One commit per ATA write, with FULL sync unless
+    // snow_write_cache_enable leaves the syncs to the guest's flushes.
     // SQLite checkpoints the WAL when the last connection closes. A
     // crashed session must reopen with its sidecar in the same directory.
     ok=ok && overlay_sql(o,"COMMIT") &&

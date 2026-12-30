@@ -4,6 +4,7 @@
 #include "xnu-usb.h"
 #include <assert.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -13,6 +14,7 @@
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <time.h>
+#include <dispatch/dispatch.h>
 
 static uint8_t ram[32768+1024*1024];
 static X86Memory mem = { .ram=ram, .size=sizeof(ram) };
@@ -107,6 +109,236 @@ static void start(const char *path)
     reg(0x114,0xffffffff);
     reg(0x118,17);
 }
+
+#ifdef PT_AHCI_TEST
+void snow_test_commit_hook(SnowAHCI *,int (*)(void *));
+void snow_test_sync_hook(bool (*)(void));
+static unsigned syncs; // atomic
+static bool count_sync(void) { __atomic_fetch_add(&syncs,1,__ATOMIC_SEQ_CST); return true; }
+static bool fail_sync(void) { __atomic_fetch_add(&syncs,1,__ATOMIC_SEQ_CST); return false; }
+static dispatch_semaphore_t sync_entered,sync_resume;
+static bool hold_sync(void)
+{
+    dispatch_semaphore_signal(sync_entered);
+    dispatch_semaphore_wait(sync_resume,DISPATCH_TIME_FOREVER);
+    return true;
+}
+static int refuse(void *context) { (void)context; return 1; }
+
+static void plain(unsigned cmd,unsigned feature)
+{
+    put(ram+4096,5);
+    put(ram+4104,12288);
+    put(ram+12288,0x8027 | cmd<<16 | feature<<24);
+    reg(0x138,1);
+}
+
+static void flush(unsigned cmd,bool works)
+{
+    unsigned failed=board.failures;
+    plain(cmd,0);
+    snow_ahci_poll(&board,true);
+    assert(!board.port[14] && board.failures==failed+!works && board.port[8]==(works ? 0x50 : 0x451));
+}
+
+static void fill(unsigned lba,unsigned value)
+{
+    for (unsigned i=0;i<512;i+=4) put(ram+16384+i,value);
+    issue(0x35,lba,16384);
+}
+
+static unsigned sector(unsigned lba)
+{
+    issue(0x25,lba,16384);
+    unsigned value;
+    memcpy(&value,ram+16384,4);
+    for (unsigned i=0;i<512;i+=4) assert(!memcmp(ram+16384+i,&value,4)); // never torn
+    return value;
+}
+
+static void copy_file(const char *from,const char *to,off_t length,bool garbage)
+{
+    int in=open(from,O_RDONLY),out=open(to,O_RDWR|O_CREAT|O_TRUNC,0600);
+    assert(in>=0 && out>=0);
+    uint8_t b[4096];
+    off_t at=0;
+    for (ssize_t n;(n=read(in,b,sizeof b))>0;at+=n) {
+        for (ssize_t i=0;i<n;i++) if (at+i>=length) b[i]=garbage ? (uint8_t)(i*37+at) : 0;
+        ssize_t keep=garbage || at+n<=length ? n : length>at ? (ssize_t)(length-at) : 0;
+        assert(write(out,b,(size_t)keep)==keep);
+    }
+    close(in); close(out);
+}
+
+static uint16_t identify_word(unsigned word)
+{
+    issue(0xec,0,16384);
+    uint16_t v;
+    memcpy(&v,ram+16384+2*word,2);
+    return v;
+}
+
+static void check_write_cache(const char *path,const char *overlay)
+{
+    static X86SMP clock;
+    char wal[PATH_MAX],cut[]="cut.XXXXXX",cutwal[sizeof cut+4];
+    snprintf(wal,sizeof wal,"%s-wal",overlay);
+    snow_test_sync_hook(count_sync);
+    start(path);
+    assert(snow_save_changes(&board,overlay));
+    assert(!snow_write_cache_enable(&board)); // needs the worker
+    assert(snow_async_enable(&board,&clock));
+    assert(!(identify_word(82)&0x20) && !(identify_word(85)&0x20));
+    assert(!snow_write_cache_enable(&board)); // only before the first command
+    assert(snow_detach(&board));
+    start(path);
+    assert(snow_save_changes(&board,overlay) && snow_async_enable(&board,&clock) && snow_write_cache_enable(&board));
+    assert((identify_word(82)&0x20) && (identify_word(85)&0x20));
+    // A write is done at once and reads back. Only the flush syncs, and a
+    // flush with nothing new does not.
+    fill(4,1000);
+    assert(!clock.disk_wait && !board.port[14] && board.written_sectors==1 && !syncs);
+    assert(sector(4)==1000);
+    plain(0xea,0);
+    assert(clock.disk_wait && board.port[14]==1);
+    snow_ahci_poll(&board,true);
+    assert(!clock.disk_wait && !board.port[14] && syncs==1 && board.written_sectors==1);
+    flush(0xe7,true);
+    assert(syncs==1);
+    fill(4,1001); flush(0xe0,true); assert(syncs==2);
+    fill(4,1002); flush(0xe6,true); assert(syncs==3);
+    fill(4,1003); assert(snow_ahci_power_loss(&board) && syncs==4);
+    reg(4,0x80000002); reg(0x100,4096); reg(0x108,8192); reg(0x114,0xffffffff); reg(0x118,17);
+    // A refused commit fails at once and changes nothing.
+    snow_test_commit_hook(&board,refuse);
+    fill(4,7);
+    assert(board.failures==1 && board.port[8]==0x451);
+    snow_test_commit_hook(&board,NULL);
+    assert(sector(4)==1003);
+    // A failed flush is an error, and the next one tries again.
+    fill(4,1004);
+    snow_test_sync_hook(fail_sync);
+    flush(0xea,false);
+    snow_test_sync_hook(count_sync);
+    syncs=0;
+    flush(0xea,true);
+    assert(syncs==1);
+    // Unflushed writes are synced on their own, not before their time.
+    fill(4,1005);
+    snow_ahci_poll(&board,false);
+    assert(syncs==1);
+    for (unsigned i=0;i<300 && __atomic_load_n(&syncs,__ATOMIC_SEQ_CST)==1;i++) {
+        usleep(10000);
+        snow_ahci_poll(&board,false);
+        assert(!clock.disk_wait);
+    }
+    assert(__atomic_load_n(&syncs,__ATOMIC_SEQ_CST)==2);
+    // If that one fails, the next flush says so, once.
+    snow_test_sync_hook(fail_sync);
+    fill(4,1006);
+    for (unsigned i=0;i<300 && __atomic_load_n(&syncs,__ATOMIC_SEQ_CST)==2;i++) {
+        usleep(10000);
+        snow_ahci_poll(&board,false);
+    }
+    usleep(20000);
+    snow_test_sync_hook(count_sync);
+    flush(0xea,false);
+    flush(0xea,true);
+    // While one runs, a write goes to the worker instead of risking a wait
+    // here, and is not taken for synced when that sync ends.
+    sync_entered=dispatch_semaphore_create(0);
+    sync_resume=dispatch_semaphore_create(0);
+    snow_test_sync_hook(hold_sync);
+    fill(4,1006);
+    for (unsigned i=0;i<300;i++) {
+        usleep(10000);
+        snow_ahci_poll(&board,false);
+        if (!dispatch_semaphore_wait(sync_entered,DISPATCH_TIME_NOW)) break;
+        assert(i<299);
+    }
+    fill(8,1006);
+    assert(clock.disk_wait && board.port[14]==1);
+    snow_ahci_poll(&board,true);
+    assert(!clock.disk_wait && sector(8)==1006);
+    snow_test_sync_hook(count_sync);
+    dispatch_semaphore_signal(sync_resume);
+    syncs=0;
+    flush(0xea,true);
+    assert(syncs==1);
+    for (unsigned i=0;;i++) {
+        fill(4,1006);
+        if (!clock.disk_wait) break;
+        snow_ahci_poll(&board,true);
+        usleep(10000);
+        assert(i<300);
+    }
+    flush(0xea,true);
+    dispatch_release(sync_entered);
+    dispatch_release(sync_resume);
+    // With the cache turned off every write waits for its sync again.
+    plain(0xef,0x82);
+    assert(board.port[8]==0x50 && !(identify_word(85)&0x20) && (identify_word(82)&0x20));
+    fill(4,1007);
+    assert(clock.disk_wait && board.port[14]==1);
+    snow_ahci_poll(&board,true);
+    assert(!clock.disk_wait && sector(4)==1007);
+    syncs=0;
+    flush(0xea,true);
+    assert(!syncs);
+    plain(0xef,2);
+    assert(identify_word(85)&0x20);
+    assert(snow_detach(&board) && !clock.disk_wait && access(wal,F_OK));
+    puts("PASS drive write cache: flush, standby, sleep, failed and late syncs, cache off");
+    // Cut the power: anything may be missing or damaged after the part of
+    // the log that was synced. What was flushed must be there, and later
+    // writes only in order. Two sectors on different pages count up in turn.
+    start(path);
+    assert(snow_save_changes(&board,overlay) && snow_async_enable(&board,&clock) && snow_write_cache_enable(&board));
+    fill(4,0); fill(8,0);
+    for (unsigned n=1;n<=20;n++) { fill(4,n); fill(8,n); }
+    flush(0xea,true);
+    struct stat st,end;
+    assert(!stat(wal,&st));
+    for (unsigned n=21;n<=60;n++) { fill(4,n); fill(8,n); }
+    assert(!stat(wal,&end) && end.st_size>st.st_size && board.failures==0);
+    int temp=mkstemp(cut);
+    assert(temp>=0);
+    close(temp);
+    snprintf(cutwal,sizeof cutwal,"%s-wal",cut);
+    SnowAHCI running=board;
+    X86SMP *was=&clock;
+    unsigned seen=0;
+    srandom(7);
+    for (unsigned k=0;k<60;k++) {
+        off_t length=k==0 ? st.st_size : k==1 ? end.st_size : st.st_size+random()%(end.st_size-st.st_size);
+        copy_file(overlay,cut,INT64_MAX,false);
+        copy_file(wal,cutwal,length,k&1);
+        start(path);
+        assert(snow_save_changes(&board,cut));
+        unsigned a=sector(4),b=sector(8);
+        assert(b>=20 && a<=60 && (a==b || a==b+1));
+        if (k==1) assert(a==60 && b==60);
+        if (a>20 && a<60) seen++;
+        assert(!board.failures && snow_detach(&board));
+    }
+    assert(seen>30);
+    unlink(cut);
+    board=running;
+    // Enough writes to fold the log into the save several times over.
+    for (unsigned n=61;n<=3000;n++) { fill(4,n); snow_ahci_poll(&board,true); fill(8,n); snow_ahci_poll(&board,true); }
+    assert(!stat(wal,&end) && end.st_size<3000*4096 && !was->disk_wait);
+    assert(!board.failures && snow_detach(&board));
+    start(path);
+    assert(snow_save_changes(&board,overlay));
+    assert(sector(4)==3000 && sector(8)==3000);
+    // Leave the disk as the checks after this one expect it.
+    memset(ram+16384,0x56,512);
+    issue(0x35,4,16384);
+    assert(!board.failures && snow_detach(&board));
+    snow_test_sync_hook(NULL);
+    puts("PASS power cuts keep flushed writes and only whole later ones in order; log checkpoints");
+}
+#endif
 
 static void check_dma_map(const char *path)
 {
@@ -227,7 +459,6 @@ static void bench_overlay(void)
 }
 
 #ifdef PT_AHCI_TEST
-#include <dispatch/dispatch.h>
 extern void snow_test_commit_hook(SnowAHCI *,int (*)(void *));
 static dispatch_semaphore_t entered, resume;
 static int veto(void *unused) { (void)unused; return 1; }
@@ -669,6 +900,9 @@ int main(int argc, char **argv)
     puts("PASS sleep drains pending DMA and reports failed commits before controller reset");
 #endif
     puts("PASS pending AHCI write, commit veto, ordered DMA and detach drain");
+#ifdef PT_AHCI_TEST
+    check_write_cache(path,overlay);
+#endif
     // A short saved blob is corruption, never a hole in the overlay.
     assert(sqlite3_open(overlay,&db)==SQLITE_OK);
     // Exercise indexed reads without a startup bitmap on a large save.

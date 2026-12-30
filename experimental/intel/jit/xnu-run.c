@@ -2466,7 +2466,13 @@ int main(int argc, char **argv)
 #endif
         if (!check && smp_active && overlay && use_worker &&
             !getenv("PT_XNU_SAVE_SNAPSHOT") && !getenv("PT_XNU_LOAD_SNAPSHOT") &&
-            snow_async_enable(board,&smp_state)) puts("AHCI asynchronous saved writes enabled");
+            snow_async_enable(board,&smp_state)) {
+            puts("AHCI asynchronous saved writes enabled");
+            // PT_XNU_WRITE_CACHE=0 syncs every write instead.
+            const char *cache=getenv("PT_XNU_WRITE_CACHE");
+            if (!(cache && !strcmp(cache,"0")) && snow_write_cache_enable(board))
+                puts("AHCI write cache enabled");
+        }
         snow_usb_init(&machine,&mem);
 #ifdef PT_SNOW_MEDIA
         pthread_mutex_lock(&xnu_media_lock);
