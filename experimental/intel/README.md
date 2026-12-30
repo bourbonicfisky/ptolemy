@@ -1074,10 +1074,10 @@ The [launcher preview](../../../VM-Tests/evidence/native140/launcher.png)
 uses example machines. The viewer uses the Native 139 CPU and devices,
 with the same [limitations](#native-139-arm64-snow-leopard-desktop).
 
-The default product build includes the native viewer and omits the legacy
-runtime. An explicit PT_PRODUCT_SNOW_ENGINE build selects the old path at
-compile time. There is no runtime fallback. To reproduce the local app
-from the repository root, run
+Since then the app has Snow Leopard only when built with PT_XNU_PRIMARY=1
+(see [NATIVE-OPTICS.md](NATIVE-OPTICS.md)). At the time the default build
+included the native viewer, and the local app was made from the repository
+root with
 
 ```sh
 PT_PRODUCT_LABEL=Native-140 PT_PRODUCT_BUNDLE_ID=org.ptolemy.experimental.native140 sh tools/build-product.sh --test

@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 if [ -n "${PT_PRODUCT_ENGINE:-}" ]; then python3 tools/check-product-engine.py "$PT_PRODUCT_ENGINE"; fi
 # Start from an empty bundle, so a build without private inputs never keeps an earlier epicycle/ROM/Tools
 # and codesign never meets a stale file's extended attributes.
-if [ -e build/Ptolemy.app ]; then rm -rf build/Ptolemy.app; fi
+rm -rf build/Ptolemy.app
 mkdir -p build/product/modules build/Ptolemy.app/Contents/MacOS build/Ptolemy.app/Contents/Resources
 # About Ptolemy and its puzzle: Objective-C shared with the engine and Ptolemy Tools (guest/agent/about.h).
 clang -x objective-c -fobjc-arc -O2 -Wall -Wextra -Werror -target arm64-apple-macos15 -c guest/agent/about.h -o build/product/about.o
@@ -21,8 +21,9 @@ cp -X product/Info.plist build/Ptolemy.app/Contents/Info.plist
 if [ -n "${PT_PRODUCT_BUNDLE_ID:-}" ]; then
     plutil -replace CFBundleIdentifier -string "$PT_PRODUCT_BUNDLE_ID" build/Ptolemy.app/Contents/Info.plist
 fi
-sh experimental/intel/build-native-snow.sh --product build/Ptolemy.app/Contents/MacOS
+# PT_XNU_PRIMARY=1 adds the experimental Snow Leopard machines (experimental/intel): their viewer and guest tools.
 if [ "${PT_XNU_PRIMARY:-0}" = 1 ]; then
+    sh experimental/intel/build-native-snow.sh --product build/Ptolemy.app/Contents/MacOS
     mv build/Ptolemy.app/Contents/MacOS/guest-share build/Ptolemy.app/Contents/Resources/guest-share
     if [ -f build/Ptolemy.app/Contents/MacOS/ptvideo.zip ]; then
         mv build/Ptolemy.app/Contents/MacOS/ptvideo.zip build/Ptolemy.app/Contents/Resources/

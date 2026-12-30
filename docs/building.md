@@ -137,6 +137,9 @@ cannot start a machine.
   (`~/Library/Application Support/Ptolemy/optics-programs.bin`): shipped with the app, its shaders are compiled at a
   machine's first start, before the systems ask for them.
 - `PT_PRODUCT_LABEL` puts a build label ("rc1") into the launcher's title.
+- `PT_XNU_PRIMARY=1` adds the experimental Snow Leopard machines, which the app otherwise leaves out. It needs an Optics
+  archive in `PT_XNU_OPTICS`; [experimental/intel/README.md](../experimental/intel/README.md) and
+  [NATIVE-OPTICS.md](../experimental/intel/NATIVE-OPTICS.md) describe it.
 
 The app needs macOS 15 Sequoia or later.
 

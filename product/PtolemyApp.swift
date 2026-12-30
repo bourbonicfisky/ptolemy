@@ -52,7 +52,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         }
         _ = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.updateCard() }
         reload()
-        if snowDisk != nil { index = urls.count + activeSnow; refresh() }
+        if NativeSnow.available, snowDisk != nil { index = urls.count + activeSnow; refresh() }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         if let url = pendingPackage {
@@ -102,7 +102,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         syncSnowMenu()
     }
     private func syncSnowMenu() {
-        guard let menu = NSApp.mainMenu?.item(withTitle: "Machine")?.submenu else { return }
+        guard let menu = NSApp.mainMenu?.item(withTitle: PT("Machine"))?.submenu else { return }
         func walk(_ items: [NSMenuItem]) {
             for item in items {
                 switch item.action {
@@ -119,7 +119,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         walk(menu.items)
     }
     #else
-    private var snowCount: Int { 1 }
+    private var snowCount: Int { 0 }
     private var activeSnow: Int { 0 }
     #endif
     private var onSnow: Bool { index >= urls.count && index < urls.count + snowCount }
@@ -184,10 +184,6 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
                                  state: live ? PT("Running") : machine.disk == nil ? PT("Choose a disk") : PT("Stopped"),
                                  running: live, snow: true))
         }
-        #else
-        rows.append(RowModel(guest: nil, name: "Snow Leopard", system: snowDisk?.lastPathComponent ?? "Mac OS X 10.6",
-                             state: intel != nil ? PT("Running") : snowDisk == nil ? PT("Choose a disk") : PT("Stopped"),
-                             running: intel != nil, snow: true))
         #endif
         ui.sidebar.set(rows, selected: index)
         updateCard()
@@ -586,6 +582,8 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
                 return item.action == #selector(insertRecent(_:)) ||
                     NativeSnow.canSend((item as? NSMenuItem)?.representedObject as? String ?? "", to: intel)
             }
+            // The PowerPC engine has no such command.
+            if (item as? NSMenuItem)?.representedObject as? String == "forcequit" { return false }
             #endif
             lock.lock()
             defer { lock.unlock() }
@@ -1039,8 +1037,13 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
     private func pick() {
         guard !busy else { return }
         let p = NSOpenPanel()
-        p.title = PT("Choose an installer or a Snow Leopard disk")
-        // Unknown disk extensions may have no registered UTI. Validate after selection.
+        if NativeSnow.available {
+            // Unknown disk extensions may have no registered UTI. Validate after selection.
+            p.title = PT("Choose an installer or a Snow Leopard disk")
+        } else {
+            p.title = PT("Choose a PowerPC Mac OS 9, Jaguar, Panther, Tiger or Leopard Install Disc Image")
+            p.allowedContentTypes = [.diskImage, UTType(filenameExtension: "iso") ?? .data]
+        }
         p.allowsMultipleSelection = false
         p.beginSheetModal(for: form?.window ?? window) { if $0 == .OK, let url = p.url { self.choose(url) } }
     }
@@ -1052,7 +1055,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         guard !busy, let active = form else { return }
         installer = nil
         identity = nil
-        if url.pathExtension.lowercased() == "qcow2" {
+        if NativeSnow.available, url.pathExtension.lowercased() == "qcow2" {
             openSnowFromForm(url)
             return
         }
@@ -1065,7 +1068,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
                     identity = classic  // HFS Standard: never attached (macOS mounts none)
                 } else {
                     let image = try ImageMount(image: url, readOnly: true)
-                    if SnowMedia.isSnowInstaller(image.volume) {
+                    if NativeSnow.available, SnowMedia.isSnowInstaller(image.volume) {
                         try image.close()
                         DispatchQueue.main.async { if self.form === active { self.openSnowFromForm(nil, installer: url) } }
                         return
@@ -1489,7 +1492,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
     func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         ui.stage.dropTarget = false
         guard let url = droppedImage(sender) else { return false }
-        if url.pathExtension.lowercased() == "qcow2" {
+        if NativeSnow.available, url.pathExtension.lowercased() == "qcow2" {
             guard intel == nil else { return false }
             openSnowFromForm(url)
         } else {

@@ -743,7 +743,9 @@ final class MachineCell: NSTableCellView {
 /* The sidebar: the machines in the system's source list (selection, arrow keys, VoiceOver are the table's own). */
 final class SidebarController: NSViewController, NSTableViewDataSource, NSTableViewDelegate {
     private let table = NSTableView(), scroll = NSScrollView()
-    private let foot = NSTextField(wrappingLabelWithString: PT("Drop an installer or a Snow Leopard disk (.qcow2) here to open it."))
+    private let foot = NSTextField(wrappingLabelWithString: NativeSnow.available
+        ? PT("Drop an installer or a Snow Leopard disk (.qcow2) here to open it.")
+        : PT("Drop a Mac OS 9, Jaguar, Panther, Tiger or Leopard install disc image onto the window to add a machine."))
     private var rows = [RowModel](), setting = false
     var selected: ((Int) -> Void)?
     var moved: ((Int, Int) -> Void)?  // a row dragged from one place to the gap before another
@@ -945,7 +947,9 @@ final class NewMachineForm: NSObject {
     let network = networkPicker(.gateway)
     let window: NSWindow
     let name = NSTextField(string: "Tiger"),
-        chosen = NSTextField(wrappingLabelWithString: PT("Choose an installer or an existing Snow Leopard disk (.qcow2).")),
+        chosen = NSTextField(wrappingLabelWithString: NativeSnow.available
+            ? PT("Choose an installer or an existing Snow Leopard disk (.qcow2).")
+            : PT("Choose a Mac OS 9, Jaguar, Panther, Tiger or Leopard install disc image, or drop it onto the window.")),
         diskLabel = NSTextField(labelWithString: PT("40 GB")),
         slider = NSSlider(value: 40, minValue: 8, maxValue: 2047, target: nil, action: nil)
     var choose: (() -> Void)?, create: (() -> Void)?, cancel: (() -> Void)?
@@ -955,7 +959,7 @@ final class NewMachineForm: NSObject {
         super.init()
         let title = NSTextField(labelWithString: PT("New Machine"))
         title.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
-        let pick = NSButton(title: PT("Choose Disk or Installer…"), target: self, action: #selector(pressChoose))
+        let pick = NSButton(title: NativeSnow.available ? PT("Choose Disk or Installer…") : PT("Choose Install DVD…"), target: self, action: #selector(pressChoose))
         let no = NSButton(title: PT("Cancel"), target: self, action: #selector(pressCancel))
         let yes = NSButton(title: PT("Create and Install"), target: self, action: #selector(pressCreate))
         yes.keyEquivalent = "\r"
@@ -978,7 +982,7 @@ final class NewMachineForm: NSObject {
         source.orientation = .vertical
         source.alignment = .leading
         source.spacing = 6
-        let grid = NSGridView(views: [[head(PT("Image:")), source], [head(PT("Name:")), name], [head(PT("Disk size:")), disk], [head(PT("Network:")), network]])
+        let grid = NSGridView(views: [[head(NativeSnow.available ? PT("Image:") : PT("Install DVD:")), source], [head(PT("Name:")), name], [head(PT("Disk size:")), disk], [head(PT("Network:")), network]])
         grid.rowSpacing = 14
         grid.columnSpacing = 10
         grid.column(at: 0).xPlacement = .trailing
@@ -1327,8 +1331,10 @@ func mainMenu(target: AnyObject) -> NSMenu {
                 item(PT("Show All"), #selector(NSApplication.unhideAllApplications(_:))), .separator(),
                 item(PT("Quit Ptolemy"), #selector(NSApplication.terminate(_:)), "q"),
             ]))
+    #if SNOW_PRIMARY
     bar.items.first?.submenu?.insertItem(
         item(PT("Choose AppleSMC File…"), #selector(PtolemyApp.chooseSnowSMC), to: target), at: 3)
+    #endif
     bar.addItem(
         menu(
             PT("File"),
@@ -1354,14 +1360,12 @@ func mainMenu(target: AnyObject) -> NSMenu {
         menu(
             PT("Machine"),
             [
-                item(PT("Start"), #selector(PtolemyApp.primaryAction), "r", to: target),
-                item(PT("Open Snow Leopard…"), #selector(PtolemyApp.openIntel), "", to: target), .separator(),
+                item(PT("Start"), #selector(PtolemyApp.primaryAction), "r", to: target), .separator(),
                 // The running machine's own commands (owner 6.12): its window may be in full screen on another desktop,
                 // where the menu bar is the guest's. Each item carries the engine's command (guest_window_macos.m).
                 command(PT("Show the Machine"), "show"), command(PT("Pause or Resume"), "pause"),
                 command(PT("CPU Speed…"), "cpu-speed"), command(PT("Restart"), "reset"),
-                command(PT("Shut Down"), "shutdown"), command(PT("Force Quit Applications"), "forcequit"), .separator(),
-                command(PT("Insert Disk Image…"), "insert"), recent,
+                command(PT("Shut Down"), "shutdown"), .separator(), command(PT("Insert Disk Image…"), "insert"), recent,
                 command(PT("Eject CD/DVD"), "eject-cd"), command(PT("Eject Disk Image"), "eject-disk"), .separator(),
                 command(PT("Send Files to the Machine…"), "files"), command(PT("Get Files from the Machine"), "export"),
                 .separator(), command(PT("Full Screen On or Off"), "fullscreen"), command(PT("Move to Other Display"), "display"),
@@ -1376,6 +1380,10 @@ func mainMenu(target: AnyObject) -> NSMenu {
         return entry
     }
     let machine = bar.item(withTitle: PT("Machine"))?.submenu
+    if let machine, let at = machine.items.firstIndex(where: { $0.representedObject as? String == "shutdown" }) {
+        machine.insertItem(command(PT("Force Quit Applications"), "forcequit"), at: at + 1)
+    }
+    machine?.insertItem(item(PT("Open Snow Leopard…"), #selector(PtolemyApp.openIntel), "", to: target), at: 1)
     machine?.insertItem(menu(PT("Snow Leopard Resolution"), choices), at: 2)
     machine?.insertItem(item(PT("Snow Leopard Setup…"), #selector(PtolemyApp.setupSnow), to: target), at: 2)
     let save = item(PT("Allow Snow Leopard Changes"), #selector(PtolemyApp.toggleSnowChanges(_:)), to: target)
@@ -1469,6 +1477,12 @@ enum SnowWeb: String, CaseIterable {
 }
 
 enum NativeSnow {
+    /// Only a build made with PT_XNU_PRIMARY=1 has the Snow Leopard machines and their viewer.
+    #if SNOW_PRIMARY
+    static let available = true
+    #else
+    static let available = false
+    #endif
     static let scaleKey = "NativeSnowRenderScale"
     static func scale(_ value: String?) -> String {
         guard let value, renderScales.contains(value) else { return "1" }

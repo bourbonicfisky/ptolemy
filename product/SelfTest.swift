@@ -289,7 +289,9 @@ func productSelfTest() throws {
         try check(SnowMedia.isSnowInstaller(root) == (v == "10.6" || v == "10.6.8"), "Route installer by version")
     }
     try fm.removeItem(at: root.appendingPathComponent("System"))
-    try check(Bundle.main.url(forAuxiliaryExecutable: "ptolemy-snow") != nil, "Missing native viewer")
+    try check(
+        (Bundle.main.url(forAuxiliaryExecutable: "ptolemy-snow") != nil) == NativeSnow.available,
+        "The native viewer belongs in a build with Snow Leopard, and only there")
     try check(Bundle.main.url(forResource: "boot-snow", withExtension: "sh", subdirectory: "Intel") == nil, "Legacy boot script in native bundle")
     print("PASS: Snow Leopard media routing, disk validation and setup")
     func reject(_ body: () throws -> Void) throws {

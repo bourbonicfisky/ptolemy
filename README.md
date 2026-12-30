@@ -69,7 +69,7 @@ If you miss your Power Mac G4 or PowerBook G4, Ptolemy gives you one back, in a 
 
 ### Experimental: Snow Leopard on an Intel Mac
 
-This branch (`experimental/intel-mac`) also starts Mac OS X 10.6 Snow Leopard for Intel, unmodified, on an emulated
+Built with `PT_XNU_PRIMARY=1`, Ptolemy also starts Mac OS X 10.6 Snow Leopard for Intel, unmodified, on an emulated
 Intel Mac: x86 code translated to ARM64, one or two processors, a Radeon X1600 drawn with Metal, USB Ethernet, sound,
 the camera, the clipboard, files both ways, live disk images, sleep and restart. It installs from a retail disc image
 and has its own machines in the launcher. It is not part of the 1.0 download. What works, what does not and how to
