@@ -214,10 +214,12 @@ static int nd_ohci_iso_out(PtOhci *o, uint8_t *ed, uint32_t info, uint32_t at, u
     if (!at || (at & 31) || ((info >> 11) & 3) != 1 || (info & 0x2000))
         return nd_ohci_fault(o);
     uint8_t *td = pt_ram_use(o->ram, at, 32, 1, &busy);
-    if (!td) return busy ? 0 : nd_ohci_fault(o);
+    if (!td)
+        return busy ? 0 : nd_ohci_fault(o);
     uint32_t flags = pt_read_le(td, 4), next = pt_read_le(td + 8, 4);
     unsigned last = flags >> 24 & 7, i = (uint16_t)(o->reg[15] - flags);
-    if (i >= 0x8000) return 0;
+    if (i >= 0x8000)
+        return 0;
     (*budget)--;
     unsigned cc = 14;
     if (i <= last) {
@@ -225,7 +227,8 @@ static int nd_ohci_iso_out(PtOhci *o, uint8_t *ed, uint32_t info, uint32_t at, u
         uint32_t first = pt_read_le(td + 4, 4) & ~4095u, be = pt_read_le(td + 12, 4);
         uint32_t second = be & ~4095u;
         unsigned start = pt_read_le(psw, 2);
-        if ((start & 0xe000) != 0xe000) return 0;
+        if ((start & 0xe000) != 0xe000)
+            return 0;
         start &= 8191;
         unsigned end = (be & 4095) + 1 + (second != first ? 4096 : 0);
         unsigned stop = i == last ? end : pt_read_le(psw + 2, 2) & 8191;
@@ -235,22 +238,27 @@ static int nd_ohci_iso_out(PtOhci *o, uint8_t *ed, uint32_t info, uint32_t at, u
         uint8_t packet[1024];
         for (unsigned pos = start; pos < stop;) {
             unsigned count = stop - pos;
-            if (pos < 4096 && stop > 4096) count = 4096 - pos;
+            if (pos < 4096 && stop > 4096)
+                count = 4096 - pos;
             uint32_t addr = (pos < 4096 ? first : second) + (pos & 4095);
             uint8_t *src = pt_ram_use(o->ram, addr, count, 0, &busy);
-            if (!src) return busy ? 0 : nd_ohci_fault(o);
+            if (!src)
+                return busy ? 0 : nd_ohci_fault(o);
             memcpy(packet + (pos - start), src, count);
             pos += count;
         }
         PtUsbDevice *dev = nd_ohci_device(o, info & 127);
-        int got = dev == &o->device[3] && dev->packet ?
-            dev->packet(dev->opaque, info >> 7 & 15, PT_USB_OUT, packet, n, o->reg[15]) : -1;
+        int got = dev == &o->device[3] && dev->packet
+                          ? dev->packet(dev->opaque, info >> 7 & 15, PT_USB_OUT, packet, n, o->reg[15])
+                          : -1;
         pt_write_le(psw, 2, got == (int)n ? 0 : 5u << 12);
-        if (i != last) return 0;
+        if (i != last)
+            return 0;
         cc = 0;
     }
     unsigned delay = flags >> 21 & 7;
-    if (delay < o->done_delay) o->done_delay = delay;
+    if (delay < o->done_delay)
+        o->done_delay = delay;
     pt_write_le(td, 4, (flags & 0x0fffffff) | cc << 28);
     pt_write_le(td + 8, 4, o->done);
     o->reg[12] = o->done = at;

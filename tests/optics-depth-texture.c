@@ -27,10 +27,30 @@ static void draw(void *x, PtRadeon *d) {
     }
 }
 int main(void) {
-    static uint32_t constant[] = {0, 0, 0, 0, 0, 0, 0x400000, 0, (7u << 26) | 32u, (1u << 24) | 32u, (21u << 7) | (20u << 14),
+    static uint32_t constant[] = {0,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  0x400000,
+                                  0,
+                                  (7u << 26) | 32u,
+                                  (1u << 24) | 32u,
+                                  (21u << 7) | (20u << 14),
                                   9u | (17u << 7) | (16u << 14)}; /* colour = constant 0 */
-    static uint32_t sample[] = {8, 0, 0, 0, 0, 0, 0x400000, (1u << 15) | (1u << 6), (7u << 26) | 1u, (1u << 24) | 1u,
-                                (21u << 7) | (20u << 14), 9u | (17u << 7) | (16u << 14)}; /* colour = unit 0 (optics-dxt) */
+    static uint32_t sample[] = {8,
+                                0,
+                                0,
+                                0,
+                                0,
+                                0,
+                                0x400000,
+                                (1u << 15) | (1u << 6),
+                                (7u << 26) | 1u,
+                                (1u << 24) | 1u,
+                                (21u << 7) | (20u << 14),
+                                9u | (17u << 7) | (16u << 14)}; /* colour = unit 0 (optics-dxt) */
     static uint8_t ram[1 << 20], out[N * N * 4];
     PtRadeonConfig c = {.ram = {ram, sizeof ram, NULL}};
     PtRadeon *d;
@@ -71,7 +91,7 @@ int main(void) {
             vert[v][1][1] = pos[v][1];
         }
         OpticsTexture *t = &dr.texture[0];
-        *t = (OpticsTexture) {.offset = z, .width = N, .height = N, .pitch = N, .levels = 1, .sampler = 0x12};
+        *t = (OpticsTexture){.offset = z, .width = N, .height = N, .pitch = N, .levels = 1, .sampler = 0x12};
         t->format = k ? 0x1 : 0x26;
         t->layout = k ? OPTICS_PIXEL_R8 : OPTICS_PIXEL_RGBA8;
         t->bpp = k ? 2 : 4;
@@ -85,8 +105,8 @@ int main(void) {
             int want = (int)lrintf((i + 0.5f) / (2 * N) * 0.9f * 255);
             if (abs(p[0] - want) > 1 || p[0] != p[1] || p[1] != p[2]) {
                 if (bad++ < 8)
-                    fprintf(stderr, "%u-bit depth at x %u: sampled %u %u %u, want %d\n", k ? 16 : 24, i, p[2], p[1], p[0],
-                            want);
+                    fprintf(stderr, "%u-bit depth at x %u: sampled %u %u %u, want %d\n", k ? 16 : 24, i, p[2], p[1],
+                            p[0], want);
             }
         }
     }
@@ -124,8 +144,8 @@ int main(void) {
             if (memcmp(raw + 5 * wide[k].bpp, wide[k].want, wide[k].bpp)) {
                 uint32_t g[4] = {0};
                 memcpy(g, raw + 5 * wide[k].bpp, wide[k].bpp);
-                fprintf(stderr, "format %u/%u pass %u: %08x %08x %08x %08x\n", wide[k].format, wide[k].out, pass, g[0], g[1],
-                        g[2], g[3]);
+                fprintf(stderr, "format %u/%u pass %u: %08x %08x %08x %08x\n", wide[k].format, wide[k].out, pass, g[0],
+                        g[1], g[2], g[3]);
                 bad++;
             }
         }

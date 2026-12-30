@@ -938,22 +938,25 @@ struct R2Slice {
     if (snow && !strcmp(snow, "1"))
         _warmPipelines = [NSMutableDictionary new];
     __weak PtR2Renderer *weakRenderer = self;
-    store_start(device, _warmPipelines != nil, ^(NSString *source, id<MTLLibrary> library) {
-        PtR2Renderer *renderer = weakRenderer;
-        if (!renderer || !library)
-            return;
-        std::lock_guard<std::mutex> lock(renderer->_libLock);
-        // Leave room for new libraries. Never evict a foreground compile.
-        if (renderer->_libraries.count < 768 && !renderer->_libraries[source] &&
-            ![renderer->_pendingSources containsObject:source])
-            renderer->_libraries[source] = library;
-    }, ^(NSData *key, id<MTLRenderPipelineState> pipeline) {
-        PtR2Renderer *renderer = weakRenderer;
-        if (renderer && pipeline) {
-            std::lock_guard<std::mutex> lock(renderer->_libLock);
-            renderer->_warmPipelines[key] = pipeline;
-        }
-    });
+    store_start(
+            device, _warmPipelines != nil,
+            ^(NSString *source, id<MTLLibrary> library) {
+                PtR2Renderer *renderer = weakRenderer;
+                if (!renderer || !library)
+                    return;
+                std::lock_guard<std::mutex> lock(renderer->_libLock);
+                // Leave room for new libraries. Never evict a foreground compile.
+                if (renderer->_libraries.count < 768 && !renderer->_libraries[source] &&
+                    ![renderer->_pendingSources containsObject:source])
+                    renderer->_libraries[source] = library;
+            },
+            ^(NSData *key, id<MTLRenderPipelineState> pipeline) {
+                PtR2Renderer *renderer = weakRenderer;
+                if (renderer && pipeline) {
+                    std::lock_guard<std::mutex> lock(renderer->_libLock);
+                    renderer->_warmPipelines[key] = pipeline;
+                }
+            });
     return self;
 }
 - (void)adoptOwner {
@@ -1361,7 +1364,7 @@ void store_start(id<MTLDevice> device, bool warm, void (^remember)(NSString *, i
                                        if (warm && l) {
                                            remember(source, l);
                                            if (candidate) {
-                                               @synchronized (recent) {
+                                               @synchronized(recent) {
                                                    recent[source] = l;
                                                }
                                            }
@@ -1386,11 +1389,11 @@ void store_start(id<MTLDevice> device, bool warm, void (^remember)(NSString *, i
                     dispatch_semaphore_wait(slots, DISPATCH_TIME_FOREVER);
                     dispatch_group_enter(g);
                     [device newRenderPipelineStateWithDescriptor:d
-                                              completionHandler:^(id<MTLRenderPipelineState> pipeline, NSError *) {
-                                                  stage(key, pipeline);
-                                                  dispatch_semaphore_signal(slots);
-                                                  dispatch_group_leave(g);
-                                              }];
+                                               completionHandler:^(id<MTLRenderPipelineState> pipeline, NSError *) {
+                                                   stage(key, pipeline);
+                                                   dispatch_semaphore_signal(slots);
+                                                   dispatch_group_leave(g);
+                                               }];
                 }
                 dispatch_group_wait(g, DISPATCH_TIME_FOREVER);
                 fprintf(stderr, "optics: program store: %zu programs (%zu of this machine), %u libraries compiled in the background in %.1f s, %u skipped\n",

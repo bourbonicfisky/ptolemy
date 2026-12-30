@@ -30,8 +30,8 @@ typedef struct {
     /* OPTICS_DIAG=1 (frontend.c): reads of a surface by who wrote it last (0 nobody seen, 1 a draw, 2 the 2D engine,
      * 3 host data, 4 the CPU in a SURFACE region), of those naming another tiling, and tiled reads of GART */
     uint64_t diag_reads[5], diag_differs[5], diag_gart_tiled;
-    uint64_t fence_waits, completions_deferred, materialize_failures, native_frames, copied_frames, reused_frames, rbbm_reads,
-            guard_faults, guard_emulated, guard_groups, direct_switches;
+    uint64_t fence_waits, completions_deferred, materialize_failures, native_frames, copied_frames, reused_frames,
+            rbbm_reads, guard_faults, guard_emulated, guard_groups, direct_switches;
     uint64_t cpu_vram_accesses, cpu_vram_bytes; /* trapped CPU aperture accesses (OPTICS_HITCH) */
     /* How the guest ends its frames and what it waits for (OPTICS_RATE prints these per second): changes of
      * CRTC_OFFSET (page flips), 2D copies of 64x64 pixels or more into the picture on screen (the largest one's
@@ -59,8 +59,7 @@ typedef void (*OpticsWritebackHook)(void *, uint64_t pa, uint32_t value);
 void optics_frontend_set_writeback_hook(OpticsWritebackHook, void *);
 /* Export a completed native snapshot without transferring VRAM ownership.
  * 1 written, 2 unchanged, -1 pending, 0 use the ordinary pixel path. */
-int optics_frontend_export(PtRadeon *, unsigned, unsigned, void *,
-                           int (*)(void *, void *, unsigned, unsigned));
+int optics_frontend_export(PtRadeon *, unsigned, unsigned, void *, int (*)(void *, void *, unsigned, unsigned));
 /* Test hook: copy of the scanout active rows (the bytes a FRAME record hashes). Returns bytes written. */
 size_t optics_frontend_scanout(PtRadeon *, uint8_t *out, size_t capacity, uint32_t *width, uint32_t *height,
                                uint32_t *bpp, uint32_t *line);

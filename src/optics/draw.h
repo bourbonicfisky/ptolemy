@@ -35,8 +35,10 @@ typedef struct {
 static inline void optics_texture_dimensions(OpticsTexture *t, uint32_t f0, uint32_t f2, int r500) {
     uint32_t width = f0 & 0x7ff, height = (f0 >> 11) & 0x7ff;
     if (r500) {
-        if (f2 & (1u << 15)) width |= 0x800;
-        if (f2 & (1u << 16)) height |= 0x800;
+        if (f2 & (1u << 15))
+            width |= 0x800;
+        if (f2 & (1u << 16))
+            height |= 0x800;
     }
     t->width = width + 1;
     t->height = height + 1;
@@ -211,8 +213,8 @@ int optics_draw_build(OpticsDraw *, const uint32_t *reg, const struct OpticsR300
                       const uint32_t *payload, uint32_t words, const OpticsAos *, OpticsFetch, void *fetch_context,
                       const char **reason);
 int optics_draw_build_family(OpticsDraw *, const uint32_t *reg, const struct OpticsR300State *, uint8_t opcode,
-                      const uint32_t *payload, uint32_t words, const OpticsAos *, OpticsFetch, void *fetch_context,
-                      int r500, const char **reason);
+                             const uint32_t *payload, uint32_t words, const OpticsAos *, OpticsFetch,
+                             void *fetch_context, int r500, const char **reason);
 /* Apply the R200 unit 0 anisotropic filter after building its translated draw. */
 void optics_draw_r200_sampler(OpticsDraw *, uint32_t txfilter);
 /* The R200 driver's clear quad: its rectangle completed from three corners (draw.c). vf: the packet's VF_CNTL. */

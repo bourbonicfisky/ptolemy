@@ -76,7 +76,7 @@ static void touch(volatile char *p, uint32_t n, int writing) {
 #ifdef __i386__
 static int host_answers(void) {
     uint32_t r[3] = {0};
-    return ptagent_call(PTA_VIDEO_PROBE,0,0,0,0,r)==PTA_OK && r[0]==PTV_VERSION && r[1];
+    return ptagent_call(PTA_VIDEO_PROBE, 0, 0, 0, 0, r) == PTA_OK && r[0] == PTV_VERSION && r[1];
 }
 #else
 /* Does the host answer the video calls? On a machine that does not know the instruction this is SIGILL. */

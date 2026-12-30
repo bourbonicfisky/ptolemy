@@ -117,7 +117,7 @@ static bool rv_arg(unsigned bits, unsigned lanes, PtR2ShaderOperand *r) {
     /* IR selectors 6 and 7 mean paired alpha and literal half. */
     static const uint8_t selector[] = {0, 1, 2, 6, 4, 7, 5};
     for (unsigned k = 0; k < lanes; k++) {
-        unsigned x = bits >> (2 + 3*k) & 7;
+        unsigned x = bits >> (2 + 3 * k) & 7;
         if (x == 7)
             return false;
         r->swizzle[k] = selector[x];
@@ -139,18 +139,15 @@ static bool rv_alu(PtR2ShaderUS *u, const uint32_t *v, const uint8_t *rgb, const
     unsigned rm = v[3] >> 26 & 7, am = v[4] >> 26 & 7;
     unsigned rt = v[3] >> 29 & 3, at = v[4] >> 29 & 3;
     bool result = v[3] >> 31, depth = v[4] >> 31, output = v[0] & 1, result_alpha = v[0] >> 21 & 1;
-    if ((v[0] & ~(0x1ffb05u | (result ? 0x01a00000u : 0u))) || rd >= 30 || ad >= 30 ||
-        rm >= 7 || am >= 7 || ((out || rt || at || depth) && !output) ||
-        ((out & 7) && rd) || ((out & 8) && ad) || (depth && ad) ||
-        (result && (result_alpha ? am || (v[0] >> 20 & 1) : rm || (v[0] >> 19 & 1))) ||
-        rop >= 13 || aop >= 12 || rgb[rop] == 255 || alpha[aop] == 255 ||
-        (aop == 1 && (rop < 1 || rop > 3)))
+    if ((v[0] & ~(0x1ffb05u | (result ? 0x01a00000u : 0u))) || rd >= 30 || ad >= 30 || rm >= 7 || am >= 7 ||
+        ((out || rt || at || depth) && !output) || ((out & 7) && rd) || ((out & 8) && ad) || (depth && ad) ||
+        (result && (result_alpha ? am || (v[0] >> 20 & 1) : rm || (v[0] >> 19 & 1))) || rop >= 13 || aop >= 12 ||
+        rgb[rop] == 255 || alpha[aop] == 255 || (aop == 1 && (rop < 1 || rop > 3)))
         return false;
     unsigned r[] = {v[3], v[3] >> 13, v[5] >> 12};
     unsigned a[] = {v[4] >> 12, v[4] >> 19, v[5] >> 25};
     for (unsigned j = 0; j < 3; j++)
-        if (!rv_source(v[1] >> (10*j), &u->rgb_source[j]) ||
-            !rv_source(v[2] >> (10*j), &u->alpha_source[j]) ||
+        if (!rv_source(v[1] >> (10 * j), &u->rgb_source[j]) || !rv_source(v[2] >> (10 * j), &u->alpha_source[j]) ||
             !rv_arg(r[j], 3, &u->rgb_arg[j]) || !rv_arg(a[j], 1, &u->alpha_arg[j]))
             return false;
     u->rgb_scale = (int8_t)(rm < 4 ? (int)rm : 3 - (int)rm);
@@ -206,8 +203,8 @@ static unsigned rv_flow(const uint32_t *v, unsigned *target) {
 
 /* Use T31 for normalized coordinates and T30 for partial samples.
  * The shared interpreter and Metal backend see ordinary multiply steps. */
-static void rv_mul(PtR2ShaderStep *step, unsigned at, unsigned src, unsigned dst,
-                   unsigned mask, PtR2ShaderOperand scale) {
+static void rv_mul(PtR2ShaderStep *step, unsigned at, unsigned src, unsigned dst, unsigned mask,
+                   PtR2ShaderOperand scale) {
     step->kind = PT_R2_STEP_US;
     step->word = at;
     PtR2ShaderUS *u = &step->u.us;
@@ -232,8 +229,7 @@ static void rv_mul(PtR2ShaderStep *step, unsigned at, unsigned src, unsigned dst
     }
 }
 
-static PtR2ShaderStatus decode_rv(PtR2ShaderIR *p, PtR2ShaderError *e,
-                                  const uint8_t *rgb, const uint8_t *alpha) {
+static PtR2ShaderStatus decode_rv(PtR2ShaderIR *p, PtR2ShaderError *e, const uint8_t *rgb, const uint8_t *alpha) {
     const uint32_t *w = p->words;
     unsigned n = p->word_count;
     if (n < 9 || n > 3 + 128 * 6 || (n - 3) % 6 || w[1] || w[2])
@@ -262,8 +258,9 @@ static PtR2ShaderStatus decode_rv(PtR2ShaderIR *p, PtR2ShaderError *e,
                 nest[depth].has_else = (v[2] >> 26 & 3) == 2;
                 nest[depth++].in_else = false;
             } else if (!depth || nest[depth - 1].target != index + 1 ||
-                       (op == PT_R2_FLOW_ELSE ? nest[depth - 1].in_else || !nest[depth - 1].has_else || target <= index + 1
-                                              : nest[depth - 1].in_else != nest[depth - 1].has_else))
+                       (op == PT_R2_FLOW_ELSE
+                                ? nest[depth - 1].in_else || !nest[depth - 1].has_else || target <= index + 1
+                                : nest[depth - 1].in_else != nest[depth - 1].has_else))
                 return fail(e, PT_R2_SHADER_UNSUPPORTED, w, n, at, "RV530 ELSE/ENDIF outside its conditional");
             else if (op == PT_R2_FLOW_ELSE) {
                 nest[depth - 1].target = (uint16_t)target;
@@ -314,15 +311,12 @@ static PtR2ShaderStatus decode_rv(PtR2ShaderIR *p, PtR2ShaderError *e,
          * projected window surfaces. Fold the latter swizzle into the
          * scale step so T31 holds (X/width, Y/height, X, W). */
         bool xyxw = unscaled && op == 3 && route == 0xc4;
-        bool projected = xyxw ? (mask == 7 || mask == 8 || mask == 15)
-                              : op == 3 && route == 0xe4 && (mask == 8 || mask == 15);
-        if (at + 6 == n || (v[0] & ~0x7c04u) != 3 || (!mask && !kill) ||
-            (v[1] & ~0x0fc30000u) || op < 1 || op > 4 ||
+        bool projected =
+                xyxw ? (mask == 7 || mask == 8 || mask == 15) : op == 3 && route == 0xe4 && (mask == 8 || mask == 15);
+        if (at + 6 == n || (v[0] & ~0x7c04u) != 3 || (!mask && !kill) || (v[1] & ~0x0fc30000u) || op < 1 || op > 4 ||
             (unscaled && ((routed && !xyxw) || kill || unit > 2 || swizzle != 0xe4 ||
-                          (!projected && (lanes != 3 ||
-                           (mask != 15 && !((mask == 7 || mask == 8) && unit)))))) ||
-            src >= 30 || dst >= 30 ||
-            (pending[src] & lanes) || v[3] || v[4] || v[5])
+                          (!projected && (lanes != 3 || (mask != 15 && !((mask == 7 || mask == 8) && unit)))))) ||
+            src >= 30 || dst >= 30 || (pending[src] & lanes) || v[3] || v[4] || v[5])
             return fail(e, PT_R2_SHADER_UNSUPPORTED, w, n, at, "RV530 texture routing");
         /* A lookup takes its level of detail from the neighbouring pixels, which the hardware runs in step and
          * Metal does not inside a branch. TEXKILL samples nothing. */
@@ -368,7 +362,7 @@ static PtR2ShaderStatus decode_rv(PtR2ShaderIR *p, PtR2ShaderError *e,
             PtR2ShaderStep *move = &p->step[p->step_count++];
             rv_mul(move, at, 30, dst, mask, ref(4, PT_R2_ONE, 0));
             for (unsigned k = 0; k < 3; ++k)
-                move->u.us.rgb_arg[0].swizzle[k] = (swizzle >> (2*k)) & 3;
+                move->u.us.rgb_arg[0].swizzle[k] = (swizzle >> (2 * k)) & 3;
             if (mask & 8)
                 move->u.us.alpha_arg[0].swizzle[0] = swizzle >> 6;
         }
@@ -385,10 +379,9 @@ static PtR2ShaderStatus decode_rv(PtR2ShaderIR *p, PtR2ShaderError *e,
 static PtR2ShaderStatus decode_us(PtR2ShaderIR *p, PtR2ShaderError *e) {
     const uint32_t *w = p->words;
     size_t n = p->word_count;
-    static const uint8_t rgb_op[13] = {PT_R2_OP_MAD, PT_R2_OP_DP3, PT_R2_OP_DP4, PT_R2_OP_D2A,
-                                       PT_R2_OP_MIN, PT_R2_OP_MAX, 255,          PT_R2_OP_CND,
-                                       PT_R2_OP_CMP, PT_R2_OP_FRC, PT_R2_OP_SOP,
-                                       PT_R2_OP_DDX, PT_R2_OP_DDY};
+    static const uint8_t rgb_op[13] = {PT_R2_OP_MAD, PT_R2_OP_DP3, PT_R2_OP_DP4, PT_R2_OP_D2A, PT_R2_OP_MIN,
+                                       PT_R2_OP_MAX, 255,          PT_R2_OP_CND, PT_R2_OP_CMP, PT_R2_OP_FRC,
+                                       PT_R2_OP_SOP, PT_R2_OP_DDX, PT_R2_OP_DDY};
     static const uint8_t alpha_op[12] = {PT_R2_OP_MAD,  PT_R2_OP_DP3,  PT_R2_OP_MIN, PT_R2_OP_MAX,
                                          255,           PT_R2_OP_CND,  PT_R2_OP_CMP, PT_R2_OP_FRC,
                                          PT_R2_OP_EXP2, PT_R2_OP_LOG2, PT_R2_OP_RCP, PT_R2_OP_RSQ};
@@ -437,8 +430,8 @@ static PtR2ShaderStatus decode_us(PtR2ShaderIR *p, PtR2ShaderError *e) {
             unsigned rop = (ri >> 23) & 15, aop = (ai >> 23) & 15;
             /* Not checked: US_ALU_RGB_ADDR bit 31, which AMD's R3xx register guide does not define, and US_ALU_ALPHA_ADDR
              * STAT_WE (31:28), a performance statistic. Panther's window server sets them (u530: 354 draws refused). */
-            if (rop >= 13 || (rop >= 11 && !(ri >> 31)) || aop >= 12 || rgb_op[rop] == 255 || alpha_op[aop] == 255 || ((ri >> 27) & 7) == 7 ||
-                ((ai >> 27) & 7) == 7)
+            if (rop >= 13 || (rop >= 11 && !(ri >> 31)) || aop >= 12 || rgb_op[rop] == 255 || alpha_op[aop] == 255 ||
+                ((ri >> 27) & 7) == 7 || ((ai >> 27) & 7) == 7)
                 return fail(e, PT_R2_SHADER_UNSUPPORTED, w, n, at, "US ALU opcode/modifier/address encoding");
             PtR2ShaderStep *s = &p->step[p->step_count++];
             s->kind = PT_R2_STEP_US;
@@ -608,14 +601,13 @@ static PtR2ShaderStatus decode_pvs(PtR2ShaderIR *p, PtR2ShaderError *e) {
          * ATRM. A vector FLT2FIX may write A0 while the scalar half writes ATRM.
          * A macro step is MAD (0) or M2ADD (1) with three distinct temporaries, which the hardware splits into two
          * clocks. */
-        if ((d & 0xec001000u) || dst > 4 || (dual && (math || macro || dst == 4)) ||
-            (macro && (math || op > 1)))
+        if ((d & 0xec001000u) || dst > 4 || (dual && (math || macro || dst == 4)) || (macro && (math || op > 1)))
             return fail(e, PT_R2_SHADER_UNSUPPORTED, w, n, at, "PVS macro/predication/relative destination/type");
-        uint8_t typed_op = macro     ? (op ? PT_R2_OP_M2ADD : PT_R2_OP_MAD)
-                           : math    ? math_op(op)
+        uint8_t typed_op = macro      ? (op ? PT_R2_OP_M2ADD : PT_R2_OP_MAD)
+                           : math     ? math_op(op)
                            : op == 23 ? PT_R2_OP_MUX_EQ
-                           : op < 15 ? vector_op[op]
-                                     : 255;
+                           : op < 15  ? vector_op[op]
+                                      : 255;
         if (typed_op == 255)
             return fail(e, PT_R2_SHADER_UNSUPPORTED, w, n, at, "PVS opcode not implemented in P1a");
         if ((dst == 1) != (typed_op == PT_R2_OP_ARL || typed_op == PT_R2_OP_ARR) || (dst == 1 && ((d >> 13) & 127)))
@@ -643,7 +635,8 @@ static PtR2ShaderStatus decode_pvs(PtR2ShaderIR *p, PtR2ShaderError *e) {
          * inputs once lights push it past 15 (UT2004's lit models in Leopard: inputs 16 to 33, the draws refused). */
         unsigned used = typed_op == PT_R2_OP_NOP ? 0
                         : typed_op == PT_R2_OP_MAD || typed_op == PT_R2_OP_M2ADD || typed_op == PT_R2_OP_LIT ||
-                                        typed_op == PT_R2_OP_POW || typed_op == PT_R2_OP_POW01 || typed_op == PT_R2_OP_MUX_EQ
+                                        typed_op == PT_R2_OP_POW || typed_op == PT_R2_OP_POW01 ||
+                                        typed_op == PT_R2_OP_MUX_EQ
                                 ? 3
                         : typed_op == PT_R2_OP_FRC || typed_op == PT_R2_OP_ARL || typed_op == PT_R2_OP_ARR ||
                                         (math && typed_op != PT_R2_OP_MUL)

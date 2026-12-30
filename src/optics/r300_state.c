@@ -118,8 +118,7 @@ uint32_t optics_r500_constant(const OpticsR300State *s, unsigned word) {
 /* R500 source addresses use eight index bits, constant and relative.
  * Reserve temporary and constant 31 for unscaled texture coordinates. */
 static int r500_source(uint32_t address) {
-    return (address & 0x200) || (address & 255) >= 31 ? -1 :
-           (int)((address & 31) | ((address & 256) >> 3));
+    return (address & 0x200) || (address & 255) >= 31 ? -1 : (int)((address & 31) | ((address & 256) >> 3));
 }
 
 /* WindowServer's separable filter alternates coordinate arithmetic,
@@ -137,8 +136,7 @@ static OpticsStateResult r500_filter(const OpticsR300State *s, unsigned first, u
             return OPTICS_STATE_UNKNOWN;
         if ((p[0] & 3) == 3) {
             if (!na || nt == 16 || na == 64 || i == end || (p[0] & ~0x404u) != 0x7803 ||
-                (p[1] & ~0x02000000u) != 0x0c400000 || (p[2] & ~0x000f000fu) != 0xe4000400 ||
-                p[3] || p[4] || p[5])
+                (p[1] & ~0x02000000u) != 0x0c400000 || (p[2] & ~0x000f000fu) != 0xe4000400 || p[3] || p[4] || p[5])
                 return OPTICS_STATE_UNSUPPORTED;
             unsigned src = p[2] & 15, dst = (p[2] >> 16) & 15, tmp = 16 + nt;
             /* All input coordinates are copied before this TEX group. */
@@ -168,8 +166,7 @@ static OpticsStateResult r500_filter(const OpticsR300State *s, unsigned first, u
         uint32_t ra = i == end ? 7 << 26 : (rd << 18) | ((mask & 7) << 23);
         uint32_t aa = i == end ? 1 << 24 : (ad << 18) | ((mask >> 3) << 23);
         int a = r500_source(p[1]), b = r500_source(p[1] >> 10), c = r500_source(p[1] >> 20);
-        if (a < 0 || b < 0 || c < 0 || (a >= 16 && a < 32) || (b >= 16 && b < 32) ||
-            (c >= 16 && c < 32) || p[2] >> 30)
+        if (a < 0 || b < 0 || c < 0 || (a >= 16 && a < 32) || (b >= 16 && b < 32) || (c >= 16 && c < 32) || p[2] >> 30)
             return OPTICS_STATE_UNSUPPORTED;
         unsigned add = (p[5] >> 12) & 8191;
         uint32_t ri;
@@ -191,8 +188,8 @@ static OpticsStateResult r500_filter(const OpticsR300State *s, unsigned first, u
         if ((mask & 8) || i == end) {
             int x = r500_source(p[2]), y = r500_source(p[2] >> 10);
             unsigned args = p[4] >> 12, acc = p[5] >> 25;
-            if (x < 0 || y < 0 || (x >= 16 && x < 32) || (y >= 16 && y < 32) ||
-                (args != 0x8c && args != 0x10c) || (acc != 16 && acc != 13))
+            if (x < 0 || y < 0 || (x >= 16 && x < 32) || (y >= 16 && y < 32) || (args != 0x8c && args != 0x10c) ||
+                (acc != 16 && acc != 13))
                 return OPTICS_STATE_UNSUPPORTED;
             aa |= x | (y << 6);
             ai = 9 | ((args == 0x8c ? 3 : 6) << 7) | ((acc == 16 ? 16 : 10) << 14);
@@ -258,20 +255,16 @@ static OpticsStateResult r500_known(const OpticsR300State *s, OpticsR300Program 
         return OPTICS_STATE_UNSUPPORTED;
     /* A projected lookup can route sampled alpha to a single channel.
      * Keep its raw operands even for a single TEX + OUT pair. */
-    int projected = (s->code[first][0] & 3) == 3 &&
-                    (s->code[first][1] & ~0x06030000u) == 0x00c00000u;
+    int projected = (s->code[first][0] & 3) == 3 && (s->code[first][1] & ~0x06030000u) == 0x00c00000u;
     // A full pixel-coordinate load followed by MAD with a live addend
     // cannot use the compact multiply-only lowering below.
     int single_mad = end == first + 1 && (s->code[first][0] & ~4u) == 0x7803 &&
-                     (s->code[first][1] & ~0x06000000u) == 0x08400000 &&
-                     (s->code[end][0] & ~0x180004u) == 0x78101 &&
-                     !(s->code[end][4] & 15) && !(s->code[end][5] & 15) &&
-                     s->code[end][5] != 0x20490000;
+                     (s->code[first][1] & ~0x06000000u) == 0x08400000 && (s->code[end][0] & ~0x180004u) == 0x78101 &&
+                     !(s->code[end][4] & 15) && !(s->code[end][5] & 15) && s->code[end][5] != 0x20490000;
     if (end - first > 1 || (end > first && projected) || single_mad) {
         OpticsStateResult result = OPTICS_STATE_UNSUPPORTED;
         if (!projected && !single_mad)
-            result = (s->code[first][0] & 3) == 3 ? r500_multi(s, first, end, out)
-                                                  : r500_filter(s, first, end, out);
+            result = (s->code[first][0] & 3) == 3 ? r500_multi(s, first, end, out) : r500_filter(s, first, end, out);
         if (result != OPTICS_STATE_UNSUPPORTED || end - first >= 128)
             return result;
         /* Preserve the original operands when the older banks cannot
@@ -298,8 +291,7 @@ static OpticsStateResult r500_known(const OpticsR300State *s, OpticsR300Program 
     const uint32_t *alu = s->code[end];
     /* RGB and alpha each have independent address and selector banks.
      * Support identity RGB/alpha or literal RGB zero/one per multiplicand. */
-    if ((alu[0] & ~0x180004u) != 0x78101 || alu[3] >> 26 || (alu[4] & 0xfc000fff) ||
-        alu[5] != 0x20490000)
+    if ((alu[0] & ~0x180004u) != 0x78101 || alu[3] >> 26 || (alu[4] & 0xfc000fff) || alu[5] != 0x20490000)
         return OPTICS_STATE_UNSUPPORTED;
     uint32_t ra = 7 << 26, aa = 1 << 24;
     uint32_t ri = (20 << 14) | ((alu[0] & (1 << 19)) << 11);
@@ -342,12 +334,9 @@ static OpticsStateResult r500_known(const OpticsR300State *s, OpticsR300Program 
          * the following MAD observes any preserved component. */
         int unscaled = (tex[1] >> 27) & 1;
         uint32_t routing = tex[2] & ~0x007f007fu;
-        if ((tex[0] & ~0x7804u) != 3 || (tex[1] & ~0x0fc00000u) ||
-            (op != 1 && op != 3) || tex[3] || tex[4] || tex[5] ||
-            (routing != 0xe400e400u && !(op == 1 && routing == 0xe4000400u)) ||
-            src >= 31 || dst >= 31 || !mask ||
-            ((rgb_used >> dst & 1) && (mask & 7) != 7) ||
-            ((alpha_used >> dst & 1) && !(mask & 8)))
+        if ((tex[0] & ~0x7804u) != 3 || (tex[1] & ~0x0fc00000u) || (op != 1 && op != 3) || tex[3] || tex[4] || tex[5] ||
+            (routing != 0xe400e400u && !(op == 1 && routing == 0xe4000400u)) || src >= 31 || dst >= 31 || !mask ||
+            ((rgb_used >> dst & 1) && (mask & 7) != 7) || ((alpha_used >> dst & 1) && !(mask & 8)))
             return OPTICS_STATE_UNSUPPORTED;
         if (!unscaled) {
             w[0] = 8; /* first node has a texture lookup */
@@ -477,7 +466,7 @@ int optics_r500_pack_inputs(OpticsR300Program *p, uint32_t *slots) {
     for (unsigned pass = 0; pass < 2; ++pass) {
         for (unsigned i = 2; i < p->count; i += 4) {
             for (unsigned j = 1; j <= 3; ++j) {
-                uint32_t *word = &p->words[i+j];
+                uint32_t *word = &p->words[i + j];
                 unsigned src = *word >> 5 & 255;
                 if ((*word & 3) != 1 || src >= 32)
                     continue;
@@ -518,8 +507,8 @@ OpticsStateResult optics_r300_program(const OpticsR300State *s, PtR2ShaderStage 
                     fprintf(stderr, "R500 rejected range %u..%u offset=%08x\n", first, end, s->reg[0x4638 / 4]);
                     for (unsigned i = first; i <= end && i < 512 && i - first < 128; i++) {
                         const uint32_t *w = s->code[i];
-                        fprintf(stderr, "R500 [%u] %u words %08x %08x %08x %08x %08x %08x\n",
-                                i, s->written[i], w[0], w[1], w[2], w[3], w[4], w[5]);
+                        fprintf(stderr, "R500 [%u] %u words %08x %08x %08x %08x %08x %08x\n", i, s->written[i], w[0],
+                                w[1], w[2], w[3], w[4], w[5]);
                     }
                 }
             }
@@ -567,8 +556,8 @@ OpticsStateResult optics_r300_program(const OpticsR300State *s, PtR2ShaderStage 
              * Relocate straight-line programs into the shared decoder's
              * 256-slot window. Never truncate absolute flow targets. */
             unsigned pos = (out->words[0] >> 10) & 1023, tail = out->words[1];
-            if (!s->r500 || out->flow || (out->words[0] >> 30) ||
-                pos < first || pos > last || tail < first || tail > last)
+            if (!s->r500 || out->flow || (out->words[0] >> 30) || pos < first || pos > last || tail < first ||
+                tail > last)
                 return OPTICS_STATE_RANGE;
             out->words[0] = ((pos - first) << 10) | ((last - first) << 20);
             out->words[1] = tail - first;

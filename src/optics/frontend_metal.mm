@@ -76,12 +76,14 @@ enum { COLOUR_RGB10A2 = 27 };
 /* The remaining OUT_FMTs of r300_reg.h with components wider than a byte: C_k one after another from byte 0, little-endian.
  * Snow Leopard's driver draws them for float FBOs, glReadPixels of floats and copies of depth textures. As every other
  * target they are RGBA8 in Metal: values outside [0,1] clamp. */
-enum { COLOUR_WIDE = 28 };
+enum {
+    COLOUR_WIDE = 28
+};
 static const struct {
     uint8_t format, out, comps, kind;
 } colour_wide[] = {/* COLORFORMAT, OUT_FMT, components, kind: 0 unorm16, 1 half, 2 float */
-                   {13, 3, 1, 0},  {6, 4, 2, 0},     {13, 16, 1, 1},  {6, 17, 2, 1},
-                   {6, 19, 1, 2},  {10, 20, 2, 2},   {7, 21, 4, 2}};
+                   {13, 3, 1, 0}, {6, 4, 2, 0},   {13, 16, 1, 1}, {6, 17, 2, 1},
+                   {6, 19, 1, 2}, {10, 20, 2, 2}, {7, 21, 4, 2}};
 static unsigned colour_wide_size(unsigned f) {
     return colour_wide[f - COLOUR_WIDE].kind == 2 ? 4 : 2;
 }
@@ -215,7 +217,8 @@ static void pack_readback(const Surface &s, const uint8_t *pixels, size_t stride
  * value (clamped to [0,1], rounded). */
 static void wide_to_bytes(std::vector<uint8_t> &rows, size_t pixels, unsigned f) {
     if (f >= COLOUR_WIDE) {
-        unsigned size = colour_wide_size(f), kind = colour_wide[f - COLOUR_WIDE].kind, comps = colour_wide[f - COLOUR_WIDE].comps;
+        unsigned size = colour_wide_size(f), kind = colour_wide[f - COLOUR_WIDE].kind,
+                 comps = colour_wide[f - COLOUR_WIDE].comps;
         std::vector<uint8_t> out(pixels * 4);
         for (size_t i = 0; i < pixels; i++)
             for (unsigned k = 0; k < comps; k++) {
@@ -2531,7 +2534,8 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
                 }
                 size_t m = n;
                 if (t->format == 0xe || t->format == 0x4 ||
-                    (t->format == 0x1 && !t->floating)) { /* W16Z16Y16X16, Y16X16 and X16 LE: high bytes, in place; every offset and row halves */
+                    (t->format == 0x1 &&
+                     !t->floating)) { /* W16Z16Y16X16, Y16X16 and X16 LE: high bytes, in place; every offset and row halves */
                     for (size_t i = 0; i < n / 2; i++)
                         texels[i] = texels[2 * i + 1];
                     m = n / 2;
@@ -3241,7 +3245,8 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
                         return owner.draw(renderer, program, surface->target, vertexData, nvertex, r.stride, index,
                                           nindex, gpu ? &d->pvs_constant[0][0] : zero,
                                           gpu ? std::max(1u, d->pvs_constants) * 16 : sizeof zero,
-                                          &d->us_constant[0][0], (d->fi.constant_count ? d->fi.constant_count : 32u) * 16,
+                                          &d->us_constant[0][0],
+                                          (d->fi.constant_count ? d->fi.constant_count : 32u) * 16,
                                           (NSArray<PtR2Texture *> *)textures, linear, raster, &e);
                     },
                     &e))

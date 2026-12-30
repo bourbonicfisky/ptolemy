@@ -386,9 +386,9 @@ static const PtR2ShaderIR *program(const struct OpticsR300State *st, PtR2ShaderS
         static OpticsR300Program p;
         OpticsStateResult state = optics_r300_program(st, stage, &p);
         if (state != OPTICS_STATE_OK) {
-            refuse(reason, k ? "PVS program state incomplete" :
-                   state == OPTICS_STATE_UNSUPPORTED ? "unsupported US instruction or code range" :
-                   "US program state incomplete");
+            refuse(reason, k                                   ? "PVS program state incomplete"
+                           : state == OPTICS_STATE_UNSUPPORTED ? "unsupported US instruction or code range"
+                                                               : "US program state incomplete");
             return NULL;
         }
         if (slots && !optics_r500_pack_inputs(&p, slots)) {
@@ -871,7 +871,8 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
             return refuse(reason, "PVS bypass program");
         d->pvs = pass16;
         d->pvs_id = 1;
-    } else if (!(d->pvs = program(st, PT_R2_SHADER_PVS, &d->pvs_id, &pvs_constants, &pvs_inputs, slots ? &slots : NULL, reason)))
+    } else if (!(d->pvs = program(st, PT_R2_SHADER_PVS, &d->pvs_id, &pvs_constants, &pvs_inputs, slots ? &slots : NULL,
+                                  reason)))
         return 0;
     if (!(d->us = program(st, PT_R2_SHADER_US, &d->us_id, &us_constants, &us_inputs, NULL, reason)))
         return 0;
@@ -1489,7 +1490,8 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
     }
     for (unsigned i = 0; i < d->fi.constant_count; i++)
         for (int c = 0; c < 4; c++)
-            d->us_constant[i][c] = r500 ? f32(optics_r500_constant(st, 4 * i + c)) : f24(R(US_ALU_CONST_0 + 16 * i + 4 * c));
+            d->us_constant[i][c] =
+                    r500 ? f32(optics_r500_constant(st, 4 * i + c)) : f24(R(US_ALU_CONST_0 + 16 * i + 4 * c));
     /* Textures used by the fragment program */
     uint32_t enabled = R(TX_ENABLE);
     for (unsigned u = 0; u < OPTICS_DRAW_TEXTURES; u++) {
@@ -1905,8 +1907,8 @@ int optics_draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
     return optics_draw_build_family(d, reg, st, opcode, payload, words, aos, fetch, context, 0, reason);
 }
 int optics_draw_build_family(OpticsDraw *d, const uint32_t *reg, const struct OpticsR300State *st, uint8_t opcode,
-                      const uint32_t *payload, uint32_t words, const OpticsAos *aos, OpticsFetch fetch, void *context,
-                      int r500, const char **reason) {
+                             const uint32_t *payload, uint32_t words, const OpticsAos *aos, OpticsFetch fetch,
+                             void *context, int r500, const char **reason) {
     uint32_t *order = NULL, lowest = 0;
     int ok = draw_build(d, reg, st, opcode, payload, words, aos, fetch, context, r500, &order, &lowest, reason);
     if (ok && d->polyline)

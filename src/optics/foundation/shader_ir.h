@@ -182,8 +182,7 @@ static inline int pt_r2_shader_needs_quad(const PtR2ShaderIR *p) {
         return 0;
     for (unsigned k = 0; k < p->step_count; ++k) {
         const PtR2ShaderStep *s = &p->step[k];
-        if (s->kind == PT_R2_STEP_US &&
-            (s->u.us.rgb_op == PT_R2_OP_DDX || s->u.us.rgb_op == PT_R2_OP_DDY))
+        if (s->kind == PT_R2_STEP_US && (s->u.us.rgb_op == PT_R2_OP_DDX || s->u.us.rgb_op == PT_R2_OP_DDY))
             return 1;
     }
     return 0;

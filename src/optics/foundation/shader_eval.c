@@ -250,7 +250,7 @@ PtR2ShaderStatus pt_r2_shader_execute(const PtR2ShaderIR *p, const PtR2ShaderInt
             for (unsigned c = 0; c < 4; ++c)
                 t[j][c] = pt_r2_fp24(io->input[j][c]); /* shader_fp.h */
     bool written[128] = {false}; /* as shader_msl.c: a TEX on an unwritten input reads it whole */
-    bool result = false;         /* the R500 ALU result */
+    bool result = false; /* the R500 ALU result */
     for (unsigned k = 0; k < p->step_count; ++k) {
         const PtR2ShaderStep *s = &p->step[k];
         if (s->kind == PT_R2_STEP_FLOW) {
@@ -358,7 +358,10 @@ PtR2ShaderStatus pt_r2_shader_execute(const PtR2ShaderIR *p, const PtR2ShaderInt
                 io->depth = ar[0];
             if (u->result_write) {
                 float x = u->result_alpha ? ar[0] : rr[0];
-                result = u->result_op == 0 ? x == 0.0f : u->result_op == 1 ? x < 0.0f : u->result_op == 2 ? x >= 0.0f : x != 0.0f;
+                result = u->result_op == 0   ? x == 0.0f
+                         : u->result_op == 1 ? x < 0.0f
+                         : u->result_op == 2 ? x >= 0.0f
+                                             : x != 0.0f;
             }
         } else {
             const PtR2ShaderPVS *v = &s->u.pvs;

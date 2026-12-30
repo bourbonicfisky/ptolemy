@@ -193,8 +193,7 @@ static void push(PtUserNet *h, Tcp *c, uint64_t now) {
          * Small windows, short responses and FIN must always progress. */
         unsigned flight = c->nxt - c->una;
         if (flight >= 2u * c->mss && !(c->fin & 2) &&
-            (c->wnd < flight + c->mss ||
-             (c->top - c->nxt < c->mss && c->top - c->una >= RING - c->mss)))
+            (c->wnd < flight + c->mss || (c->top - c->nxt < c->mss && c->top - c->una >= RING - c->mss)))
             break;
         unsigned n = emit(h, c, c->nxt, now);
         if (!n)

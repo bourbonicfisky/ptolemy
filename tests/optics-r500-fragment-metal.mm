@@ -16,7 +16,14 @@ extern "C" {
 #include <unistd.h>
 #include <vector>
 typedef std::vector<uint8_t> Bytes;
-enum { W = 64, H = 64, K = 0x100, WRITE = 0x7800, OUT = 0x78001, LAST = 0x100 };
+enum {
+    W = 64,
+    H = 64,
+    K = 0x100,
+    WRITE = 0x7800,
+    OUT = 0x78001,
+    LAST = 0x100
+};
 static PtR2Renderer *r;
 static void finish() {
     NSError *e = nil;
@@ -44,7 +51,7 @@ static Bytes pixels(PtR2Target *t) {
 }
 /* dst = src (MAD src * 1 + 0); rgb and alpha are or-ed into US_ALU_RGB_INST and US_ALU_ALPHA_INST. */
 static void put_move(uint32_t *w, uint32_t control, unsigned src, unsigned dst, uint32_t rgb, uint32_t alpha) {
-    const uint32_t v[6] = {control, src | K << 10 | K << 20, src | K << 10 | K << 20,
+    const uint32_t v[6] = {control,          src | K << 10 | K << 20,       src | K << 10 | K << 20,
                            0x00db0220 | rgb, 0x00c0c000 | dst << 4 | alpha, 0x20490000 | dst << 4};
     memcpy(w, v, sizeof v);
 }
@@ -174,11 +181,22 @@ int main(int argc, char **argv) {
             raster.scissorWidth = W;
             raster.scissorHeight = H;
             raster.depthCompare = 1;
-            const float v[3][8] = {{-1, 1, 0.5f, 1, 0, 0, 0, 1}, {3, 1, 0.5f, 1, 2, 0, 0, 1}, {-1, -3, 0.5f, 1, 0, 2, 0, 1}};
+            const float v[3][8] = {
+                    {-1, 1, 0.5f, 1, 0, 0, 0, 1}, {3, 1, 0.5f, 1, 2, 0, 0, 1}, {-1, -3, 0.5f, 1, 0, 2, 0, 1}};
             const uint32_t ix[3] = {0, 1, 2};
             static float vc[1024];
-            assert([r draw:q target:t vertices:v count:3 indices:ix count:3 vertexConstants:vc fragmentConstants:fc
-                    textures:@[] linear:NO raster:raster error:&e]);
+            assert([r draw:q
+                               target:t
+                             vertices:v
+                                count:3
+                              indices:ix
+                                count:3
+                      vertexConstants:vc
+                    fragmentConstants:fc
+                             textures:@[]
+                               linear:NO
+                               raster:raster
+                                error:&e]);
             got = pixels(t);
             for (size_t i = 0; i < got.size(); i += 4)
                 assert(!memcmp(&got[i], red, 4));
@@ -191,7 +209,7 @@ int main(int argc, char **argv) {
         memcpy(fc + 12, c3, sizeof c3);
         put_move(code, WRITE | 1 << 23, 0, 3, 1u << 31, 0);
         code[1] = (K | 3) | 0 << 10 | K << 20 | 2u << 30; /* A0 = C3, A1 = T0, presubtract A1 + A0 */
-        code[3] = (0x00db0220 & ~3u) | 3 | 1u << 31;       /* argument A from the presubtract */
+        code[3] = (0x00db0220 & ~3u) | 3 | 1u << 31; /* argument A from the presubtract */
         put_flow(code + 6, 0x0f << 8 | 2 << 24 | 2 << 26, 4);
         put_move(code + 12, WRITE, K | 1, 2, 0, 0);
         put_flow(code + 18, 1 << 4 | 1 << 16 | 1 << 26, 6);
@@ -230,7 +248,7 @@ int main(int argc, char **argv) {
         p = prepare(image, 2, &us);
         unsigned out[2], worst[2];
         for (unsigned linear = 0; linear < 2; linear++) {
-            draw(p, t, fc, @[tex], linear != 0, false);
+            draw(p, t, fc, @[ tex ], linear != 0, false);
             got = pixels(t);
             out[linear] = worst[linear] = 0;
             for (unsigned i = 0; i < W * H; i++) {
