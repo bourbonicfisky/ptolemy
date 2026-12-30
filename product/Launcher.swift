@@ -1043,7 +1043,7 @@ final class BareMachineForm: NSObject {
         warning.widthAnchor.constraint(equalToConstant: 448).isActive = true
         cpu.addItems(withTitles: cpuChoices(probe).map { "PowerPC " + $0.name })
         cpu.selectItem(at: cpuChoices(probe).firstIndex { $0.id == "7447a" } ?? 0)
-        for c in gpuChoices(probe) {
+        for c in offeredGPUs(probe) {
             gpu.addItem(withTitle: c.name)
             gpu.lastItem?.representedObject = c.id
         }
@@ -1183,7 +1183,7 @@ func settingsAlert(_ item: Installation) -> (
     cpu.selectItem(at: cpuChoices(item).firstIndex(where: { $0.id == item.cpu }) ?? 0)
     /* The card is the system's (gpuChoices); with Option held, or a card taken that way before, the others too. */
     let gpu = NSPopUpButton()
-    for c in gpuChoices(item, all: NSEvent.modifierFlags.contains(.option) || item.gpu != nil) {
+    for c in offeredGPUs(item, all: NSEvent.modifierFlags.contains(.option) || item.gpu != nil) {
         gpu.addItem(withTitle: c.name)
         gpu.lastItem?.representedObject = c.id
     }

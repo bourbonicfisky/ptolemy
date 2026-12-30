@@ -1230,7 +1230,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             let child = Process()
             if item.installerIdentity.classic {
                 try regular(resources.v5Firmware)
-                try regular(resources.v5Driver)
+                if item.card.hasSuffix("v5500") { try regular(resources.v5Driver) }
             }
             child.executableURL = resources.engine
             child.arguments = resources.arguments(

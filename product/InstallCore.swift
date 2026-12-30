@@ -1251,6 +1251,12 @@ func gpuChoices(_ item: Installation, all: Bool = false) -> [(id: String, name: 
     }
     return all ? list : [list[0]]
 }
+/// The cards the sheets offer: without 3dfx's driver in the app (it is optional), no Voodoo 5 but one chosen before.
+func offeredGPUs(_ item: Installation, all: Bool = false) -> [(id: String, name: String)] {
+    let driver = Bundle.main.resourceURL.map { ProductResources(root: $0).v5Driver.path } ?? ""
+    let voodoo = FileManager.default.fileExists(atPath: driver)
+    return gpuChoices(item, all: all).filter { voodoo || !$0.id.hasSuffix("v5500") || $0.id == item.card }
+}
 /// The largest disk a machine of this system may have, GiB (the disk is one volume). Mac OS 9: 128 - 2^28 sectors,
 /// what a 28-bit ATA driver reaches; the drivers on the user's CD (Drive Setup 1.9.2 on MacOS9Lives' 2013 CD, ...)
 /// are not known to speak 48-bit LBA, and Mac OS 9.2.2 starts up from no partition over 200 GB anyway (Apple, HT2544).
@@ -1359,13 +1365,13 @@ struct ProductResources {
             : ["Jaguar", "Panther"].contains(identity.system) ? legacyTools : tools
     }
     var v5Firmware: URL { rom.deletingLastPathComponent().appendingPathComponent("openbios-ppc-v5") }
-    var v5Driver: URL { rom.deletingLastPathComponent().appendingPathComponent("Voodoo5.ndrv") }
-    var classicDrivers: URL { classicTools.deletingLastPathComponent().appendingPathComponent("3dfx-drivers.plist") }
+    var v5Driver: URL { rom.deletingLastPathComponent().appendingPathComponent("Voodoo5.ndrv") }  // optional: only the Voodoo 5 needs it
+    var classicDrivers: URL { classicTools.deletingLastPathComponent().appendingPathComponent("3dfx-drivers.plist") }  // optional
     var classicDock: URL { classicTools.deletingLastPathComponent().appendingPathComponent("PtolemyDock.bin") }  // optional
     var classicATI: URL { classicTools.deletingLastPathComponent().appendingPathComponent("ati-drivers.plist") }  // optional
     /// The disk's own OpenGL for every card: 3dfx's renderer is patched for Mac OS 9.2.2's (tools/pack-3dfx-classic.py).
     func installClassic(_ volume: URL) throws {
-        try installClassicDrivers(volume, classicDrivers)
+        if FileManager.default.fileExists(atPath: classicDrivers.path) { try installClassicDrivers(volume, classicDrivers) }
         if FileManager.default.fileExists(atPath: classicATI.path) { try installClassicATI(volume, classicATI) }
         try restoreClassicOpenGL(volume)
         try installToolsClassic(volume, classicTools)
@@ -1377,9 +1383,9 @@ struct ProductResources {
         let base = SHA256.hash(data: try Data(contentsOf: medium(identity)))
         let digest: SHA256.Digest
         if identity.classic {
-            let driver = SHA256.hash(data: try Data(contentsOf: classicDrivers))
+            let driver = (try? Data(contentsOf: classicDrivers)).map { Data(SHA256.hash(data: $0)) } ?? Data()
             let ati = (try? Data(contentsOf: classicATI)).map { Data(SHA256.hash(data: $0)) } ?? Data()
-            digest = SHA256.hash(data: Data(base) + Data(driver) + ati)
+            digest = SHA256.hash(data: Data(base) + driver + ati)
         } else {
             digest = base
         }
