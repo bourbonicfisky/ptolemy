@@ -91,6 +91,7 @@ static NSCursor *snow_blank_cursor(void)
 - (void)applyPendingWindowResize;
 - (void)updateHostCursor;
 - (void)releaseGuestInput;
+- (void)releaseLostModifiers:(NSEventModifierFlags)held;
 - (void)chord:(NSArray<NSNumber *> *)usages;
 - (void)toggleCapture:(NSMenuItem *)sender;
 - (void)toggleAutoCapture:(NSMenuItem *)sender;
@@ -506,9 +507,11 @@ static NSCursor *snow_blank_cursor(void)
     sender.state=on ? NSControlStateValueOn : NSControlStateValueOff;
     if (!on && _captured && autoCaptured) [self releaseGuestInput];
 }
-// Ten times a second on the AppKit thread: follow the guest cursor.
+// Ten times a second on the AppKit thread: follow the guest cursor, and
+// let go of modifiers no event will release.
 - (void)autoCaptureTick
 {
+    [self releaseLostModifiers:NSEvent.modifierFlags];
     uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     xnu_auto_cursor(&autoState,atomic_load_explicit(&guestCursorShown,memory_order_relaxed),now);
     BOOL eligible=!buttons && [NSUserDefaults.standardUserDefaults boolForKey:autoCaptureKey] && [self captureAllowed] &&
@@ -598,9 +601,26 @@ static NSCursor *snow_blank_cursor(void)
 {
     if (event.keyCode<256) [self sendUsage:mac_to_usb[event.keyCode] pressed:pressed];
 }
+// The Mac's own shortcuts can take the keyboard while their keys are down:
+// after Shift-Command-5 the release goes to the recording controls, and Snow
+// Leopard would play every window animation in slow motion, as it does while
+// Shift is held. Every event tells which modifiers really are.
+- (void)releaseLostModifiers:(NSEventModifierFlags)held
+{
+    static const NSEventModifierFlags masks[]={NSEventModifierFlagControl,NSEventModifierFlagShift,
+                                               NSEventModifierFlagOption,NSEventModifierFlagCommand};
+    if (guestPaused) return;
+    for (unsigned group=0;group<4;group++) {
+        if ((held & masks[group]) || !(modifiers[group] || modifiers[group+4])) continue;
+        modifiers[group]=modifiers[group+4]=NO;
+        [self sendUsage:224+group pressed:NO];
+        [self sendUsage:228+group pressed:NO];
+    }
+}
 - (void)keyDown:(NSEvent *)event
 {
     if (event.isARepeat) return;
+    [self releaseLostModifiers:event.modifierFlags];
 #ifdef PT_SNOW_BRIDGE
     pasteDeadline=0;
     NSEventModifierFlags shortcuts=NSEventModifierFlagCommand|NSEventModifierFlagOption|
@@ -717,6 +737,7 @@ static NSCursor *snow_blank_cursor(void)
 #ifdef PT_SNOW_BRIDGE
         pasteDeadline=0;
 #endif
+        [self releaseLostModifiers:event.modifierFlags];
         buttons|=bit;
         [self setDragUncoalesced:YES];
     } else {
@@ -729,6 +750,7 @@ static NSCursor *snow_blank_cursor(void)
 }
 - (void)mouseMoved:(NSEvent *)event
 {
+    [self releaseLostModifiers:event.modifierFlags];
     [self updateHostCursor];
     if (self.window.isKeyWindow && [self overGuest:event]) [self point:event];
 }
@@ -744,6 +766,7 @@ static NSCursor *snow_blank_cursor(void)
 - (void)scrollWheel:(NSEvent *)event
 {
     if (guestPaused || ![self overGuest:event]) return;
+    [self releaseLostModifiers:event.modifierFlags];
     double factor=event.hasPreciseScrollingDeltas ? 0.1 : 1;
     wheelX+=factor*event.scrollingDeltaX;
     wheelY+=factor*event.scrollingDeltaY;

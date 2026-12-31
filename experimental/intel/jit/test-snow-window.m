@@ -499,6 +499,36 @@ int main(void)
             assert(!keyboard->down[224+i] && !keyboard->down[228+i]);
         }
         puts("PASS overlapping left and right Control, Shift, Option and Command releases");
+        // Shift-Command-5: the Mac's recording controls get the releases.
+        // The next event of any kind lets go, and only of what is up.
+        NSEvent *moves[]={pointerEvent(NSEventTypeMouseMoved,350),pointerEvent(NSEventTypeLeftMouseDown,350),
+            [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0
+                context:nil characters:@"a" charactersIgnoringModifiers:@"a" isARepeat:NO keyCode:0]};
+        for (unsigned i=0;i<3;i++) {
+            [view flagsChanged:modifier(0x37,NSEventModifierFlagCommand)];
+            [view flagsChanged:modifier(0x38,NSEventModifierFlagCommand|NSEventModifierFlagShift)];
+            assert(keyboard->down[225] && keyboard->down[227]);
+            [view releaseLostModifiers:NSEventModifierFlagCommand|NSEventModifierFlagShift];
+            assert(keyboard->down[225] && keyboard->down[227]);
+            if (i==0) [view mouseMoved:moves[0]];
+            if (i==1) { [view mouseDown:moves[1]]; [view mouseUp:pointerEvent(NSEventTypeLeftMouseUp,350)]; }
+            if (i==2) { [view keyDown:moves[2]]; assert(keyboard->down[4]); [view keyUp:moves[2]]; }
+            assert(!keyboard->down[225] && !keyboard->down[227] && !keyboard->down[4]);
+            // A real Shift works again at once, and stays while it is held.
+            [view flagsChanged:modifier(0x38,NSEventModifierFlagShift)];
+            assert(keyboard->down[225]);
+            [view releaseLostModifiers:NSEventModifierFlagShift];
+            assert(keyboard->down[225]);
+            [view flagsChanged:modifier(0x38,0)];
+            assert(!keyboard->down[225]);
+        }
+        if (!(NSEvent.modifierFlags & NSEventModifierFlagShift)) { // the timer, without any event
+            [view flagsChanged:modifier(0x38,NSEventModifierFlagShift)];
+            assert(keyboard->down[225]);
+            [view autoCaptureTick];
+            assert(!keyboard->down[225]);
+        }
+        puts("PASS modifiers whose release the Mac kept");
         view.scaleMode=XNU_FIT;
         assert(NSMinY(view.imageRect)>1);
         installing=true;
