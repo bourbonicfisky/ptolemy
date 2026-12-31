@@ -245,6 +245,22 @@ int main(int argc, char **argv)
             failures++;
         }
     }
+#ifdef PT_XNU_PRIMARY
+    // A full-screen game flips its two buffers from the command stream; the
+    // driver returns to the desktop's buffer with an ordinary write.
+    uint32_t wptr=bytes/4;
+    static const uint32_t flips[]={0x640000,0x8000,0x640000};
+    for (unsigned i=0;i<3;i++) {
+        uint32_t packet[]={0x6110/4,flips[i]};
+        memcpy(ram+4096+4*wptr,packet,8);
+        access32(reg+0x714,true,wptr+=2);
+        assert(access32(reg+0x710,false,0)==wptr);
+        assert(access32(reg+0x6110,false,0)==flips[i] && access32(reg+0x224,false,0)==flips[i]);
+    }
+    access32(reg+0x6110,true,0x8000);
+    assert(access32(reg+0x224,false,0)==0x8000);
+    puts("PASS page flips from the command stream and by register write");
+#endif
     access32(reg+0x40,true,1);
     pt_radeon_service(g.card,17000000);
     assert(bus.levels==(1u<<17));

@@ -1973,6 +1973,14 @@ struct Exec {
             return OPTICS_FRAME_FAILED;
         if (!renderer)
             return OPTICS_FRAME_NONE;
+        /* A page flip between two owned buffers of one mode: the picture still being copied is complete, so it is shown.
+         * Dropping it left a game that flips faster than the GPU finishes without any picture. */
+        bool flip = snap && scan_valid && scan_start != start && scan_w == w && scan_h == h && scan_line == line &&
+                    std::any_of(owned.begin(), owned.end(), [&](const Surface &x) {
+                        return x.start == start && x.fmt == 6 && (uint64_t)x.width * 4 == line && x.height >= h;
+                    });
+        if (flip)
+            scan_start = start;
         if (!scan_valid || scan_start != start || scan_w != w || scan_h != h || scan_line != line) {
             /* The batch retains its old snapshot until completion; it must not be labelled as the new mode. */
             snap = nil;

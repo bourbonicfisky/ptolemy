@@ -45,7 +45,7 @@ typedef struct {
 #ifdef PT_XNU_PROFILE
     uint32_t cursor_mode, cursor_addr, cursor_size;
 #endif
-    uint32_t scan_width, scan_height, scan_pitch, scan_offset;
+    uint32_t scan_width, scan_height, scan_pitch;
     uint32_t cur_mode, cur_addr, cur_size, cur_pos, cur_hot;
     bool cur_dirty, cur_has_opaque;
     SnowCursorState cursor;
@@ -232,7 +232,6 @@ static inline bool snow_gpu_open_ex(SnowGPU *g, X86Memory *mem, X86Bus *bus, boo
     g->scan_width=w;
     g->scan_height=y;
     g->scan_pitch=w;
-    g->scan_offset=0x8000;
     g->cursor.lock=OS_UNFAIR_LOCK_INIT;
 #endif
     return !pt_radeon_mmio(g->card,0x148,(uint8_t *)&g->mc[4],4,1);
@@ -345,11 +344,10 @@ static inline bool snow_sync_crtc(SnowGPU *g)
         g->scan_pitch=pitch;
         snow_cursor_publish_pos(g);
     }
-    if (g->scan_offset!=offset) {
-        if (pt_radeon_mmio(g->card,0x224,(uint8_t *)&offset,4,1)) return false;
-        g->scan_offset=offset;
-    }
-    return true;
+    // The card's own page flips move it too (reg_write in frontend.c).
+    uint32_t shown=0;
+    if (pt_radeon_mmio(g->card,0x224,(uint8_t *)&shown,4,0)) return false;
+    return shown==offset || !pt_radeon_mmio(g->card,0x224,(uint8_t *)&offset,4,1);
 }
 #endif
 

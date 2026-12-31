@@ -104,6 +104,7 @@ enum {
     SC_TOP_LEFT = 0x16ec,
     SC_BOTTOM_RIGHT = 0x16f0,
     WAIT_UNTIL = 0x1720,
+    D1GRPH_PRIMARY_SURFACE_ADDRESS = 0x6110, /* X1600 */
     REG_BYTES = 0x10000,
     FRAME_SLOTS = 4, /* one held by the UI, its predecessor still in a command buffer, the newest, one to fill */
     RING_BUDGET = 4096,
@@ -1939,6 +1940,13 @@ static void reg_write(PtRadeon *d, uint32_t a, uint32_t v, int from_cp) {
                 view_sync(d, nlo, (uint64_t)nhi - nlo + 1);
         }
     }
+    uint64_t shown;
+    if (a == D1GRPH_PRIMARY_SURFACE_ADDRESS && from_cp && rd32le(d->pci) == 0x71c51002 &&
+        optics_frontend_vram_offset(d, v, &shown))
+        /* X1600: a full-screen game's page flip, in the command stream after the picture's draws. MMIO writes reach
+         * CRTC_OFFSET through the machine's display controller, which does not see this one: BioShock's window then
+         * showed one of its two buffers all the time, also while the game cleared and redrew it. */
+        reg_write(d, CRTC_OFFSET, (uint32_t)shown, from_cp);
     if (a == CRTC_OFFSET && d->reg[a / 4] != v) /* frontend.h: how the guest ends its frames */
         d->stats.flips++;
     else if ((a == 0x4e28 || a == 0x1c40) && d->reg[a / 4] != v) /* RB3D_COLOROFFSET0 (R300), RB3D_COLOROFFSET */
