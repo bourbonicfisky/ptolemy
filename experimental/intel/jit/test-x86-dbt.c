@@ -1625,6 +1625,21 @@ static void integer_vectors(void)
     }
 }
 
+// Rounded halves worked out by hand, not taken from the interpreter.
+static void word_averages(void)
+{
+    setup();
+    X86System s=cpu();
+    static const uint16_t a[]={0,1,0xffff,0xffff,1,0x7fff,0x8000,0x1234}, b[]={1,1,0xffff,0,2,0x8000,0x8001,0x1235},
+        want[]={1,1,0xffff,0x8000,2,0x8000,0x8001,0x1235};
+    memcpy(s.xmm[0],a,16);
+    memcpy(s.xmm[1],b,16);
+    install((uint8_t[]){0x66,0x0f,0xe3,0xc1},4);
+    unsigned ran=0;
+    for (unsigned heat=0;heat<3 && !ran;heat++) ran=x86_dbt_run(jit,&mem,&s,1,watch);
+    assert(ran==1 && !memcmp(s.xmm[0],want,16));
+}
+
 static void graphics_vectors(void)
 {
     static const uint8_t ops[]={0x00,0x01,0x02,0x04,0x29,0x38,0x39,0x3a,0x3b,0x3c,0x3d,0x3e,0x3f,0x40};
@@ -1648,6 +1663,12 @@ static void graphics_vectors(void)
                 RUN(s,1,0x66,0x0f,0x38,ops[j],0xd2);
                 RUN(s,1,0x66,0x0f,0x38,ops[j],0x1b);
                 if (wide) RUN(s,1,0x66,0x45,0x0f,0x38,ops[j],0xc1);
+            }
+            for (unsigned op=0xe0;op<=0xe3;op+=3) { // PAVGB, PAVGW
+                RUN(s,1,0x66,0x0f,op,0xc1);
+                RUN(s,1,0x66,0x0f,op,0xd2);
+                RUN(s,1,0x66,0x0f,op,0x1b);
+                if (wide) RUN(s,1,0x66,0x45,0x0f,op,0xc1);
             }
             for (unsigned op=0x12;op<=0x16;op+=4) {
                 RUN(s,1,0xf3,0x0f,op,0xc1);
@@ -3135,6 +3156,21 @@ static void hvf_compare(X86DBT *hjit, X86Memory *hm, X86Memory *rm,
     cases++;
 }
 
+// PAVGW as games' mipmap loops use it, never through the interpreter.
+static void hvf_averages(X86DBT *hjit, X86Memory *hm, X86Memory *rm, X86System base,
+                         uint8_t *code_ram, uint8_t *data_ram)
+{
+    for (unsigned n=0;n<32;n++) {
+        X86System s=base;
+        for (unsigned j=0;j<8;j++) { uint64_t v=random64(); memcpy(data_ram+8*j,&v,8); }
+        for (unsigned j=0;j<16;j++) s.xmm[j/8][j%8]=random64();
+        memcpy(code_ram,(uint8_t[]){0x66,0x0f,0xe3,0xc1, 0x66,0x0f,0xe3,0x0b, 0x66,0x0f,0xe3,0xc8, 0xcc},13);
+        x86_dbt_flush(hjit);
+        hvf_compare(hjit,hm,rm,s,3,false);
+        assert(!hvf_precise);
+    }
+}
+
 // Under the hypervisor: the colour conversion of a 2007 game, then random
 // sequences with x87 code and branches between the MMX instructions.
 static void hvf_mmx(X86DBT *hjit, X86Memory *hm, X86Memory *rm, X86System base,
@@ -3375,6 +3411,7 @@ static void hvf_compat32_paths(void)
     }
 
     hvf_mmx(hjit,&hm,&rm,base,hram+0x4000,hram+0x6000);
+    hvf_averages(hjit,&hm,&rm,base,hram+0x4000,hram+0x6000);
     // A page fault in an MMX load or store comes before any change.
     for (unsigned store=0;store<2;store++) {
         X86System s=base;
@@ -4031,6 +4068,7 @@ static void hvf_user64_paths(void)
     base.frame.gpr[7]=DATA_VA+0x80; // RDI
 
     hvf_mmx(hjit,&hm,&rm,base,hram+0x10000,hram+0x12000);
+    hvf_averages(hjit,&hm,&rm,base,hram+0x10000,hram+0x12000);
     x86_dbt_flush(hjit); // the tests below replace the code from outside
 
     // Test 1: High 47-bit user VAs, R8..R15, XMM8..XMM15, 64-bit CALL/RET/LEAVE/PUSH/POP/MOVSXD,
@@ -5752,6 +5790,7 @@ int main(void)
     narrow_and_flags();
     integer_vectors();
     division_other_widths();
+    word_averages();
     graphics_vectors();
     mmx_vectors();
     division32();

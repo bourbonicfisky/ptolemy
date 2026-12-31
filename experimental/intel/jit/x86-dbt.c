@@ -127,6 +127,7 @@ static bool vector(Ins *i, unsigned op, bool small, bool repeat,
     case 0x1da: i->neon=0x6e206c20; break; // umin
     case 0x1de: i->neon=0x6e206420; break; // umax
     case 0x1e0: i->neon=0x6e201420; break; // urhadd
+    case 0x1e3: i->neon=0x6e601420; break; // PAVGW: urhadd v0.8h
     case 0x1ea: i->neon=0x4e606c20; break; // smin v0.8h,v1.8h,v0.8h
     case 0x1ee: i->neon=0x4e606420; break; // smax
     case 0x1d5: i->neon=0x4e609c20; break; // mul v0.8h,v1.8h,v0.8h
