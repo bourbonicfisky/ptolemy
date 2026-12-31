@@ -1679,6 +1679,144 @@ static void graphics_vectors(void)
     }
 }
 
+// Two-operand MMX instructions, by the opcode after 0F.
+static const uint8_t mmx_two[]={
+    0x60,0x61,0x62,0x63,0x64,0x65,0x66,0x67,0x68,0x69,0x6a,0x6b,0x6f,0x74,0x75,0x76,
+    0xd1,0xd2,0xd3,0xd4,0xd5,0xd8,0xd9,0xda,0xdb,0xdc,0xdd,0xde,0xdf,0xe0,0xe1,0xe2,
+    0xe3,0xe4,0xe5,0xe8,0xe9,0xea,0xeb,0xec,0xed,0xee,0xef,0xf1,0xf2,0xf3,0xf4,0xf5,
+    0xf6,0xf8,0xf9,0xfa,0xfb,0xfc,0xfd,0xfe};
+
+static uint64_t mmx_value(unsigned n)
+{
+    static const uint64_t edge[]={0,1,15,16,31,32,63,64,65,UINT64_MAX,UINT64_C(0x8000800080008000),
+        UINT64_C(0x7fff7fff7fff7fff),UINT64_C(0x8000000080000000),UINT64_C(0x7f7f80807fff8001),
+        UINT64_C(0x0000010000000000),UINT64_C(0x00ff0100ff00fffe)};
+    return n%3 ? random64() : edge[random64()%(sizeof edge/sizeof *edge)];
+}
+
+static void mmx_state(X86System *s, unsigned n)
+{
+    for (unsigned k=0;k<8;k++) {
+        uint64_t v=mmx_value(n+k);
+        memcpy(s->st[k],&v,8);
+        s->st[k][8]=(uint8_t)random64();
+        s->st[k][9]=(uint8_t)random64();
+    }
+    s->ftw=(uint8_t)random64();
+    s->fsw=(uint16_t)(random64()&0x7f00);
+    s->fpu_initialized=true;
+    s->fcw=0x37f;
+    s->mxcsr=0x1f80;
+    for (unsigned k=0;k<16;k++) for (unsigned j=0;j<4;j++) {
+        float f=(float)(int32_t)random64()/(float)(1u<<(random64()%31));
+        memcpy(s->xmm[k]+4*j,&f,4);
+    }
+}
+
+// cmp ecx,7; movq mm0,mm1; paddw mm0,mm2; emms; psrld mm3,mm0; cvtps2pi mm3,xmm1;
+// emms; jnz over: pxor mm4,mm4; over: movq mm5,mm1; ud2. Both ways to the last
+// MMX instruction find the registers empty, only one through another.
+static const uint8_t mmx_branch[]={0x83,0xf9,0x07, 0x0f,0x6f,0xc1, 0x0f,0xfd,0xc2, 0x0f,0x77,
+    0x0f,0xd2,0xd8, 0x0f,0x2d,0xd9, 0x0f,0x77, 0x75,0x03, 0x0f,0xef,0xe4, 0x0f,0x6f,0xe9, 0x0f,0x0b};
+
+static void mmx_vectors(void)
+{
+    setup();
+    for (unsigned n=0;n<48;n++) for (unsigned wide=0;wide<2;wide++) {
+        X86System s=cpu();
+        s.code64=wide;
+        s.segment[1]=wide ? 8 : 27;
+        if (!wide) for (unsigned k=0;k<8;k++) s.frame.gpr[k]=(uint32_t)s.frame.gpr[k];
+        s.frame.gpr[3]=0x6000+(n%5)*3; // also unaligned
+        mmx_state(&s,n);
+        for (unsigned j=0;j<8;j++) { uint64_t v=mmx_value(n+j); memcpy(mem.ram+0x6000+8*j,&v,8); }
+        for (unsigned j=0;j<sizeof mmx_two;j++) {
+            RUN(s,1,0x0f,mmx_two[j],0xc1);
+            RUN(s,1,0x0f,mmx_two[j],0xd2);
+            RUN(s,1,0x0f,mmx_two[j],0x3b);
+            if (wide) RUN(s,1,0x4d,0x0f,mmx_two[j],0xc1); // REX does not reach MMX registers
+        }
+        for (unsigned op=0x71;op<=0x73;op++) for (unsigned kind=2;kind<=6;kind+=2) {
+            if (op==0x73 && kind==4) continue;
+            static const uint8_t counts[]={0,1,7,15,16,24,31,32,63,64,255};
+            for (unsigned j=0;j<sizeof counts;j++) RUN(s,1,0x0f,op,0xc0|kind<<3|(n&7),counts[j]);
+        }
+        unsigned imm=(unsigned)random64()&255;
+        RUN(s,1,0x0f,0x70,0xd1,imm);
+        RUN(s,1,0x0f,0x70,0xc0,imm);
+        RUN(s,1,0x0f,0x70,0x13,imm);
+        RUN(s,1,0x0f,0xc4,0xd0,imm);
+        RUN(s,1,0x0f,0xc4,0x13,imm);
+        RUN(s,1,0x0f,0xc5,0xc2,imm);
+        RUN(s,1,0x0f,0xd7,0xca);
+        RUN(s,1,0x0f,0x6e,0xc8);
+        RUN(s,1,0x0f,0x6e,0x0b);
+        RUN(s,1,0x0f,0x7e,0xc8);
+        RUN(s,1,0x0f,0x7e,0x0b);
+        RUN(s,1,0x0f,0x7f,0xc8);
+        RUN(s,1,0x0f,0x7f,0x0b);
+        RUN(s,1,0x0f,0xe7,0x0b);
+        RUN(s,1,0x0f,0x77);
+        RUN(s,1,0x0f,0x2a,0xca);
+        for (unsigned op=0x2c;op<=0x2d;op++) RUN(s,1,0x0f,op,0xca);
+        for (unsigned j=0;j<2;j++) {
+            float f=(float)(int32_t)random64()/65536.f;
+            memcpy(mem.ram+0x6020+4*j,&f,4);
+        }
+        s.frame.gpr[3]=0x6020;
+        RUN(s,1,0x0f,0x2a,0x0b);
+        for (unsigned op=0x2c;op<=0x2d;op++) RUN(s,1,0x0f,op,0x0b);
+        if (wide) {
+            RUN(s,1,0x48,0x0f,0x6e,0xc8);
+            RUN(s,1,0x49,0x0f,0x6e,0xc9);
+            RUN(s,1,0x48,0x0f,0x6e,0x0b);
+            RUN(s,1,0x48,0x0f,0x7e,0xc8);
+            RUN(s,1,0x41,0x0f,0x7e,0xc9);
+            RUN(s,1,0x48,0x0f,0x7e,0x0b);
+            RUN(s,1,0x44,0x0f,0x2a,0xca);
+            RUN(s,1,0x41,0x0f,0x2d,0xca);
+            RUN(s,1,0x44,0x0f,0xc5,0xca,imm);
+            RUN(s,1,0x44,0x0f,0xd7,0xca);
+            RUN(s,1,0x41,0x0f,0xc4,0xd1,imm);
+        }
+        // A comparison before MMX still decides a branch after it, and the
+        // x87 state is as after single steps when EMMS comes in between.
+        s.frame.gpr[1]=n&1 ? 7 : 6;
+        install(mmx_branch,sizeof mmx_branch);
+        compare_budget(s,n&1 ? 10 : 9,64);
+    }
+    // Out of range, and not a number: the interpreter's, with the invalid flag.
+    X86System s=cpu();
+    mmx_state(&s,1);
+    static const uint32_t odd[]={0x4f000000,0xcf000001,0x7fc00000,0x7f800000,0xff800000};
+    for (unsigned j=0;j<sizeof odd/sizeof *odd;j++) for (unsigned lane=0;lane<2;lane++) {
+        X86System one=s;
+        memcpy(one.xmm[2]+4*lane,&odd[j],4);
+        install((uint8_t[]){0x0f,0x2d,0xca},3);
+        X86System before=one;
+        for (unsigned n=0;n<3;n++) assert(!x86_dbt_run(jit,&mem,&one,1,watch));
+        assert(!memcmp(&before,&one,sizeof one));
+        assert(x86_dbt_precise_step(jit,&mem,&one).status==STEP_OK);
+        uint32_t got;
+        memcpy(&got,one.st[1]+4*lane,4);
+        assert(got==0x80000000u && (one.mxcsr&1));
+    }
+    // Lazy FPU switching and the translator's own x87 form: not translated,
+    // and nothing changed.
+    for (unsigned j=0;j<3;j++) {
+        X86System one=s;
+        if (j<2) one.cr0|=j ? 4 : 8;
+        else { one.fast_x87=true; one.st_fp64_mask=4; one.st_fp64[2]=1.5; }
+        install((uint8_t[]){0x0f,0xfd,0xca},3);
+        X86System before=one;
+        for (unsigned n=0;n<3;n++) assert(!x86_dbt_run(jit,&mem,&one,1,watch));
+        assert(!memcmp(&before,&one,sizeof one));
+        if (j<2) continue;
+        assert(x86_dbt_precise_step(jit,&mem,&one).status==STEP_OK);
+        assert(!one.st_fp64_mask && one.ftw==0xff && one.st[1][9]==0xff);
+    }
+}
+
 static void division_other_widths(void)
 {
     setup();
@@ -2950,6 +3088,7 @@ static void fast_x87_paths(void)
 }
 
 #ifdef PT_X86_HVF
+static unsigned hvf_precise; // steps the last hvf_compare left to the interpreter
 static void hvf_compare(X86DBT *hjit, X86Memory *hm, X86Memory *rm,
                         X86System base, unsigned steps, bool expect_pf)
 {
@@ -2959,9 +3098,11 @@ static void hvf_compare(X86DBT *hjit, X86Memory *hm, X86Memory *rm,
     memcpy(rm->ram,hm->ram,hm->size);
     rm->cr3=hm->cr3;
     unsigned done=0;
+    hvf_precise=0;
     while (done<steps) {
         unsigned n=x86_dbt_dispatch(hjit,hm,&got,steps-done,NULL);
         if (!n) {
+            hvf_precise++;
             // As the machine does it: what the step did not touch stays.
             X86Step st=x86_dbt_precise_step(hjit,hm,&got);
             if (expect_pf && st.status==STEP_PAGE_FAULT) break;
@@ -2992,6 +3133,127 @@ static void hvf_compare(X86DBT *hjit, X86Memory *hm, X86Memory *rm,
         if (got.ftw&(1u<<k)) assert(!memcmp(got.st[k],want.st[k],10));
     assert(!memcmp(hm->ram,rm->ram,hm->size));
     cases++;
+}
+
+// Under the hypervisor: the colour conversion of a 2007 game, then random
+// sequences with x87 code and branches between the MMX instructions.
+static void hvf_mmx(X86DBT *hjit, X86Memory *hm, X86Memory *rm, X86System base,
+                    uint8_t *code_ram, uint8_t *data_ram)
+{
+    {
+        X86System s=base;
+        mmx_state(&s,1);
+        s.ftw=0;
+        s.fsw=0;
+        s.frame.gpr[1]=6;
+        s.frame.gpr[0]=0;
+        for (unsigned j=0;j<8;j++) { uint64_t v=random64(); memcpy(data_ram+8*j,&v,8); }
+        memcpy(s.xmm[7],(float[]){0.5f,0.25f,0.75f,1.f},16);
+        const uint8_t code[]={
+            0x0f,0x6e,0x04,0x83,       // loop: movd mm0,[ebx+eax*4]
+            0x0f,0x60,0xc0,            // punpcklbw mm0,mm0
+            0x0f,0x6f,0xc8,            // movq mm1,mm0
+            0x0f,0x61,0xc0,            // punpcklwd mm0,mm0
+            0x0f,0x69,0xc9,            // punpckhwd mm1,mm1
+            0x0f,0x72,0xe0,0x18,       // psrad mm0,24
+            0x0f,0x72,0xd1,0x18,       // psrld mm1,24
+            0x0f,0x2a,0xc1,            // cvtpi2ps xmm0,mm1
+            0x0f,0x16,0xc0,            // movlhps xmm0,xmm0
+            0x0f,0x2a,0xc0,            // cvtpi2ps xmm0,mm0
+            0x0f,0x59,0xc7,            // mulps xmm0,xmm7
+            0x0f,0x2d,0xd0,            // cvtps2pi mm2,xmm0
+            0x0f,0x12,0xc0,            // movhlps xmm0,xmm0
+            0x0f,0x2d,0xd8,            // cvtps2pi mm3,xmm0
+            0x0f,0x6b,0xd3,            // packssdw mm2,mm3
+            0x0f,0x67,0xd2,            // packuswb mm2,mm2
+            0x0f,0x7e,0x54,0x83,0x20,  // movd [ebx+eax*4+32],mm2
+            0x83,0xc0,0x01,            // add eax,1
+            0x83,0xe9,0x01,            // sub ecx,1
+            0x75,0xc0,                 // jnz loop
+            0x0f,0x77,                 // emms
+            0xd9,0xe8,                 // fld1
+            0xcc
+        };
+        memcpy(code_ram,code,sizeof code);
+        x86_dbt_flush(hjit);
+        hvf_compare(hjit,hm,rm,s,6*20+2,false);
+        assert(!hvf_precise);
+    }
+    for (unsigned n=0;n<4;n++) {
+        X86System s=base;
+        mmx_state(&s,n);
+        s.fsw=0;
+        s.frame.gpr[1]=n&1 ? 7 : 6;
+        // A jump and more instructions after it: the first block must have
+        // the budget for all of its instructions, the skipped one too.
+        unsigned at=sizeof mmx_branch-2;
+        memcpy(code_ram,mmx_branch,at);
+        code_ram[at]=0xeb;
+        code_ram[at+1]=0;
+        memset(code_ram+at+2,0x90,32);
+        code_ram[at+34]=0xcc;
+        x86_dbt_flush(hjit);
+        hvf_compare(hjit,hm,rm,s,(n&1 ? 10 : 9)+1+10,false);
+        assert(!hvf_precise);
+        // cmp ecx,7; cvtps2pi mm3,xmm1; jnz over: movd edx,mm3; over: jmp
+        memcpy(code_ram,(uint8_t[]){0x83,0xf9,0x07, 0x0f,0x2d,0xd9, 0x75,0x03, 0x0f,0x7e,0xda, 0xeb,0x00},13);
+        memset(code_ram+13,0x90,32);
+        x86_dbt_flush(hjit);
+        hvf_compare(hjit,hm,rm,s,(n&1 ? 4 : 3)+1+10,false);
+        assert(!hvf_precise);
+        // x87 values left in the registers MMX then writes and reads:
+        // movd mm1,ecx; emms; fld1; fld1; movd mm7,ecx; movq [ebx],mm6; paddb mm6,mm7
+        const uint8_t mixed[]={0x0f,0x6e,0xc9, 0x0f,0x77, 0xd9,0xe8, 0xd9,0xe8,
+            0x0f,0x6e,0xf9, 0x0f,0x7f,0x33, 0x0f,0xfc,0xf7, 0xcc};
+        memcpy(code_ram,mixed,sizeof mixed);
+        x86_dbt_flush(hjit);
+        hvf_compare(hjit,hm,rm,s,7,false);
+        assert(hvf_precise==1);
+    }
+    for (unsigned n=0;n<600;n++) {
+        X86System s=base;
+        mmx_state(&s,n);
+        s.ftw=0;
+        s.fsw=0;
+        s.frame.gpr[1]=(uint32_t)random64();
+        for (unsigned j=0;j<8;j++) { uint64_t v=mmx_value(n+j); memcpy(data_ram+8*j,&v,8); }
+        uint8_t code[256];
+        unsigned at=0, count=0;
+        bool dirty=false; // the x87 stack may hold something
+        while (at<150) {
+            unsigned pick=(unsigned)(random64()%16), m=0xc0|((unsigned)random64()&63);
+            unsigned op=mmx_two[random64()%sizeof mmx_two], disp=(unsigned)(random64()%56);
+            if (pick<7) { code[at++]=0x0f; code[at++]=(uint8_t)op; code[at++]=(uint8_t)m; dirty=true; }
+            else if (pick<9) { code[at++]=0x0f; code[at++]=(uint8_t)op; code[at++]=(uint8_t)(0x43|(m&0x38)); code[at++]=(uint8_t)disp; dirty=true; }
+            else if (pick==9) { code[at++]=0x0f; code[at++]=0x7f; code[at++]=(uint8_t)(0x43|(m&0x38)); code[at++]=(uint8_t)disp; dirty=true; }
+            else if (pick==10) { code[at++]=0x0f; code[at++]=0x7e; code[at++]=(uint8_t)(0xc1|(m&0x38)); dirty=true; } // to ecx
+            else if (pick==11) { code[at++]=0x0f; code[at++]=0x6e; code[at++]=(uint8_t)(0xc1|(m&0x38)); dirty=true; }
+            else if (pick==12) { code[at++]=0x81; code[at++]=0xf9; for (unsigned j=0;j<4;j++) code[at++]=(uint8_t)random64(); } // cmp ecx,imm32
+            else if (pick==13) { // jcc over one MMX instruction
+                code[at++]=(uint8_t)(0x70|(random64()&15)); code[at++]=3;
+                code[at++]=0x0f; code[at++]=0xef; code[at++]=(uint8_t)m;
+                dirty=true;
+            } else if (pick==14) { code[at++]=0x0f; code[at++]=0x77; dirty=false; }
+            else if (!dirty) { // fld1; fadd st,st; fstp qword [ebx+disp]; movd mm7,ecx
+                // The fast x87 path leaves a popped register's content undefined.
+                memcpy(code+at,(uint8_t[]){0xd9,0xe8,0xd8,0xc0,0xdd,0x5b,(uint8_t)(disp&56),0x0f,0x6e,0xf9},10);
+                at+=10;
+                dirty=true;
+            }
+        }
+        code[at++]=0x0f; code[at++]=0x77;
+        memset(code+at,0x90,64);
+        memcpy(code_ram,code,at+64);
+        x86_dbt_flush(hjit);
+        X86System probe=s;
+        memcpy(rm->ram,hm->ram,hm->size);
+        rm->cr3=hm->cr3;
+        uint64_t end=s.frame.rip+at;
+        while (probe.frame.rip<end) { assert(x86_system_step(rm,&probe).status==STEP_OK); count++; }
+        hvf_compare(hjit,hm,rm,s,count,false);
+        // At most one step after each x87 sequence converts the registers.
+        assert(hvf_precise<=count/7+1);
+    }
 }
 
 static void hvf_compat32_paths(void)
@@ -3110,6 +3372,22 @@ static void hvf_compat32_paths(void)
         memcpy(hram+0x4000,code,sizeof code);
         x86_dbt_flush(hjit);
         hvf_compare(hjit,&hm,&rm,s,5,false);
+    }
+
+    hvf_mmx(hjit,&hm,&rm,base,hram+0x4000,hram+0x6000);
+    // A page fault in an MMX load or store comes before any change.
+    for (unsigned store=0;store<2;store++) {
+        X86System s=base;
+        mmx_state(&s,2);
+        s.frame.gpr[1]=0xa000;
+        const uint8_t code[]={0x0f,0x77, 0xd9,0xe8, 0xdd,0xd8, 0x0f,store ? 0x7f : 0x6f,0x01, 0xcc};
+        memcpy(hram+0x4000,code,sizeof code);
+        x86_dbt_flush(hjit);
+        hvf_compare(hjit,&hm,&rm,s,3,true);
+        const uint8_t plain[]={0x0f,0xfd,0xc1, 0x0f,store ? 0x7e : 0x6e,0x01, 0xcc};
+        memcpy(hram+0x4000,plain,sizeof plain);
+        x86_dbt_flush(hjit);
+        hvf_compare(hjit,&hm,&rm,s,1,true);
     }
 
     // Test 2: SSE + fast_x87 (exact + irrational FSQRT verifying MXCSR preservation) + RDTSC fallback
@@ -3751,6 +4029,9 @@ static void hvf_user64_paths(void)
     base.frame.gpr[5]=STK_VA;  // RBP
     base.frame.gpr[3]=DATA_VA; // RBX
     base.frame.gpr[7]=DATA_VA+0x80; // RDI
+
+    hvf_mmx(hjit,&hm,&rm,base,hram+0x10000,hram+0x12000);
+    x86_dbt_flush(hjit); // the tests below replace the code from outside
 
     // Test 1: High 47-bit user VAs, R8..R15, XMM8..XMM15, 64-bit CALL/RET/LEAVE/PUSH/POP/MOVSXD,
     // RIP-relative load/store, gs: 64-bit load, 64-bit mem ALU/CMP/RMW/IMUL/CMOV, comisd+sete/cmovb, RO->RW upgrade
@@ -5472,6 +5753,7 @@ int main(void)
     integer_vectors();
     division_other_widths();
     graphics_vectors();
+    mmx_vectors();
     division32();
     absolute_moves();
     comparison_guards();

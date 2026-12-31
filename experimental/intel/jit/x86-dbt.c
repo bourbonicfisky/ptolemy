@@ -47,7 +47,7 @@ enum { ARENA_WORDS=32<<20, SCRATCH_END=2<<20 };
 #endif
 typedef enum {
     ADD, OR, ADC, SBB, AND, SUB, XOR, CMP, TEST, INC, DEC, SHL, SHR, SAR,
-    ROL, ROR, IMUL, MUL_PAIR, IMUL_PAIR, NEG, INVERT, BSWAP, BSF, BSR, DIV32, IDIV32, VECTOR, MOV, EXTEND, LEA, CMOV, SET, CMPXCHG, XADD, FENCE, RDTSC, SHRD, SHLD, NOP, DIV_WIDE, BIT, PROBE_READ, CMP_PAIR, PUSH_MEMORY, POP_MEMORY, PORT_IO, FP_HELPER, X87_REG, X87_OP, X87_TRANSFER, X87_ARITH, XCHG, DESCRIPTOR, SEG_READ, CLTS, SIGN_PAIR, SEG_LOAD, TABLE_LOAD, FX_MEMORY, MSR, CPU_ID, MONITOR_WAIT, INVALIDATE_CACHE, CONTROL_WRITE, CONTROL_READ, SWAP_GS, CLEAR_FLAG, ENABLE_IRQ, PUSH, PUSHFLAGS, POPFLAGS, POP, LEAVE, CALL, RET, JMP, JCC, INDIRECT, SOFTWARE_INT, SYSCALL64, SYSRET64, SYSENTER32, SYSEXIT32, IRET64, FAR_RETURN, COPY, FILL, CMPS, SCAS
+    ROL, ROR, IMUL, MUL_PAIR, IMUL_PAIR, NEG, INVERT, BSWAP, BSF, BSR, DIV32, IDIV32, VECTOR, MMX, MOV, EXTEND, LEA, CMOV, SET, CMPXCHG, XADD, FENCE, RDTSC, SHRD, SHLD, NOP, DIV_WIDE, BIT, PROBE_READ, CMP_PAIR, PUSH_MEMORY, POP_MEMORY, PORT_IO, FP_HELPER, X87_REG, X87_OP, X87_TRANSFER, X87_ARITH, XCHG, DESCRIPTOR, SEG_READ, CLTS, SIGN_PAIR, SEG_LOAD, TABLE_LOAD, FX_MEMORY, MSR, CPU_ID, MONITOR_WAIT, INVALIDATE_CACHE, CONTROL_WRITE, CONTROL_READ, SWAP_GS, CLEAR_FLAG, ENABLE_IRQ, PUSH, PUSHFLAGS, POPFLAGS, POP, LEAVE, CALL, RET, JMP, JCC, INDIRECT, SOFTWARE_INT, SYSCALL64, SYSRET64, SYSENTER32, SYSEXIT32, IRET64, FAR_RETURN, COPY, FILL, CMPS, SCAS
 } Kind;
 typedef struct {
     unsigned base, index, scale;
@@ -67,6 +67,13 @@ static inline bool is_x87_cw(const Ins *i)
 {
     return i->kind==X87_OP && (i->imm>>8)==0xd9 && (i->load || i->store) &&
            (((i->imm>>3)&7)==5 || ((i->imm>>3)&7)==7);
+}
+// Needs the vector unit: the guest's CR0.TS and EM are the block's to check.
+static inline bool is_simd(const Ins *i) { return i->kind==VECTOR || i->kind==MMX; }
+// MMX conversions round, and raise flags, under MXCSR like scalar SSE.
+static inline bool is_mmx_convert(const Ins *i)
+{
+    return i->kind==MMX && (i->cc==0x2a || i->cc==0x2c || i->cc==0x2d);
 }
 static inline bool is_mxcsr_op(const Ins *i)
 {
@@ -168,6 +175,95 @@ static bool vector(Ins *i, unsigned op, bool small, bool repeat,
     return true;
 }
 
+// MMX: opcodes of the 0F map without a prefix, on the low 64 bits of the x87
+// registers by number. cc keeps the opcode, neon the operation on v1 (the
+// destination's old value) and v0 (the source) into v0. MASKMOVQ, SSSE3 on MMX
+// registers and the moves to and from XMM registers stay with the interpreter.
+static bool mmx(Ins *i, Reader *r, unsigned op, unsigned rex, unsigned m,
+                unsigned reg, unsigned rm, bool mem)
+{
+    unsigned to=(m>>3)&7, from=m&7; // no REX extension for MMX registers
+    Ins v={0};
+    i->kind=MMX;
+    i->cc=op&255;
+    i->width=i->read=8;
+    i->dst=to;
+    i->src=mem ? NONE : from;
+    i->load=mem;
+    switch (op) {
+    case 0x12a: i->dst=reg; i->neon=0x0e21d800; return true; // CVTPI2PS: scvtf v0.2s
+    case 0x12c: case 0x12d: // CVTTPS2PI, CVTPS2PI: fcvtzs / fcvtns v0.2s
+        i->src=mem ? NONE : rm;
+        i->neon=op==0x12c ? 0x0ea1b800 : 0x0e21a800;
+        return true;
+    case 0x16e: // MOVD, MOVQ from a general register or memory
+        i->src=mem ? NONE : rm;
+        i->read=rex&8 ? 8 : 4;
+        return true;
+    case 0x16f: return true;
+    case 0x17e: // MOVD, MOVQ to a general register or memory
+        i->read=rex&8 ? 8 : 4;
+        i->src=to;
+        i->dst=mem ? NONE : rm;
+        i->load=false;
+        i->store=mem;
+        return true;
+    case 0x1e7: // MOVNTQ
+        if (!mem) return false;
+        // fall through
+    case 0x17f:
+        i->src=to;
+        i->dst=mem ? NONE : from;
+        i->load=false;
+        i->store=mem;
+        return true;
+    case 0x170: i->imm=take(r,1); return true; // PSHUFW
+    case 0x171: case 0x172: case 0x173: { // shifts by an immediate, on the r/m register
+        if (mem || (to!=2 && to!=6 && !(to==4 && op!=0x173))) return false;
+        unsigned amount=(unsigned)take(r,1), bits=16u<<(op-0x171);
+        i->imm=amount;
+        i->dst=from;
+        if (!amount) return true;
+        if (amount>=bits && to!=4) i->neon=0x6f00e400; // movi v0.2d,#0
+        else if (to==6) i->neon=0x4f005400 | ((bits+amount)<<16);
+        else {
+            if (amount>bits) amount=bits;
+            i->neon=(to==2 ? 0x6f000400 : 0x4f000400) | ((2*bits-amount)<<16);
+        }
+        return true;
+    }
+    case 0x1c4: // PINSRW
+        i->src=mem ? NONE : rm;
+        i->read=2;
+        i->imm=take(r,1)&3;
+        return true;
+    case 0x1c5: case 0x1d7: // PEXTRW, PMOVMSKB
+        if (mem) return false;
+        i->dst=reg;
+        if (op==0x1c5) i->imm=take(r,1)&3;
+        return true;
+    case 0x1d1: case 0x1d2: case 0x1d3: case 0x1e1: case 0x1e2: case 0x1f1: case 0x1f2: case 0x1f3:
+        i->neon=((op&0xf0)==0xe0 ? 0x4e204420 : 0x6e204420) | ((op&3)<<22); // sshl / ushl
+        return true;
+    case 0x163: i->neon=0x0e214820; return true; // PACKSSWB: sqxtn v0.8b,v1.8h
+    case 0x167: i->neon=0x2e212820; return true; // PACKUSWB: sqxtun
+    case 0x16b: i->neon=0x0e614820; return true; // PACKSSDW: sqxtn v0.4h,v1.4s
+    case 0x1e3: i->neon=0x2e601420; return true; // PAVGW: urhadd v0.4h
+    case 0x1e4: i->neon=0x2e60c020; return true; // PMULHUW: umull v0.4s
+    case 0x1e5: case 0x1f5: i->neon=0x0e60c020; return true; // PMULHW, PMADDWD: smull
+    case 0x1f4: i->neon=0x2ea0c020; return true; // PMULUDQ: umull v0.2d
+    case 0x1f6: i->neon=0x2e207420; return true; // PSADBW: uabd v0.8b
+    case 0x16c: case 0x16d: return false; // XMM only
+    default:
+        // The rest is lane by lane as in SSE2, at half the length. Whole
+        // quadwords have no such form, and need none.
+        if (op<0x160 || !vector(&v,op,true,false,0,0,false) || !v.neon ||
+            (v.lanes!=SIMPLE && v.lanes!=SATURATE)) return false;
+        i->neon=op==0x1d4 || op==0x1fb ? v.neon : v.neon&~0x40000000u;
+        return true;
+    }
+}
+
 static bool binary_fp_op(unsigned op)
 {
     return op==0x158 || op==0x159 || op==0x15c || op==0x15e;
@@ -240,6 +336,7 @@ static bool decode(Reader *r, uint64_t pc, bool wide, Ins *i)
     else if (wide && op==0x106 && !small) i->kind=CLTS;
     else if (!wide && op==0xcb && !small) i->kind=FAR_RETURN;
     else if (op==0x1a2) i->kind=CPU_ID;
+    else if (op==0x177 && !small && !repeat && !lock) { i->kind=MMX; i->cc=0x77; } // EMMS
     else if (op==0x109 && wide) i->kind=INVALIDATE_CACHE;
     else if (wide && op==0xcf && size==8) i->kind=IRET64;
     else if (!wide && op==0x134 && !small) i->kind=SYSENTER32;
@@ -869,6 +966,9 @@ static bool decode(Reader *r, uint64_t pc, bool wide, Ins *i)
             i->dst=reg;
             i->src=rm;
             i->load=mem;
+        } else if (!small && !repeat && !f2 && !lock && op!=0x1c6 &&
+                   (op>=0x160 || op==0x12a || op==0x12c || op==0x12d)) {
+            if (!mmx(i,r,op,rex,m,reg,rm,mem)) return false;
         } else if (!vector(i,op,small,repeat,reg,rm,mem)) return false;
         else if (i->lanes==SHUFFLE || i->lanes==SHUFFLE_PAIR) i->imm=take(r,1);
         if (i->kind==FP_HELPER || (i->kind==VECTOR && (i->lanes==PACK_MATH ||
@@ -1722,6 +1822,7 @@ typedef struct {
     bool ordered, plain, vec_ordered, integer_runs;
     uint8_t pinned[2]; // guest R8..R15 held in x16/x17 within a register-only run
     uint8_t user_safe; // 64-bit HVF: resident GPRs 0..7 proven bit 63 == 0
+    uint8_t mmx_run; // 1: the x87 registers hold their 80-bit form, 2: also tagged in use
     uint16_t xmm_z64, xmm_z32; // XMM regs proven zero in bits 127..64 / 127..32
     bool hvf_tsc; // the hypervisor guest can compute the SMP clock itself
     bool daz; // HVF: compiled for a guest that reads subnormals as zero (MXCSR.DAZ)
@@ -3492,9 +3593,172 @@ static void emit_x87_fast_fprem(Emit *e, unsigned n)
     emit_slow_end(e,skip);
 }
 
+// x9 = the place of an MMX register in the x87 registers. Leaves NZCV alone.
+static void mmx_address(Emit *e, unsigned reg)
+{
+    word(e,0x91000269u | ((uint32_t)(offsetof(X86System,st)+10*reg)<<10)); // add x9,x19,#st[reg]
+}
+
+static void mmx_load(Emit *e, unsigned v, unsigned reg)
+{
+    mmx_address(e,reg);
+    word(e,0xfd400120u | v); // ldr d(v),[x9]
+}
+
+// v0 to an MMX register. Sign and exponent of the x87 register become ones.
+static void mmx_write(Emit *e, unsigned reg)
+{
+    mmx_address(e,reg);
+    word(e,0xfd000120u); // str d0,[x9]
+    word(e,0x529fffebu); // mov w11,#0xffff
+    word(e,0x7900112bu); // strh w11,[x9,#8]
+}
+
+// One MMX instruction, its memory operand at x0. The interpreter takes over
+// while the FPU is not the program's, and once when the x87 registers are in
+// the translator's double form: its step converts them. Nothing is changed
+// before the last access that can fault.
+static void emit_mmx(Emit *e, const Ins *i, unsigned n, int prev_nzcv)
+{
+    FailBr fb={0};
+    unsigned op=i->cc;
+    bool flags=true; // NZCV survives
+    if (i->load) {
+        if (i->read==2) transfer(e,false,2,0,0,2);
+        else scalar_load(e,0,i->read);
+    }
+    if (!e->mmx_run) {
+        transfer(e,false,9,19,offsetof(X86System,cr0),1);
+        word(e,0x121e0529u); // and w9,w9,#12 (EM|TS)
+        transfer(e,false,11,19,offsetof(X86System,st_fp64_mask),1);
+        word(e,0x2a0b0129u); // orr w9,w9,w11
+        fail_br(e,&fb,0x35000009u); // cbnz w9,fail
+        e->mmx_run=1;
+    }
+    if (op==0x77) {
+        transfer(e,true,31,19,offsetof(X86System,ftw),1);
+        e->mmx_run=1;
+        goto done;
+    }
+    bool write=true;
+    switch (op) {
+    case 0x7e: case 0x7f: case 0xe7:
+        mmx_load(e,0,i->src);
+        if (i->store) {
+            word(e,i->read==4 ? 0x1e260002u : 0x9e660002u); // fmov w2/x2,s0/d0
+            transfer(e,true,2,0,0,i->read);
+        } else if (op==0x7e) {
+            word(e,i->read==4 ? 0x1e260002u : 0x9e660002u);
+            put(e,2,i->dst,8);
+        } else mmx_write(e,i->dst);
+        write=false;
+        break;
+    case 0x6e:
+        if (!i->load) {
+            get(e,2,i->src,i->read);
+            word(e,0x9e670040u); // fmov d0,x2
+        }
+        break;
+    case 0x6f:
+        if (!i->load) mmx_load(e,0,i->src);
+        break;
+    case 0xc4:
+        if (!i->load) get(e,2,i->src,2);
+        mmx_load(e,0,i->dst);
+        xmm_ins_gpr(e,0,(unsigned)i->imm,2,2);
+        break;
+    case 0xc5:
+        mmx_load(e,0,i->src);
+        xmm_umov(e,2,0,(unsigned)i->imm,2);
+        put(e,2,i->dst,8);
+        write=false;
+        break;
+    case 0xd7:
+        mmx_load(e,0,i->src);
+        word(e,0x2f090400u); // ushr v0.8b,v0.8b,#7
+        word(e,0x2f191400u); // usra v0.4h,v0.4h,#7
+        word(e,0x2f321400u); // usra v0.2s,v0.2s,#14
+        word(e,0x7f641400u); // usra d0,d0,#28
+        word(e,0x0e013c02u); // umov w2,v0.b[0]
+        put(e,2,i->dst,8);
+        write=false;
+        break;
+    case 0x70: {
+        uint64_t table=0;
+        for (unsigned j=0;j<8;j++)
+            table|=(uint64_t)(2*((i->imm>>(2*(j/2)))&3)+(j&1))<<(8*j);
+        if (!i->load) mmx_load(e,0,i->src);
+        literal(e,9,table);
+        word(e,0x9e670122u); // fmov d2,x9
+        word(e,0x0e020000u); // tbl v0.8b,{v0.16b},v2.8b
+        break;
+    }
+    case 0x71: case 0x72: case 0x73:
+        mmx_load(e,0,i->dst);
+        if (i->neon) word(e,i->neon);
+        break;
+    case 0x2a:
+        if (!i->load) mmx_load(e,0,i->src);
+        word(e,i->neon);
+        xmm_ins_lane(e,16+i->dst,0,0,0,8);
+        e->xmm_z32&=(uint16_t)~(1u<<i->dst);
+        write=false;
+        // From memory it leaves the x87 state alone.
+        if (i->load) goto done;
+        break;
+    case 0x2c: case 0x2d:
+        // Both lanes in range before either can raise a flag.
+        if (!i->load) word(e,0x1e604000u | ((16+i->src)<<5)); // fmov d0,d(src)
+        word(e,0x4f215402u); // shl v2.4s,v0.4s,#1
+        word(e,0x6eb0a842u); // umaxv s2,v2.4s
+        word(e,0x0e043c47u); // umov w7,v2.s[0]
+        literal(e,8,0x9e000000u); // 2^31 << 1
+        word(e,0x6b0800ffu); // cmp w7,w8
+        fail_br(e,&fb,0x54000002u); // b.hs fail
+        word(e,i->neon);
+        flags=false;
+        break;
+    default:
+        if (!i->load) mmx_load(e,0,i->src);
+        mmx_load(e,1,i->dst);
+        if (op==0x63 || op==0x67 || op==0x6b) {
+            word(e,0x6e180401u); // mov v1.d[1],v0.d[0]
+        } else if ((op>=0xd1 && op<=0xd3) || op==0xe1 || op==0xe2 || (op>=0xf1 && op<=0xf3)) {
+            // The whole quadword is the count: clamp it, NEON reads a byte.
+            word(e,0x9e660002u); // fmov x2,d0
+            word(e,0xd2800809u); // mov x9,#64
+            word(e,0xeb09005fu); // cmp x2,x9
+            word(e,0x9a893042u); // csel x2,x2,x9,lo
+            if (op<0xf0) word(e,0xcb0203e2u); // neg x2,x2
+            word(e,0x4e010c40u); // dup v0.16b,w2
+            flags=false;
+        }
+        word(e,i->neon);
+        if (op==0xe4 || op==0xe5) word(e,0x0f108400u); // shrn v0.4h,v0.4s,#16
+        else if (op==0xf5) word(e,0x4ea0bc00u); // addp v0.4s,v0.4s,v0.4s
+        else if (op==0xf6) word(e,0x2e303800u); // uaddlv h0,v0.8b
+        break;
+    }
+    if (write) mmx_write(e,i->dst);
+    if (e->mmx_run<2) {
+        word(e,0x52801fe9u); // mov w9,#0xff
+        transfer(e,true,9,19,offsetof(X86System,ftw),1);
+        transfer(e,false,9,19,offsetof(X86System,fsw),2);
+        word(e,0x12127129u); // and w9,w9,#~0x3800 (top = 0)
+        transfer(e,true,9,19,offsetof(X86System,fsw),2);
+        e->mmx_run=2;
+    }
+done:
+    if (fb.n) emit_fail_tail(e,&fb,n);
+    // The software address check compares; a hardware one does not.
+    if (flags && (e->hvf || (!i->load && !i->store))) e->nzcv=prev_nzcv;
+}
+
 static void emit_one(Emit *e, const Ins *i, unsigned n)
 {
     Kind k=i->kind;
+    // What may touch the x87 registers, or whose they are, ends a run of MMX.
+    if (k>POP_MEMORY && k!=XCHG && k!=SIGN_PAIR && !(k>=PUSH && k<=INDIRECT)) e->mmx_run=0;
     unsigned w=i->width;
     unsigned move_limit=16;
     int prev_nzcv=e->nzcv;
@@ -5735,6 +5999,7 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
         e->nzcv=k==CMPXCHG ? 1 : 2;
         return;
     }
+    if (k==MMX) { emit_mmx(e,i,n,prev_nzcv); return; }
     if (k==VECTOR) {
         bool scalar_move_smp=e->smp && w<16 && !i->neon && i->lanes!=ROUND_FP && i->lanes!=PACK_RECIP;
         // 16-byte stores order themselves in vector16() or transfer().
@@ -9134,7 +9399,8 @@ retry_emit:
             b->device_reg=PORT_BLOCK;
         }
         if (i->kind==POPFLAGS) b->flags|=BF_SHADOW_BLOCK;
-        if (i->kind==VECTOR || i->kind==FP_HELPER) b->flags|=BF_SIMD;
+        if (is_simd(i) || i->kind==FP_HELPER) b->flags|=BF_SIMD;
+        if (is_mmx_convert(i)) b->flags|=BF_SCALAR|BF_MATH;
         if (i->kind==VECTOR && i->lanes!=PACK_RECIP && (i->width<16 || i->lanes==PACK_MATH || i->lanes==PACK_SELECT || i->lanes==PACK_CAST)) {
             b->flags|=BF_SCALAR;
             if (i->neon) b->flags|=BF_MATH;
@@ -9244,7 +9510,7 @@ retry_emit:
         if (i->kind==VECTOR && i->lanes==FP_COMPARE) { i->preserve=live; }
         if (i->kind==VECTOR && (i->width<16 || i->lanes==PACK_MATH || i->lanes==PACK_SELECT || i->lanes==PACK_CAST) && i->neon) { live=true; live_cf=true; }
         if (i->kind==DIV32 || i->kind==IDIV32 || i->kind==DIV_WIDE) { live=true; live_cf=true; }
-        if (i->load || i->store || (i->kind==VECTOR && i->lanes==ROUND_FP) || i->kind==CONTROL_WRITE || i->kind==X87_REG || i->kind==X87_OP || i->kind==X87_ARITH || i->kind==INDIRECT || i->kind==JMP || i->kind==PUSHFLAGS || i->kind==CALL || i->kind==RET) {
+        if (i->load || i->store || (i->kind==VECTOR && i->lanes==ROUND_FP) || i->kind==CONTROL_WRITE || i->kind==MMX || i->kind==X87_REG || i->kind==X87_OP || i->kind==X87_ARITH || i->kind==INDIRECT || i->kind==JMP || i->kind==PUSHFLAGS || i->kind==CALL || i->kind==RET) {
             live=true; live_cf=true;
         }
         if (i->kind==SET || i->kind==CMOV) {
@@ -9482,7 +9748,7 @@ retry_emit:
     }
     for (unsigned j=0;j<count;j++) {
         ins_pos[j]=e.len;
-        if (is_label[j]) { e.nzcv=0; e.flags_clean=false; e.tlb_live=0; e.xmm_z64=0; e.xmm_z32=0; }
+        if (is_label[j]) { e.nzcv=0; e.flags_clean=false; e.tlb_live=0; e.xmm_z64=0; e.xmm_z32=0; e.mmx_run=0; }
         if (defer_cmp[j]==1 || defer_cmp[j]==2) {
             emit_cmp_test_only(&e,&ins[j],ins[j+1].cc);
             continue;
@@ -10247,7 +10513,7 @@ retry_hvf:
             r.pos=length;
             break;
         }
-        if (i->kind==VECTOR || is_mxcsr_op(i)) {
+        if (is_simd(i) || is_mxcsr_op(i)) {
             if (!count) b->simd_first=true;
             else if (no_simd) {
                 r.pos=length;
@@ -10435,7 +10701,8 @@ retry_hvf:
             r.pos=length;
             break;
         }
-        if (i->kind==VECTOR || is_mxcsr_op(i)) b->flags|=BF_SIMD;
+        if (is_simd(i) || is_mxcsr_op(i)) b->flags|=BF_SIMD;
+        if (is_mmx_convert(i)) b->flags|=BF_SCALAR|BF_MATH;
         if (i->kind==VECTOR && i->lanes!=PACK_RECIP && (i->width<16 || i->lanes==PACK_MATH || i->lanes==PACK_SELECT || i->lanes==PACK_CAST)) {
             b->flags|=BF_SCALAR;
             if (i->neon) b->flags|=BF_MATH;
@@ -10512,7 +10779,7 @@ retry_hvf:
         if (i->kind==VECTOR && i->lanes==FP_COMPARE) { i->preserve=live; }
         if (i->kind==VECTOR && (i->width<16 || i->lanes==PACK_MATH || i->lanes==PACK_SELECT || i->lanes==PACK_CAST) && i->neon) { live=true; live_cf=true; }
         if (i->kind==DIV32 || i->kind==IDIV32 || i->kind==DIV_WIDE) { live=true; live_cf=true; }
-        if (i->load || i->store || i->kind==X87_REG || i->kind==X87_OP || i->kind==X87_ARITH ||
+        if (i->load || i->store || i->kind==MMX || i->kind==X87_REG || i->kind==X87_OP || i->kind==X87_ARITH ||
             i->kind==INDIRECT || i->kind==JMP || i->kind==PUSHFLAGS || i->kind==CALL || i->kind==RET) {
             live=true; live_cf=true;
         }
@@ -10591,7 +10858,7 @@ retry_hvf:
     for (unsigned j=0;j<count;j++) {
         b->data->arm_off[j]=(uint16_t)e.len;
         ins_pos[j]=e.len;
-        if (is_label[j]) { e.nzcv=0; e.flags_clean=false; e.xmm_z64=0; e.xmm_z32=0; e.user_safe=0; }
+        if (is_label[j]) { e.nzcv=0; e.flags_clean=false; e.xmm_z64=0; e.xmm_z32=0; e.user_safe=0; e.mmx_run=0; }
         if (defer_cmp[j]==1 || defer_cmp[j]==2) {
             emit_cmp_test_only(&e,&ins[j],ins[j+1].cc);
             continue;

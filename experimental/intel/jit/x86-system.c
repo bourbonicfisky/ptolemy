@@ -2133,8 +2133,12 @@ static X86Step mmx_op(Decode *d, unsigned op)
         else memcpy(&b,s->xmm[rm.reg],8);
         r.q[1]=0;
         for (int i=0;i<2;i++) {
-            double value=op==0x12c ? trunc(b.f[i]) : sse_round(b.f[i],s->mxcsr>>13);
-            r.sd[i]=value>=-0x1p31 && value<0x1p31 ? (int32_t)value : INT32_MIN;
+            float from=(s->mxcsr&0x40) && fpclassify(b.f[i])==FP_SUBNORMAL ? copysignf(0,b.f[i]) : b.f[i];
+            double value=op==0x12c ? trunc(from) : sse_round(from,s->mxcsr>>13);
+            bool fits=value>=-0x1p31 && value<0x1p31;
+            r.sd[i]=fits ? (int32_t)value : INT32_MIN;
+            if (!fits) s->mxcsr|=1;
+            else if (value!=from) s->mxcsr|=32;
         }
     } else {
         if (op>=0x171 && op<=0x173) {

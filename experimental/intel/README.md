@@ -936,7 +936,10 @@ What the suite found and what was done:
   missing (only ROUNDxx and PALIGNR existed); the first of them stopped
   the machine. `jit/x86-system.c` now has both sets on XMM registers
   (`vector_sse4`), MMX on the x87 registers (`mmx_op`), and PSADBW, LDDQU
-  and MOVNTI. A newly installed system needs them too: its first start
+  and MOVNTI. MMX is also translated (`emit_mmx` in `jit/x86-dbt.c`): games of
+  the time use it for colours and vertices, and one instruction at a time
+  Tomb Raider: Anniversary drew 0.6 pictures a second in its first level
+  (3.4 in the menu), translated 28 (108). A newly installed system needs them too: its first start
   runs PSHUFB and PSADBW in libSystem.
 - The Radeon X1000 driver compiles ARB fragment programs, GLSL and Core
   Image kernels to R500 fragment programs. The device recognized a few
