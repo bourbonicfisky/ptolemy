@@ -670,6 +670,14 @@ the decoder still refuses a pixel-coordinate read on unit 3 and a read
 of XY overwritten in the same group. This leaves other texture routes
 and dependent reads unresolved.
 
+The decoder has since been extended to all sixteen units, and the draw
+builder to twelve interpolated inputs instead of eight. A TEXKILL may test a
+register that an earlier lookup of its group writes: it reads the value
+from before the group. BioShock needs all three. A float render target
+sampled in its own format is now a view of the Metal texture, as the 8-bit
+formats were. Float targets still hold 8 bits a channel in Metal, so
+values above one clamp and dark gradients show steps.
+
 Intel-104 expands straight-line RV530 programs to include projected
 lookups, XYZ coordinates, destination swizzles and partial writes.
 The decoder stages a sample in T30 when it must merge channels.

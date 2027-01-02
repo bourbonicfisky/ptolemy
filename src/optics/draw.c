@@ -436,8 +436,9 @@ static const PtR2ShaderIR *program(const struct OpticsR300State *st, PtR2ShaderS
                 /* the reason, not just "not decodable", in every session log; 32 programs at most */
                 if (shown < 32) {
                     shown++;
-                    fprintf(stderr, "optics-draw: %s: %s (word %u: %08x)\n", c->fail, e.reason, e.word,
-                            e.raw_count ? e.raw[0] : 0u);
+                    fprintf(stderr, "optics-draw: %s: %s (word %u: %08x %08x %08x)\n", c->fail, e.reason, e.word,
+                            e.raw_count ? e.raw[0] : 0u, e.raw_count > 1 ? e.raw[1] : 0u,
+                            e.raw_count > 2 ? e.raw[2] : 0u);
                 }
             }
             c->constants = c->fail ? 0 : bank_used(&c->ir, PT_R2_CONSTANT);
@@ -1366,7 +1367,7 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
             if (!write)
                 continue;
             if (d->varyings == OPTICS_DRAW_VARYINGS)
-                return refuse(reason, "more than 8 rasterized varyings");
+                return refuse(reason, "more than 12 rasterized varyings");
             uint32_t ipv = R((r500 ? 0x4074 : RS_IP_0) + 4 * ip);
             unsigned k = d->varyings;
             if (tex) {
@@ -1437,7 +1438,7 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
                 for (unsigned c = 0; c < 4; c++)
                     d->component[k][c] = (uint8_t)table[fmt][c];
                 if (reads && cp < 4 && (R(0x4278) >> (4 * cp) & 3) == 1 && !d->sprite && !d->lines)
-                    d->flat |= (uint8_t)(1u << k);
+                    d->flat |= (uint16_t)(1u << k);
             }
             d->us_input[k] = (uint8_t)addr;
             d->varyings++;

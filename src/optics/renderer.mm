@@ -167,7 +167,7 @@ static bool blendValid(const PtR2Route &r) {
 static bool epilogueValid(const PtR2Route &r) {
     if (r.vte > 2 || r.selectVaryings > 1 || r.pad[0] || r.pad[1])
         return false;
-    for (unsigned j = 0; j < 8; j++)
+    for (unsigned j = 0; j < PT_R2_VARYINGS; j++)
         for (unsigned c = 0; c < 4; c++)
             if (r.select[j][c] > 5 || (!r.selectVaryings && !(r.generated >> j & 1) && r.select[j][c]))
                 return false;
@@ -226,7 +226,7 @@ static uint32_t constantBytes(const PtR2ShaderIR *ir) {
 static NSString *varyings(PtR2Route r, bool vertex) {
     NSMutableString *s = [NSMutableString stringWithString:@"struct PtVary {\n"
                                                             "    float4 position [[position]];\n"];
-    for (unsigned i = 0; i < 8; i++)
+    for (unsigned i = 0; i < std::max(8u, (unsigned)r.varyingCount); i++)
         [s appendFormat:@"float4 v%u [[user(v%u), %@]];\n", i, i, r.flat >> i & 1 ? @"flat" : @"center_perspective"];
     if (r.fog)
         [s appendString:@"float pt_fog [[user(fog)]];\n"];
@@ -402,7 +402,7 @@ static NSString *vertexSource(NSString *source, const PtR2ShaderInterface *vi, P
                          "o.position = io.output[%u];\n"
                          "o.position.z = (o.position.z + o.position.w) * 0.5f;\n",
                         r.positionOutput];
-    for (unsigned j = 0; j < 8; j++) {
+    for (unsigned j = 0; j < std::max(8u, (unsigned)r.varyingCount); j++) {
         if (j < r.varyingCount && r.selectVaryings) {
             [s appendFormat:@"o.v%u = float4(", j];
             for (unsigned c = 0; c < 4; c++) {
@@ -1105,7 +1105,7 @@ struct R2Slice {
 static NSString *routeError(id<MTLDevice> device, const PtR2ShaderIR *pvs, const PtR2ShaderInterface *vi,
                             const PtR2ShaderIR *us, const PtR2ShaderInterface *fi, const PtR2Route &r) {
     if (!pvs || !us || !vi || !fi || pvs->stage != PT_R2_SHADER_PVS || us->stage != PT_R2_SHADER_US || pvs->textures ||
-        vi->input_count > 16 || r.vte > 2 || r.varyingCount > 8 || r.positionOutput >= vi->output_count ||
+        vi->input_count > 16 || r.vte > 2 || r.varyingCount > PT_R2_VARYINGS || r.positionOutput >= vi->output_count ||
         r.colorOutput >= fi->output_count || r.colorOutput > 3 || r.colorMask > 15 || r.blend > 3 ||
         (r.blendState && !blendValid(r)) || !epilogueValid(r) || (us->outputs & ~(1u << r.colorOutput)) ||
         !(pvs->outputs & (1u << r.positionOutput)) ||
@@ -1500,7 +1500,7 @@ void store_start(id<MTLDevice> device, bool warm, void (^remember)(NSString *, i
     word(key, r.blendState);
     word(key, r.vte);
     word(key, r.selectVaryings);
-    for (unsigned j = 0; j < 8; j++)
+    for (unsigned j = 0; j < PT_R2_VARYINGS; j++)
         for (unsigned c = 0; c < 4; c++)
             word(key, r.select[j][c]);
     for (unsigned j = 0; j < r.varyingCount; j++) {
@@ -1514,8 +1514,9 @@ void store_start(id<MTLDevice> device, bool warm, void (^remember)(NSString *, i
         word(key, r.attribute[j].format);
         word(key, r.vapSelect[j]);
     }
-    for (uint32_t v : {r.fog, r.fogSelect, r.fogOutput, r.clipPlanes, r.flat, r.rop, r.textureFixed, r.generated,
-                       r.generatedShift, r.discard, r.generatedScale, r.stipple})
+    for (uint32_t v : std::initializer_list<uint32_t>{r.fog, r.fogSelect, r.fogOutput, r.clipPlanes, r.flat, r.rop,
+                                                      r.textureFixed, r.generated, r.generatedShift, r.discard,
+                                                      r.generatedScale, r.stipple})
         word(key, v);
     PtR2Program *cached = _programs[key];
     if (cached)

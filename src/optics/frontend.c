@@ -2979,7 +2979,7 @@ static int run_draw(PtRadeon *d, uint8_t opcode, const uint32_t *payload, uint32
              * seen), REPEAT_COUNT 23:16 = GL's factor, AUTO_RESET 29 (u423: e0020f35 for glLineStipple(2, 0x0F35)). As the
              * R300's line stuffing: one more varying whose t is the major-axis length / factor, restarted each line of a
              * list and each strip (the strip's packet). */
-            if (built && (rv[0x1c50 / 4] & 4) && draw.lines && !draw.stuff && draw.varyings < 8) {
+            if (built && (rv[0x1c50 / 4] & 4) && draw.lines && !draw.stuff && draw.varyings < OPTICS_DRAW_VARYINGS) {
                 uint32_t lp = rv[0x1cd0 / 4], k = draw.varyings++, repeat = lp >> 16 & 0xff;
                 draw.pvs_output[k] = (uint8_t)draw.position_output;
                 draw.us_input[k] = 0;

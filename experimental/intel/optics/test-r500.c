@@ -707,6 +707,96 @@ static void normalized_reads(OpticsR300State *s) {
                                p.words, p.count, 0, &ir, &error) == PT_R2_SHADER_UNSUPPORTED);
 }
 
+static bool many_sample(void *state, unsigned unit, unsigned op, const float uv[4], float rgba[4]) {
+    unsigned index = (*(unsigned *)state)++;
+    assert(unit == 15 - index && op == 1 && uv[0] == .0625f * index);
+    for (int c = 0; c < 4; c++)
+        rgba[c] = unit == 9 ? .5f : .25f;
+    return true;
+}
+
+/* All sixteen texture units: a game's water and skin read more than four. */
+static void many_units(OpticsR300State *s) {
+    uint32_t code[17 * 6] = {0};
+    for (unsigned i = 0; i < 16; i++) {
+        uint32_t *v = code + 6 * i;
+        v[0] = i == 15 ? 0x7807 : 0x7803;
+        v[1] = 0x04400000u | (15 - i) << 16 | (i == 15 ? 1u << 25 : 0);
+        v[2] = 0xe400e400u | i << 16 | i;
+    }
+    /* T6, read from unit 9, times one. */
+    const uint32_t out[6] = {0x78105, 0x10040006, 0x10040006, 0x00db0220, 0x00c0c000, 0x20490000};
+    memcpy(code + 16 * 6, out, sizeof out);
+    optics_r300_state_reset(s);
+    assert(optics_r500_write(s, 0x4630, 16 << 16) == OPTICS_STATE_OK);
+    assert(optics_r500_write(s, 0x4250, 0) == OPTICS_STATE_OK);
+    for (unsigned i = 0; i < sizeof code / sizeof *code; i++)
+        assert(optics_r500_write(s, 0x4254, code[i]) == OPTICS_STATE_OK);
+    OpticsR300Program p;
+    assert(optics_r300_program(s, PT_R2_SHADER_US, &p) == OPTICS_STATE_OK);
+    PtR2ShaderIR ir;
+    PtR2ShaderError error;
+    assert(pt_r2_shader_decode(PT_R2_SHADER_US, PT_R2_SHADER_FP32_SEPARATE, p.words, p.count, 0, &ir, &error) ==
+           PT_R2_SHADER_OK);
+    assert(ir.textures == 0xffff);
+    PtR2ShaderInterface iface = {PT_R2_SHADER_ABI, 16, 4, 32, 0xffff, {0}};
+    PtR2ShaderIO io = {0};
+    for (unsigned i = 0; i < 16; i++)
+        io.input[i][0] = .0625f * i;
+    unsigned seen = 0;
+    assert(pt_r2_shader_run(&ir, &iface, &io, many_sample, &seen, &error) == PT_R2_SHADER_OK);
+    assert(seen == 16);
+    for (int c = 0; c < 4; c++)
+        assert(io.output[0][c] == .5f);
+    static char msl[256 * 1024];
+    size_t needed;
+    assert(pt_r2_shader_msl_body(&ir, &iface, msl, sizeof msl, &needed, &error) == PT_R2_SHADER_OK);
+    assert(strstr(msl, "tx15, sp15"));
+    puts("PASS RV530 lookups on sixteen texture units");
+}
+
+static bool kill_sample(void *state, unsigned unit, unsigned op, const float uv[4], float rgba[4]) {
+    (void)uv;
+    assert(!unit && op == 1);
+    (*(unsigned *)state)++;
+    rgba[0] = rgba[1] = rgba[2] = rgba[3] = -1;
+    return true;
+}
+
+/* A kill reads its register as it was before its texture group, though an earlier lookup of the group writes it
+ * (BioShock's characters, whose ninth interpolator is tested this way). */
+static void kill_before_group(OpticsR300State *s) {
+    for (unsigned routed = 0; routed < 2; routed++) {
+        const uint32_t code[] = {
+                0x7803, 0x04400000, 0xe4080400, 0, 0, 0, /* T8 = unit 0 at T0 */
+                0x4007, 0x02800000, routed ? 0xe400ff08 : 0xe400e408, 0, 0, 0, /* KIL T8 (or T8.wwww) */
+                0x78105, 0x10040008, 0x10040008, 0x00db0220, 0x00c0c000, 0x20490000,
+        };
+        optics_r300_state_reset(s);
+        assert(optics_r500_write(s, 0x4630, 2 << 16) == OPTICS_STATE_OK);
+        assert(optics_r500_write(s, 0x4250, 0) == OPTICS_STATE_OK);
+        for (unsigned i = 0; i < sizeof code / sizeof *code; i++)
+            assert(optics_r500_write(s, 0x4254, code[i]) == OPTICS_STATE_OK);
+        OpticsR300Program p;
+        assert(optics_r300_program(s, PT_R2_SHADER_US, &p) == OPTICS_STATE_OK);
+        PtR2ShaderIR ir;
+        PtR2ShaderError error;
+        assert(pt_r2_shader_decode(PT_R2_SHADER_US, PT_R2_SHADER_FP32_SEPARATE, p.words, p.count, 0, &ir, &error) ==
+               PT_R2_SHADER_OK);
+        PtR2ShaderInterface iface = {PT_R2_SHADER_ABI, 9, 4, 32, 1, {0}};
+        for (unsigned c = 0; c < 5; c++) { /* each component of the input negative in turn, then none */
+            PtR2ShaderIO io = {0};
+            for (unsigned k = 0; k < 4; k++)
+                io.input[8][k] = k == c ? -.5f : .5f;
+            unsigned seen = 0;
+            assert(pt_r2_shader_run(&ir, &iface, &io, kill_sample, &seen, &error) == PT_R2_SHADER_OK);
+            bool gone = routed ? c == 3 : c < 4;
+            assert(!!io.killed == gone && (gone || (seen == 1 && io.output[0][0] == -1)));
+        }
+    }
+    puts("PASS RV530 kill on a register its own texture group writes");
+}
+
 static bool routed_sample(void *state, unsigned unit, unsigned op, const float uv[4], float rgba[4]) {
     unsigned index = (*(unsigned *)state)++;
     if (index == 0)
@@ -1199,6 +1289,8 @@ int main(int argc, char **argv) {
     multi(s, taps, 17);
     paired_mask(s);
     normalized_reads(s);
+    many_units(s);
+    kill_before_group(s);
     routed_reads(s);
     desktop_program(s, argc >= 2 ? argv[1] : NULL);
     multi(s, derivatives, 11);

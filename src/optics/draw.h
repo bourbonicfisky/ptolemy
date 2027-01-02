@@ -9,7 +9,7 @@
 #include <stddef.h>
 enum {
     OPTICS_DRAW_INPUTS = 16,
-    OPTICS_DRAW_VARYINGS = 8,
+    OPTICS_DRAW_VARYINGS = 12, /* GL: eight texture coordinate sets and two colours */
     OPTICS_DRAW_TEXTURES = 16,
     OPTICS_DRAW_MAX_VERTICES = 65536
 }; /* 16-bit index range (Doom 3 meshes exceed 4096) */
@@ -157,7 +157,7 @@ typedef struct {
     float fog_color[3], fog_scale, fog_offset;
     uint8_t clip_planes;
     float clip_plane[6][4]; /* VAP_CLIP_CNTL [5:0] (0 with CLIP_DISABLE); clip-space planes, PVS vectors 1024+i */
-    uint8_t flat; /* varyings of colours that GA_COLOR_CONTROL shades FLAT (indices put the provoking vertex first) */
+    uint16_t flat; /* varyings of colours that GA_COLOR_CONTROL shades FLAT (indices put the provoking vertex first) */
     uint8_t rop; /* RB3D_ROPCNTL: 0 off, else 1 + ROP [11:8] (the GL logic op truth table) */
     uint8_t fill; /* GA_POLY_MODE: 0 fill, 1 both faces as lines */
     uint8_t poly_front, poly_back; /* GA_POLY_MODE per face: 0 points, 1 lines, 2 filled (also when off); faces in

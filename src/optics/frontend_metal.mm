@@ -128,6 +128,19 @@ static OpticsPixelLayout colour_layout(unsigned f, unsigned sel) {
     }
     return l;
 }
+/* Components the texture's format reads from a surface of colour format f when both mean the same numbers in the same
+ * bytes, else 0: such a texture is a view of the target. The float formats as well: their targets are RGBA8 in Metal
+ * like every other, so a float copy through VRAM holds nothing more (BioShock's scene, read back and expanded on the
+ * CPU several times a picture, ran at 8 pictures/s). */
+static unsigned colour_sampled(unsigned f, const OpticsTexture *t) {
+    if (f >= COLOUR_WIDE) {
+        unsigned kind = colour_wide[f - COLOUR_WIDE].kind, comps = colour_wide[f - COLOUR_WIDE].comps;
+        /* floating 1..6: one, two, four halves; one, two, four floats */
+        return kind && t->floating == (kind == 2 ? 3 : 0) + (comps == 4 ? 3 : comps) ? comps : 0;
+    }
+    return (f == 6 && t->format == 0xc) || (f == 10 && t->format == 0xe) || (f == COLOUR_FP16 && t->floating == 3) ? 4
+                                                                                                                   : 0;
+}
 static void colour_pack(unsigned f, unsigned sel, const uint8_t *p, uint8_t *o) { /* one RGBA8 pixel -> guest bytes */
     auto q = [&](unsigned c, unsigned max) { return ((unsigned)p[c] * max + 127) / 255; };
     unsigned v = 0;
@@ -2171,10 +2184,11 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
             return fail(why, "target size", nil);
         bool ram = !optics_frontend_vram_offset(dev, d->cb_offset, &start);
         Surface temp; /* ram: a target in guest RAM (import_ram) */
-        /* 8 varyings (the builder's limit) fit both vertex forms: 8 user varyings in PtVary, the pass-through
-         * route's position + 8 raw attributes (16 slots). Doom 3's interaction draws use all 8. */
+        /* 12 varyings (the builder's limit) fit both vertex forms: 12 user varyings in PtVary, the pass-through
+         * route's position + 12 raw attributes (16 slots). Doom 3's interaction draws use 8, BioShock's more. */
+        static_assert((int)OPTICS_DRAW_VARYINGS == (int)PT_R2_VARYINGS && OPTICS_DRAW_VARYINGS < 16);
         if (d->varyings > OPTICS_DRAW_VARYINGS)
-            return fail(why, "more than 8 varyings", nil);
+            return fail(why, "more than 12 varyings", nil);
         /* 1. The GPU-owned surface for this colour buffer, or a fresh import of the guest bytes. */
         uint8_t aa = d->aa_samples > 1 ? d->aa_samples : 1;
         auto find = [&]() -> Surface * {
@@ -2328,15 +2342,15 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
             size_t n = texture_levels(t, &lv, optics_frontend_r200(dev));
             uint64_t to;
             if (optics_frontend_vram_offset(dev, t->offset, &to)) {
-                /* A GPU-owned ARGB8888 (ARGB16161616) surface sampled whole as W8Z8Y8X8 (W16Z16Y16X16): a swizzled view of its target, no readback.
+                /* A GPU-owned surface sampled whole in its own format (colour_sampled): a swizzled view of its target, no readback.
                  * Its top-left part (the window server samples a window's visible width of its padded backing
                  * store: 892 of 896, 60 of 64): a GPU copy of that rectangle, also without a readback.
                  * Both views have only level zero. A mip chain needs the owned bytes and the other levels in VRAM. */
                 Surface *src = nullptr;
                 for (auto &s : owned)
                     if (t->levels == 1 && !t->cube && !t->depth && s.gpu == t->offset &&
-                        ((s.fmt == 6 && t->format == 0xc) || (s.fmt == 10 && t->format == 0xe)) &&
-                        t->pitch == s.width && t->width <= s.width && t->height <= s.height) {
+                        colour_sampled(s.fmt, t) && t->pitch == s.width && t->width <= s.width &&
+                        t->height <= s.height) {
                         src = &s;
                         break;
                     }
@@ -2347,8 +2361,8 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
                  * surface at least their height. At most one growth per 500 ms (a CPU write drops the taller surface). */
                 for (auto &s : owned)
                     if (!src && t->levels == 1 && !t->cube && !t->depth && s.gpu == t->offset && s.gpu != d->cb_offset &&
-                        s.aa == 1 && ((s.fmt == 6 && t->format == 0xc) || (s.fmt == 10 && t->format == 0xe)) &&
-                        t->pitch == s.width && t->width <= s.width && t->height > s.height && t->height <= 8192 &&
+                        s.aa == 1 && colour_sampled(s.fmt, t) && t->pitch == s.width && t->width <= s.width &&
+                        t->height > s.height && t->height <= 8192 &&
                         now() - tex_grown_at >= 500 * NSEC_PER_MSEC) {
                         const char *gwhy = nullptr;
                         int gcode = 0;
@@ -2374,7 +2388,10 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
                     uint8_t c[4];
                     uint32_t k = 1u << 31; /* texel component X..W = byte 0..3 = its output select C0..C3 */
                     for (int q = 0; q < 4; q++) {
-                        c[q] = t->select[q] < 4 ? (uint8_t)colour_channel(src->sel, t->select[q]) : t->select[q];
+                        unsigned want = t->select[q];
+                        if (want < 4 && want >= colour_sampled(src->fmt, t))
+                            want = want == 3 ? 5 : 4; /* not stored: reads as 0, W as 1 (float_texels) */
+                        c[q] = (uint8_t)(want < 4 ? colour_channel(src->sel, want) : want);
                         k |= (uint32_t)c[q] << (8 * q);
                     }
                     if (!apply_clear(*src, d->color_clear, d->depth_clear_word, d->depth_clear_format))
@@ -2918,7 +2935,7 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
         if (d->stuff == 2)
             for (unsigned k = 0; k < nv; k++)
                 if (d->stuffed[k]) {
-                    r.generated |= (uint8_t)(1u << k);
+                    r.generated |= (uint16_t)(1u << k);
                     memcpy(r.select[k], d->component[k], 4);
                 }
         r.generatedShift = (uint8_t)(d->stipple_shift[0] | d->stipple_shift[1] << 4);

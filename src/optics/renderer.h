@@ -28,9 +28,10 @@ typedef struct {
     uint16_t offset;
     uint8_t components, format; /* 1..4; raw_vertex.h formats (0 LE float, 1 BE float, 2 UNORM8). */
 } PtR2Attribute;
+enum { PT_R2_VARYINGS = 12 }; /* as OPTICS_DRAW_VARYINGS */
 typedef struct {
     uint8_t positionOutput, colorOutput, varyingCount;
-    uint8_t pvsOutput[8], usInput[8];
+    uint8_t pvsOutput[PT_R2_VARYINGS], usInput[PT_R2_VARYINGS];
     uint8_t sampleCount, colorMask, blend; /* RGBA bits 0..3; blend 0 off, 1 alpha, 2 premultiplied, 3 add */
     uint16_t stride; /* Bytes per vertex of the raw immutable guest bytes. */
     PtR2Attribute attribute[16]; /* 16, the R300 PVS input vectors */
@@ -43,7 +44,7 @@ typedef struct {
      * z offset); no further z remap. selectVaryings 1: varying j component c = select[j][c] (0..3 component of its PVS
      * output, 4 zero, 5 one: the RS selection). pad must be zero. */
     /* vte 2: full VTE mask in vertexEpilogue[8], viewport [0..5], target [6..7]. */
-    uint8_t vte, selectVaryings, select[8][4], pad[2];
+    uint8_t vte, selectVaryings, select[PT_R2_VARYINGS][4], pad[2];
     uint16_t vapSelect[16]; /* Raw VAP formats: component selectors and write mask. */
     /* Fixed-function stages (draw.h): fog 1 blends the FG fog after the fragment program, its input from fogSelect 0..3
      * (the alpha of PVS output fogOutput), 4 (clip w) or 5 (clip z); clipPlanes: user planes 0..5 (PtR2Raster.clipPlane);
@@ -55,8 +56,9 @@ typedef struct {
      * position is then taken in guest pixels. stipple 1: PtR2Raster.stipple drops fragments (draw.h poly_stipple), the
      * window position taken as for generated; 2: the last varying's y is the line pattern position, the fragment dropped
      * where bit (y & 15) of PtR2Raster.stipple[0] is clear (that varying feeds no pixel program input). */
-    uint8_t fog, fogSelect, fogOutput, clipPlanes, flat, rop, textureFixed, generated, generatedShift, discard,
-            generatedScale, stipple;
+    uint8_t fog, fogSelect, fogOutput, clipPlanes;
+    uint16_t flat, generated;
+    uint8_t rop, textureFixed, generatedShift, discard, generatedScale, stipple, reserved[2]; /* reserved: zero */
 } PtR2Route;
 typedef struct {
     uint8_t compare, fail, depthFail, pass;

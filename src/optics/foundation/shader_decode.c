@@ -229,6 +229,21 @@ static void rv_mul(PtR2ShaderStep *step, unsigned at, unsigned src, unsigned dst
     }
 }
 
+/* T31 = the coordinate put together from src by a source swizzle. */
+static void rv_route(PtR2ShaderStep *move, unsigned at, unsigned src, unsigned route) {
+    rv_mul(move, at, src, 31, 15, ref(4, PT_R2_ONE, 0));
+    for (unsigned k = 0; k < 3; ++k)
+        move->u.us.rgb_arg[0].swizzle[k] = (route >> (2 * k)) & 3;
+    move->u.us.alpha_arg[0].swizzle[0] = route >> 6;
+}
+/* TEXKILL: the fragment goes when a component of the coordinate is negative. Nothing is sampled. */
+static void rv_kill(PtR2ShaderStep *step, unsigned at, unsigned src) {
+    step->word = at;
+    step->kind = PT_R2_STEP_TEX;
+    step->u.tex.op = 2;
+    step->u.tex.src = src;
+    step->u.tex.dst = step->u.tex.unit = 0;
+}
 static PtR2ShaderStatus decode_rv(PtR2ShaderIR *p, PtR2ShaderError *e, const uint8_t *rgb, const uint8_t *alpha) {
     const uint32_t *w = p->words;
     unsigned n = p->word_count;
@@ -236,7 +251,7 @@ static PtR2ShaderStatus decode_rv(PtR2ShaderIR *p, PtR2ShaderError *e, const uin
         return fail(e, PT_R2_SHADER_LENGTH, w, n, 0, "RV530 program header/length");
     _Static_assert(128 * 3 <= PT_R2_SHADER_STEPS, "RV530 expansion exceeds IR");
     uint8_t pending[30] = {0};
-    unsigned reads = 0;
+    unsigned reads = 0, group = 0; /* group: the first step of the running texture group */
     /* The open conditionals: the instruction index each one's next ELSE or ENDIF must precede (the IF's or the
      * ELSE's jump address), whether its IF announced an ELSE and whether that has come. */
     struct {
@@ -272,6 +287,7 @@ static PtR2ShaderStatus decode_rv(PtR2ShaderIR *p, PtR2ShaderError *e, const uin
             step->word = at;
             step->u.flow.op = (uint8_t)op;
             memset(pending, 0, sizeof pending);
+            group = p->step_count;
             continue;
         }
         if ((v[0] & 3) != 3) {
@@ -292,6 +308,7 @@ static PtR2ShaderStatus decode_rv(PtR2ShaderIR *p, PtR2ShaderError *e, const uin
                 p->outputs |= 1u << step->u.us.alpha_output;
             p->writes_depth |= step->u.us.depth_mask;
             memset(pending, 0, sizeof pending);
+            group = p->step_count;
             continue;
         }
         unsigned src = v[2] & 255, dst = v[2] >> 16 & 255, unit = v[1] >> 16 & 15;
@@ -313,30 +330,31 @@ static PtR2ShaderStatus decode_rv(PtR2ShaderIR *p, PtR2ShaderError *e, const uin
         bool xyxw = unscaled && op == 3 && route == 0xc4;
         bool projected =
                 xyxw ? (mask == 7 || mask == 8 || mask == 15) : op == 3 && route == 0xe4 && (mask == 8 || mask == 15);
-        if (at + 6 == n || (v[0] & ~0x7c04u) != 3 || (!mask && !kill) || (v[1] & ~0x0fc30000u) || op < 1 || op > 4 ||
+        if (at + 6 == n || (v[0] & ~0x7c04u) != 3 || (!mask && !kill) || (v[1] & ~0x0fcf0000u) || op < 1 || op > 4 ||
             (unscaled && ((routed && !xyxw) || kill || unit > 2 || swizzle != 0xe4 ||
                           (!projected && (lanes != 3 || (mask != 15 && !((mask == 7 || mask == 8) && unit)))))) ||
-            src >= 30 || dst >= 30 || (pending[src] & lanes) || v[3] || v[4] || v[5])
+            src >= 30 || dst >= 30 || (!kill && pending[src] & lanes) || v[3] || v[4] || v[5])
             return fail(e, PT_R2_SHADER_UNSUPPORTED, w, n, at, "RV530 texture routing");
         /* A lookup takes its level of detail from the neighbouring pixels, which the hardware runs in step and
          * Metal does not inside a branch. TEXKILL samples nothing. */
         if (depth && !kill)
             return fail(e, PT_R2_SHADER_UNSUPPORTED, w, n, at, "RV530 texture lookup inside a conditional");
-        if (routed && !xyxw) {
-            PtR2ShaderStep *move = &p->step[p->step_count++];
-            rv_mul(move, at, src, 31, 15, ref(4, PT_R2_ONE, 0));
-            for (unsigned k = 0; k < 3; ++k)
-                move->u.us.rgb_arg[0].swizzle[k] = (route >> (2 * k)) & 3;
-            move->u.us.alpha_arg[0].swizzle[0] = route >> 6;
+        /* A group's lookups read the registers as they were before it. A kill may test a register an earlier lookup of its
+         * group writes (BioShock's characters: the ninth interpolator, its register used again): it goes first. */
+        if (kill && pending[src] & lanes) {
+            unsigned added = routed ? 2 : 1;
+            memmove(&p->step[group + added], &p->step[group], (p->step_count - group) * sizeof *p->step);
+            memset(&p->step[group], 0, added * sizeof *p->step);
+            p->step_count += added;
+            if (routed)
+                rv_route(&p->step[group], at, src, route);
+            rv_kill(&p->step[group + added - 1], at, routed ? 31 : src);
+            continue;
         }
+        if (routed && !xyxw)
+            rv_route(&p->step[p->step_count++], at, src, route);
         if (kill) {
-            /* TEXKILL: the fragment goes when a component of the coordinate is negative. Nothing is sampled. */
-            PtR2ShaderStep *step = &p->step[p->step_count++];
-            step->word = at;
-            step->kind = PT_R2_STEP_TEX;
-            step->u.tex.op = 2;
-            step->u.tex.src = routed ? 31 : src;
-            step->u.tex.dst = step->u.tex.unit = 0;
+            rv_kill(&p->step[p->step_count++], at, routed ? 31 : src);
             continue;
         }
         pending[dst] |= mask;
