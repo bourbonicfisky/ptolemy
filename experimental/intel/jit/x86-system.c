@@ -3270,6 +3270,7 @@ PT_NO_SIMD bool x86_stack_arith(X86System *s, const uint8_t *ram, unsigned encod
     if (!s->fpu_initialized || (s->cr0&12) || (s->fcw&0xf00)!=0x300) return false;
     unsigned op=encoding>>8, m=encoding&255;
     unsigned top=(s->fsw>>11)&7, field=(m>>3)&7;
+    if (field>5) return false; // no FDIV here: the exact step does it
     if (!(s->ftw&(1u<<top))) return false;
     bool mem=ram!=NULL;
     unsigned idx=(top+(m&7))&7;

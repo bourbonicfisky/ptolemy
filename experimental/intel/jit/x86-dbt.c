@@ -1718,6 +1718,19 @@ static bool sse_fpcr(uint32_t mxcsr, uint32_t *fpcr)
     return (mxcsr&0x8040)==0x8040;
 }
 
+#ifdef PT_X86_HVF
+// The hypervisor path takes the other rounding modes too: 2007 games switch
+// to rounding toward zero around the loop that moves a model's vertices. x87
+// instructions, which round by their own control word, are kept out of blocks
+// for those (see compile_hvf). FPCR.RMode has up and down the other way round.
+static bool hvf_fpcr(uint32_t mxcsr, uint32_t *fpcr)
+{
+    if (!sse_fpcr(mxcsr&~0x6000u,fpcr)) return false;
+    *fpcr|=(mxcsr&0x2000)<<10 | (mxcsr&0x4000)<<8;
+    return true;
+}
+#endif
+
 // Collect what translated code raised. A flushed result is always inexact.
 static inline void sse_raise(X86System *s, uint64_t fpsr)
 {
@@ -1827,6 +1840,7 @@ typedef struct {
     uint16_t xmm_z64, xmm_z32; // XMM regs proven zero in bits 127..64 / 127..32
     bool hvf_tsc; // the hypervisor guest can compute the SMP clock itself
     bool daz; // HVF: compiled for a guest that reads subnormals as zero (MXCSR.DAZ)
+    bool directed; // HVF: compiled for SSE not rounding to nearest (MXCSR.RC)
 } Emit;
 
 static void word(Emit *e, uint32_t w)
@@ -2481,8 +2495,22 @@ static void check_target(Emit *e)
     word(e,0x54000008); // b.hi retry for noncanonical target
 }
 
-// Only masked, round-to-nearest operations with gradual underflow enter
-// here. Host FPSR is saved/cleared once per SIMD slice and merged into MXCSR
+// CVTSS2SI and the like round by MXCSR, CVTTSS2SI toward zero. AArch64 has
+// no conversion by FPCR's mode: FRINTX rounds so, and raises Inexact, then
+// FCVTZS is exact. neon is either form as FCVTNS or FCVTZS.
+static void convert_to_integer(Emit *e, uint32_t neon)
+{
+    bool scalar=(neon&0x1f000000u)==0x1e000000u;
+    uint32_t toward_zero=scalar ? 0x180000u : 0x801000u, n=neon>>5&31;
+    if (!(neon&toward_zero)) {
+        if (scalar) word(e,0x1e274000u | (neon&0x400000u) | n<<5 | n); // frintx s/d(n)
+        else word(e,0x2e219800u | (neon&0x40400000u) | n<<5 | n); // frintx v(n)
+    }
+    word(e,neon|toward_zero);
+}
+
+// Only masked operations enter here, rounding by FPCR as MXCSR asks.
+// Host FPSR is saved/cleared once per SIMD slice and merged into MXCSR
 // on exit, so hot FP ops execute with zero serializing MRS/MSR FPSR barriers.
 static void float_to_integer(Emit *e, const Ins *i, unsigned n)
 {
@@ -2506,7 +2534,7 @@ static void float_to_integer(Emit *e, const Ins *i, unsigned n)
         }
         e->retry[n]=e->len;
         word(e,0x54000002); // b.hs retry
-        word(e,i->neon); // fcvtzs/fcvtns w2/x2, s1/d1
+        convert_to_integer(e,i->neon); // w2/x2, s1/d1
         return;
     }
     // Packed CVTPS2DQ/CVTTPS2DQ (cc==2) or CVTPD2DQ/CVTTPD2DQ (cc==3).
@@ -2520,7 +2548,7 @@ static void float_to_integer(Emit *e, const Ins *i, unsigned n)
         word(e,0x6b0800ff); // cmp w7,w8
         e->retry[n]=e->len;
         word(e,0x54000002); // b.hs retry
-        word(e,i->neon); // fcvtzs/fcvtns v0.4s
+        convert_to_integer(e,i->neon); // v0.4s
     } else {
         word(e,0x4e805802); // uzp2 v2.4s,v0.4s,v0.4s (high 32-bit halves)
         word(e,0x4f215442); // shl v2.4s,v2.4s,#1
@@ -2530,7 +2558,7 @@ static void float_to_integer(Emit *e, const Ins *i, unsigned n)
         word(e,0x6b0800ff); // cmp w7,w8
         e->retry[n]=e->len;
         word(e,0x54000002); // b.hs retry
-        word(e,i->neon); // fcvtzs/fcvtns v0.2d
+        convert_to_integer(e,i->neon); // v0.2d
         word(e,0x0ea14800); // sqxtn v0.2s,v0.2d, clear upper lanes
     }
 }
@@ -3716,7 +3744,7 @@ static void emit_mmx(Emit *e, const Ins *i, unsigned n, int prev_nzcv)
         literal(e,8,0x9e000000u); // 2^31 << 1
         word(e,0x6b0800ffu); // cmp w7,w8
         fail_br(e,&fb,0x54000002u); // b.hs fail
-        word(e,i->neon);
+        convert_to_integer(e,i->neon);
         flags=false;
         break;
     default:
@@ -6124,9 +6152,15 @@ static void emit_one(Emit *e, const Ins *i, unsigned n)
             word(e,0x4ea28c03u); // cmtst v3.4s,v0.4s,v2.4s
             word(e,0x4ea41c63u); // orr v3.16b,v3.16b,v4.16b
             word(e,0x4e231c00u); // and v0.16b,v0.16b,v3.16b
+            if (e->directed) {
+                // An estimate is the same whatever MXCSR says.
+                word(e,0xd53b440au); // mrs x10,fpcr
+                word(e,0xd51b441fu); // msr fpcr,xzr
+            }
             word(e,0x4f03f601u); // fmov v1.4s,#1.0
             if (i->cc&1) word(e,0x6ea1f800u); // fsqrt v0.4s,v0.4s
             word(e,0x6e20fc20u); // fdiv v0.4s,v1.4s,v0.4s
+            if (e->directed) word(e,0xd51b440au); // msr fpcr,x10
             word(e,0x4ea28c03u); // cmtst v3.4s,v0.4s,v2.4s
             word(e,0x4ea41c63u); // orr v3.16b,v3.16b,v4.16b
             word(e,0x4e231c00u); // and v0.16b,v0.16b,v3.16b
@@ -10478,7 +10512,8 @@ static void compile_hvf(X86DBT *c, X86HVF *h, HVFSlot *sl, HVFBlock *b,
     bool wide=sl->wide;
     unsigned room=4096u-(unsigned)(b->pc&4095u);
     b->daz=hvf_daz(sl);
-    unsigned mode=c->fast_x87 | (c->smp<<1) | (h->tsc_inline<<2) | (b->daz<<3);
+    b->directed=hvf_directed(sl);
+    unsigned mode=c->fast_x87 | (c->smp<<1) | (h->tsc_inline<<2) | (b->daz<<3) | (b->directed<<4);
     bool no_simd=hvf_no_simd(sl);
     bool cache=!wide && hc.table && sl->valid_tag && room>=15 && !no_simd;
     uint8_t snapshot[MAX_BYTES];
@@ -10520,6 +10555,11 @@ retry_hvf:
                 r.pos=length;
                 break;
             }
+        }
+        if (i->kind==VECTOR && i->lanes==PACK_RECIP) b->flags|=BF_LAZY;
+        if (hvf_x87_rounds(i)) {
+            b->flags|=BF_LAZY;
+            if (b->directed) { r.pos=length; break; }
         }
         if (!hvf_can_emit_ins(i,c->fast_x87)) {
             if (!count && ((!i->cc && (i->kind==FILL || i->kind==COPY)) || i->kind==CMPS || i->kind==SCAS)) {
@@ -10807,7 +10847,8 @@ retry_hvf:
         .direct_lea=c->direct_lea,
         .smp=c->smp, // LOCK atomics; store order comes from the vCPU's TSO mode
         .hvf_tsc=h->tsc_inline,
-        .daz=b->daz
+        .daz=b->daz,
+        .directed=b->directed
     };
     unsigned block_start=e.len;
     word(&e,0xf100018cu | (count<<10)); // subs x12,x12,#count
@@ -11090,11 +11131,12 @@ static HVFBlock *find_hvf(X86DBT *c, X86HVF *h, HVFSlot *sl, uint64_t pc, X86Mem
     HVFBlock *row=h->blocks[hash], *b=NULL, *empty_way=NULL, *stale_direct=NULL;
     uint64_t found_pfn=(uint64_t)(found_page-mem->ram)>>12;
     bool saw_stale=false, forward=false;
-    bool no_simd=hvf_no_simd(sl), daz=hvf_daz(sl);
+    bool no_simd=hvf_no_simd(sl), daz=hvf_daz(sl), directed=hvf_directed(sl);
     for (unsigned j=0;j<HVF_WAYS;j++) {
         if (!row[j].heat) { if (!empty_way) empty_way=&row[j]; continue; }
         if (no_simd && (row[j].flags&BF_SIMD) && !row[j].simd_first) continue;
         if ((row[j].flags&BF_SIMD) && row[j].daz!=daz) continue;
+        if ((row[j].flags&BF_LAZY) && row[j].directed!=directed) continue;
         if (row[j].pc==pc && (row[j].flags&BF_WIDE)==wide_flag) {
             HVFBlock *cand=&row[j];
             if (cand->count && !cand->closed && cand->valid_gen==sl->valid_tag && cand->len<=page_room)
@@ -11457,7 +11499,7 @@ static unsigned run_blocks_hvf(X86DBT *c, X86Memory *mem, X86System *s, unsigned
     if (h->code_dirty) { hvf_flush_all_code_now(h); c->cstat[6]++; }
     // Constant for the slot: MXCSR's control bits are part of its key.
     uint32_t mxcsr_ctl=s->mxcsr&0xffc0u, fpcr;
-    bool fpcr_ok=sse_fpcr(mxcsr_ctl,&fpcr);
+    bool fpcr_ok=hvf_fpcr(mxcsr_ctl,&fpcr);
     if (!fpcr_ok) fpcr=0;
     HVFSlot *sl=NULL, *empty=NULL, *oldest=&h->slots[0];
     for (unsigned i=0;i<HVF_SLOTS;i++) {

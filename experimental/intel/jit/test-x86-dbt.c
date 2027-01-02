@@ -3,6 +3,7 @@
 #include "x86-dbt.h"
 #include "x86-flags.h"
 #include <assert.h>
+#include <fenv.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -3292,6 +3293,147 @@ static void hvf_mmx(X86DBT *hjit, X86Memory *hm, X86Memory *rm, X86System base,
     }
 }
 
+// MXCSR rounding toward zero, down and up, with every flushing mode: the
+// arithmetic and conversions a game's vertex loop is made of must run
+// translated, and x87 code in between keeps its own rounding.
+static void hvf_rounding(X86DBT *hjit, X86Memory *hm, X86Memory *rm, X86System base,
+                         uint8_t *code_ram, uint8_t *data_ram)
+{
+    static const uint8_t convert[]={
+        0x0f,0x2d,0xcc,                  // cvtps2pi mm1,xmm4
+        0x0f,0x2c,0xd5,                  // cvttps2pi mm2,xmm5
+        0x0f,0x2a,0xcb,                  // cvtpi2ps xmm1,mm3
+        0xf3,0x0f,0x2d,0xc4,             // cvtss2si eax,xmm4
+        0xf2,0x0f,0x2d,0xd6,             // cvtsd2si edx,xmm6
+        0xf3,0x0f,0x2c,0xfc,             // cvttss2si edi,xmm4
+        0x66,0x0f,0x5b,0xd4,             // cvtps2dq xmm2,xmm4
+        0xf2,0x0f,0xe6,0xde,             // cvtpd2dq xmm3,xmm6
+        0xf2,0x0f,0x5a,0xfe,             // cvtsd2ss xmm7,xmm6
+        0x66,0x0f,0x5a,0xee,             // cvtpd2ps xmm5,xmm6
+        0xf3,0x0f,0x2a,0xe1,             // cvtsi2ss xmm4,ecx
+        0x0f,0x5b,0x03,                  // cvtdq2ps xmm0,[ebx]
+        0x0f,0x53,0xd1,                  // rcpps xmm2,xmm1
+        0x0f,0x52,0xd8,                  // rsqrtps xmm3,xmm0
+        0xcc};
+    static const uint8_t divide[]={
+        0x0f,0x5e,0xe5,                  // divps xmm4,xmm5
+        0x0f,0x51,0xfc,                  // sqrtps xmm7,xmm4
+        0xf2,0x0f,0x5e,0xc1,             // divsd xmm0,xmm1
+        0xf2,0x0f,0x51,0xd8,             // sqrtsd xmm3,xmm0
+        0x0f,0x5c,0xe4,                  // subps xmm4,xmm4
+        0xcc};
+    unsigned slow[3]={0};
+    for (unsigned n=0;n<12000;n++) {
+        X86System s=base;
+        unsigned part=n/4000;
+        if (!(n%4000)) {
+            const uint8_t *code=(const uint8_t *[]){flush_code,convert,divide}[part];
+            memcpy(code_ram,code,(size_t[]){sizeof flush_code,sizeof convert,sizeof divide}[part]);
+            x86_dbt_flush(hjit);
+        }
+        flush_state(&s,data_ram);
+        if (part==1) {
+            mmx_state(&s,n);
+            s.fsw=0;
+            s.frame.gpr[1]=(uint32_t)random64();
+            for (unsigned i=0;i<4;i++) {
+                data_ram[4*i+3]&=0x7f; // a root of it is taken
+                // Halves, values near them, and some out of range.
+                float f=(float)((int64_t)(random64()%4001)-2000)/2;
+                if (random64()&1) f+=(float)((int64_t)(random64()%2001)-1000)/4096;
+                if (!(random64()&31)) f*=1e8f;
+                memcpy(s.xmm[4]+4*i,&f,4);
+                f=-f*0.75f;
+                memcpy(s.xmm[5]+4*i,&f,4);
+                double d=f/3;
+                memcpy(s.xmm[6]+8*(i&1),&d,8);
+            }
+        } else if (part==2) {
+            for (unsigned x=0;x<8;x++) for (unsigned i=0;i<16;i++) if ((x<2 ? i&7 : i&3)==(x<2 ? 7 : 3)) s.xmm[x][i]&=0x7f;
+            for (unsigned i=0;i<4;i++) { float f=1+(float)(random64()%100000)/7; memcpy(s.xmm[5]+4*i,&f,4); }
+            double d=1+(double)(random64()%100000)/7;
+            memcpy(s.xmm[1],&d,8);
+        }
+        s.mxcsr=0x1f80 | (n&3)<<13 | (unsigned[]){0,0x40,0x8000,0x8040}[(n>>2)&3];
+        uint64_t before=x86_dbt_stats(hjit).recovered;
+        hvf_compare(hjit,hm,rm,s,(unsigned[]){FLUSH_STEPS,14,5}[part],false);
+        slow[part]+=(unsigned)(x86_dbt_stats(hjit).recovered-before)+hvf_precise;
+    }
+    // Only conversions out of range leave the translation, as they do when
+    // rounding to nearest.
+    printf("HVF rounding modes: %u of %u, %u of %u and %u of %u instructions one at a time\n",
+           slow[0],4000*FLUSH_STEPS,slow[1],4000*14,slow[2],4000*5);
+    assert(slow[0]<40 && slow[1]<4000*14/20 && !slow[2]);
+
+    // x87 arithmetic between two SSE operations, entered in one mode, then
+    // another: the same code, x87 always rounding to nearest.
+    static const uint8_t mixed[]={
+        0xf3,0x0f,0x58,0x03,             // addss xmm0,[ebx]
+        0xd9,0x03,                       // fld dword [ebx]
+        0xd8,0x73,0x04,                  // fdiv dword [ebx+4]
+        0xd9,0x5b,0x08,                  // fstp dword [ebx+8]
+        0xf3,0x0f,0x59,0x43,0x08,        // mulss xmm0,[ebx+8]
+        0x90,
+        0xcc};
+    memcpy(code_ram,mixed,sizeof mixed);
+    x86_dbt_flush(hjit);
+    for (unsigned n=0;n<4000;n++) {
+        X86System s=base;
+        s.fast_x87=true;
+        s.fcw=0x37f;
+        s.fsw=0;
+        s.ftw=0;
+        s.mxcsr=0x1f80 | (n&3)<<13;
+        float f[3];
+        for (unsigned i=0;i<3;i++) f[i]=1+(float)(random64()%1000003)/97;
+        memcpy(data_ram,f,8);
+        memcpy(s.xmm[0],f+2,4);
+        for (unsigned done=0;done<6;) {
+            unsigned ran=x86_dbt_dispatch(hjit,hm,&s,6-done,NULL);
+            if (!ran) { assert(x86_dbt_precise_step(hjit,hm,&s).status==STEP_OK); ran=1; }
+            done+=ran;
+        }
+        volatile float a=f[0], b=f[1], x=f[2], q=(float)((double)a/(double)b), stored, sum;
+        fesetround((int[]){FE_TONEAREST,FE_DOWNWARD,FE_UPWARD,FE_TOWARDZERO}[n&3]);
+        x=x+a;
+        x=x*q;
+        fesetround(FE_TONEAREST);
+        memcpy((void *)&stored,data_ram+8,4);
+        memcpy((void *)&sum,s.xmm[0],4);
+        assert(stored==q && sum==x);
+    }
+    puts("PASS HVF rounding modes, and x87 code between them");
+}
+
+// FDIV and FDIVR from memory where the fast path gives up: a zero divisor, an
+// infinity, a NaN. The step that takes over must divide as well.
+static void hvf_x87_divide(X86DBT *hjit, X86Memory *hm, X86Memory *rm, X86System base,
+                           uint8_t *code_ram, uint8_t *data_ram)
+{
+    static const uint32_t values[]={0x3f800000,0x40800000,0,0x80000000,0x7f800000,0x7fc00000,0x3f000000,0xc0000000};
+    for (unsigned form=0;form<8;form++) {
+        // fld dword/qword [ebx]; fsub/fsubr/fdiv/fdivr dword/qword [ebx+8]; fstp dword [ebx+16]
+        bool wide=form&4;
+        memcpy(code_ram,(uint8_t[]){wide ? 0xdd : 0xd9,0x03, wide ? 0xdc : 0xd8,0x63+8*(form&3),0x08, 0xd9,0x5b,0x10, 0xcc},9);
+        x86_dbt_flush(hjit);
+        for (unsigned n=0;n<128;n++) {
+            X86System s=base;
+            s.fcw=0x37f;
+            s.fsw=0;
+            s.ftw=0;
+            s.mxcsr=n&64 ? 0x7f80 : 0x1f80;
+            for (unsigned i=0;i<2;i++) {
+                float f;
+                memcpy(&f,&values[(i ? n>>3 : n)&7],4);
+                double d=f;
+                memcpy(data_ram+8*i,wide ? (void *)&d : (void *)&f,wide ? 8 : 4);
+            }
+            hvf_compare(hjit,hm,rm,s,3,false);
+        }
+    }
+    puts("PASS x87 subtraction and division from memory, past the fast path too");
+}
+
 static void hvf_compat32_paths(void)
 {
     const size_t ram_size=256u*1024u; // 64 pages, 16 KiB aligned
@@ -3733,6 +3875,9 @@ static void hvf_compat32_paths(void)
         flush_state(&s,hram+0x6000);
         hvf_compare(hjit,&hm,&rm,s,FLUSH_STEPS,false);
     }
+
+    hvf_x87_divide(hjit,&hm,&rm,base,hram+0x4000,hram+0x6000);
+    hvf_rounding(hjit,&hm,&rm,base,hram+0x4000,hram+0x6000);
 
     // An indirect jump ends the block: address spaces with other MXCSR modes
     // may share it, but not where MIN and MAX need another translation.

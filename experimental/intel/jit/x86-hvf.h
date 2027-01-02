@@ -76,6 +76,10 @@ typedef struct {
     bool closed, shared;
     bool simd_first; // starts with the vector instruction it is marked for
     bool daz; // compiled for denormals-are-zero; matters only with BF_SIMD
+    // Compiled for SSE not rounding to nearest. Matters only with BF_LAZY,
+    // here: the block has x87 arithmetic or a reciprocal estimate in it, or
+    // ends before x87 arithmetic.
+    bool directed;
     uint64_t entry_va;
     HVFBlockData *data;
 } HVFBlock;
@@ -119,6 +123,11 @@ static inline bool hvf_no_simd(const HVFSlot *sl)
 static inline bool hvf_daz(const HVFSlot *sl)
 {
     return (sl->mxcsr_ctl & 0x40) != 0;
+}
+
+static inline bool hvf_directed(const HVFSlot *sl)
+{
+    return (sl->mxcsr_ctl & 0x6000) != 0;
 }
 
 typedef struct X86HVF {
@@ -1386,6 +1395,14 @@ static bool hvf_exec_x87_trans(X86System *s, unsigned imm)
     s->st_fp64[top] = value;
     s->st_fp64_mask |= (uint8_t)(1u << top);
     return true;
+}
+
+// x87 instructions whose translation computes under FPCR, which has SSE's
+// rounding mode. Not the ones about control and status words, nor FWAIT.
+static inline bool hvf_x87_rounds(const Ins *i)
+{
+    return i->kind == X87_REG || i->kind == X87_TRANSFER || i->kind == X87_ARITH ||
+           (i->kind == X87_OP && i->imm != 0xdfe0 && i->imm != 0x9b && !is_x87_cw(i));
 }
 
 static inline bool hvf_can_emit_ins(const Ins *i, bool fast_x87)
