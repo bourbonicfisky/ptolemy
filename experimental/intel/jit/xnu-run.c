@@ -859,6 +859,11 @@ static void xnu_milestone(const char *name, const X86System *s, uint64_t steps)
 static inline void smp_service_devices(X86SMP *smp, SnowBoard *board)
 {
     if (!smp || !board) return;
+    if (__atomic_load_n(&smp->disk_done,__ATOMIC_ACQUIRE)) {
+        os_unfair_lock_lock(&smp->platform_lock);
+        snow_ahci_poll(&board->sata,false);
+        os_unfair_lock_unlock(&smp->platform_lock);
+    }
     uint64_t now = x86_smp_now_ticks(smp);
     uint64_t prev = __atomic_load_n(&smp->last_service_ticks, __ATOMIC_RELAXED);
     // Service Optics/VBLANK/OHCI every 0.5 ms, and at a vertical blank.

@@ -83,6 +83,7 @@ typedef struct X86SMP {
     uint64_t stall_grace_cnt, stall_limit_cnt; // 0 grace = guard off
     uint64_t holds, held_cnt, max_held_cnt, hold_timeouts; // written under the hold
     uint32_t disk_wait; // atomic: guest deadline depends on a host commit
+    uint32_t disk_done; // atomic: that commit has ended, for a vCPU to report
     uint64_t device_next_ticks; // atomic: next device frame deadline (0 = none)
     uint64_t display_next_ticks; // atomic: the display's next vertical blank (0 = none)
     uint64_t warps, warped_ticks;
@@ -357,6 +358,21 @@ static inline bool x86_smp_mark_code_bits(X86SMP *smp, unsigned self, uint64_t p
         }
     }
     return false;
+}
+
+// A vCPU is about to sleep until something stores to this page (MONITOR).
+// Any vCPU may have it writable from before, and such a store would pass
+// unseen: the sleeper then only wakes when its time runs out. The mark stays,
+// as the same few pages are monitored again and again, and its bit belongs to
+// no vCPU, so that none takes the page for its peer's code.
+enum { X86_PAGE_MONITORED = 0x04 };
+_Static_assert(X86_MAX_VCPUS <= 2, "X86_PAGE_MONITORED is the code bit of a third vCPU");
+static inline void x86_smp_mark_monitored(X86SMP *smp, uint64_t pfn)
+{
+    if (!smp || pfn >= smp->code_pages_cap ||
+        (__atomic_load_n(&smp->code_pages[pfn], __ATOMIC_RELAXED) & X86_PAGE_MONITORED)) return;
+    if (!(__atomic_fetch_or(&smp->code_pages[pfn], X86_PAGE_MONITORED, __ATOMIC_SEQ_CST) & X86_PAGE_MONITORED))
+        for (unsigned i = 0; i < smp->ncpu; i++) x86_smp_marked(smp, i, pfn);
 }
 
 static inline bool x86_smp_mark_code_page(X86SMP *smp, unsigned self, uint64_t pfn)

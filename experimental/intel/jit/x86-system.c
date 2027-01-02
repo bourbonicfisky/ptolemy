@@ -1214,6 +1214,7 @@ static X86Step monitor_wait(Decode *d, unsigned m)
         uint64_t line = w.physical & ~UINT64_C(63);
         if (s->smp) {
             X86SMPVCPU *v = &s->smp->vcpu[s->apic_id];
+            x86_smp_mark_monitored(s->smp, line >> 12);
             __atomic_store_n(&v->monitored_line, line, __ATOMIC_RELAXED);
             __atomic_store_n(&v->monitor_armed, 1u, __ATOMIC_RELEASE);
         } else {

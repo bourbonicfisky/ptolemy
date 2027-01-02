@@ -36,6 +36,8 @@ typedef struct {
     bool sync;       // a cache flush: sync the log, commit nothing
     bool checkpoint; // fold the log into the save after this commit
     bool ok;
+    uint32_t done;   // atomic: nothing left but to wake the guest
+    X86SMP *clock;
 #ifdef PT_XNU_PROFILE
     uint64_t elapsed;
 #endif
@@ -290,6 +292,18 @@ static void commit_job(void *context)
 #ifdef PT_XNU_PROFILE
     job->elapsed=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-start;
 #endif
+    __atomic_store_n(&job->done,1,__ATOMIC_RELEASE);
+}
+
+// Guest programs that bypass the file cache wait for each small write. Left
+// to the next device service, this answer could reach them a millisecond late.
+static void commit_behind(void *context)
+{
+    CommitJob *job=context;
+    commit_job(job);
+    if (!job->clock) return;
+    __atomic_store_n(&job->clock->disk_done,1,__ATOMIC_RELEASE);
+    x86_smp_wake_all(job->clock);
 }
 
 static int log_grew(void *context,sqlite3 *db,const char *name,int pages)
@@ -712,9 +726,10 @@ static void start_job(SnowAHCI *a,X86Memory *m,uint8_t *h,uint8_t *rx,uint32_t b
     d->pending_slot=__builtin_ctz(a->port[CI]);
     d->pending_bytes=bytes;
     d->ram=m->ram;
+    d->job.clock=d->clock;
     if (d->clock) __atomic_store_n(&d->clock->disk_wait,1,__ATOMIC_RELEASE);
     dispatch_group_async_f(d->commits,
-        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),&d->job,commit_job);
+        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),&d->job,commit_behind);
 }
 
 static bool flush_cache(SnowAHCI *a,X86Memory *m,uint8_t *h,uint8_t *rx,uint32_t *port)
@@ -901,7 +916,9 @@ void snow_ahci_poll(SnowAHCI *a,bool wait)
     SnowDisk *d=a->disk;
     if (!d) return;
     if (!d->pending_header) { sync_behind(d); return; }
-    if (dispatch_group_wait(d->commits,wait ? DISPATCH_TIME_FOREVER : DISPATCH_TIME_NOW)) return;
+    if (!wait && !__atomic_load_n(&d->job.done,__ATOMIC_ACQUIRE)) return;
+    dispatch_group_wait(d->commits,DISPATCH_TIME_FOREVER); // once done, only for its wake
+    if (d->clock) __atomic_store_n(&d->clock->disk_done,0,__ATOMIC_RELEASE);
     if (d->job.sync) {
         // No command could write while the flush was outstanding.
         if (d->job.ok) mark_synced(d,d->written);
@@ -1136,7 +1153,10 @@ bool snow_detach(SnowAHCI *a)
         dispatch_group_wait(a->disk->commits,DISPATCH_TIME_FOREVER);
         if (a->disk->pending_header) {
             ok=a->disk->job.ok;
-            if (a->disk->clock) __atomic_store_n(&a->disk->clock->disk_wait,0,__ATOMIC_RELEASE);
+            if (a->disk->clock) {
+                __atomic_store_n(&a->disk->clock->disk_wait,0,__ATOMIC_RELEASE);
+                __atomic_store_n(&a->disk->clock->disk_done,0,__ATOMIC_RELEASE);
+            }
         }
         dispatch_release(a->disk->commits);
     }

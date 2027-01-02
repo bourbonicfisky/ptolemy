@@ -5280,6 +5280,41 @@ static void precise_step_paths(void)
         x86_dbt_destroy(j1);
         x86_smp_destroy(&smp);
     }
+    // An idle vCPU waits for a store to the line it monitors. A peer that had
+    // the page writable before must still be seen storing there: unnoticed,
+    // the sleeper lost a millisecond at every handover between processors.
+    for (unsigned wide=0;wide<2;wide++) {
+        setup();
+        X86SMP smp;
+        assert(x86_smp_init(&smp,2,sizeof pages));
+        X86DBT *j=x86_dbt_create();
+        assert(j);
+        x86_dbt_set_coherent(j,true);
+        memset(pages[4],0xcc,256);
+        uint32_t save=wide ? 0x6014-0x4006 : 0x6014;
+        uint8_t *c=mem.ram+0x4000;
+        c[0]=0x89; c[1]=0x05; memcpy(c+2,&save,4);     // mov [0x6014],eax
+        c[6]=0xeb; c[7]=0xf8;                          // jmp 0x4000
+        X86System peer=step_user(wide), idle=step_user(true);
+        peer.smp=idle.smp=&smp;
+        peer.apic_id=1;
+        idle.segment[1]&=~3; // MONITOR is the kernel's
+        X86Memory mine=mem, theirs=mem;
+        step_run(j,&theirs,&peer,200);
+        for (unsigned round=0;round<3;round++) {
+            // The same page, other lines of it, and a line nobody stores to.
+            idle.frame.gpr[0]=round==1 ? 0x6080 : 0x6000;
+            idle.frame.gpr[1]=idle.frame.gpr[2]=0;
+            assert(x86_block_monitor(&idle,&mine,0xc8,false));
+            assert(smp.vcpu[0].monitor_armed);
+            step_run(j,&theirs,&peer,200);
+            assert(smp.vcpu[0].monitor_armed==(round==1));
+            step_run(j,&theirs,&peer,200);
+        }
+        cases+=3;
+        x86_dbt_destroy(j);
+        x86_smp_destroy(&smp);
+    }
     // 5. Exceptions. An interpreted store that faults enters the kernel; of
     //    the translations, only those from the page its frame went to are
     //    dropped, here code; the write log does not leak into later

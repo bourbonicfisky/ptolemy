@@ -803,6 +803,12 @@ int main(int argc, char **argv)
     issue(0x35,4,16384);
     assert(board.port[14]==1 && !board.written_sectors && !ram[4101]);
     memset(ram+16384,0xbb,512);
+    // The worker says when it is done, and a poll that does not wait then
+    // finds the answer: the guest need not wait for the next device service.
+    for (unsigned i=0;i<5000 && !__atomic_load_n(&clock.disk_done,__ATOMIC_ACQUIRE);i++) usleep(1000);
+    assert(clock.disk_done && clock.disk_wait && board.port[14]==1);
+    snow_ahci_poll(&board,false);
+    assert(!clock.disk_done && !clock.disk_wait && !board.port[14] && board.written_sectors==1);
     // A subsequent command must observe the completed write.
     issue(0x25,4,16384);
     assert(!clock.disk_wait && board.written_sectors==1 && board.port[8]==0x50);

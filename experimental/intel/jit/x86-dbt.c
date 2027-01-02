@@ -27,7 +27,7 @@ _Static_assert(offsetof(X86System,st_fp64)<4096 && (offsetof(X86System,st_fp64)&
 
 enum { MAX_INS=48, MAX_BYTES=192, MAX_WORDS=2048, SETS=65536, WAYS=4,
        NONE=16, HIGH_BYTE=17, SP=4,
-       CACHE_BANKS=64,
+       CACHE_BANKS=64, BANK_HINTS=256,
        SINGLE_BITS=14, SINGLE_SLOTS=1<<SINGLE_BITS,
        TLB_BITS=12, TLB_SIZE=1<<TLB_BITS, TLB_MASK=TLB_SIZE-1, DIRTY_CAP=TLB_SIZE,
        L1_JC_BITS=13, L1_JC_SIZE=1<<L1_JC_BITS, L1_JC_MASK=L1_JC_SIZE-1,
@@ -6964,6 +6964,7 @@ struct X86DBT {
     uint32_t bank_tag_gen;
     CacheBank *cur;
     CacheBank banks[CACHE_BANKS];
+    uint8_t bank_hints[BANK_HINTS]; // the bank a key was last found in, by bank_hint
     FastTLB empty_tlb;
     FastL1JC empty_l1;
     FastL2JC empty_l2;
@@ -12170,6 +12171,25 @@ static bool hvf_bank_costs(const X86DBT *c, const CacheBank *bk)
 }
 #endif
 
+static inline bool bank_matches(const CacheBank *bk, const X86Memory *mem, const X86System *s, bool user, bool wide,
+                                uint32_t mxcsr_ctl, bool has_watch, bool split_region, uint64_t region32)
+{
+    return bk->valid && bk->ram==mem->ram && bk->ram_size==mem->size &&
+        bk->cr3==mem->cr3 && bk->user==user && bk->wide==wide &&
+        bk->cr0==s->cr0 && bk->cr4==s->cr4 && bk->efer==s->efer &&
+        bk->mxcsr_ctl==mxcsr_ctl &&
+        bk->has_watch==has_watch && (!split_region || bk->region32==region32);
+}
+
+// A place in bank_hints. Only a guess: what it leads to is checked.
+static inline unsigned bank_hint(uint64_t cr3, uint64_t cr0, uint32_t mxcsr_ctl, bool user, bool wide)
+{
+    uint64_t key=(cr3>>12)*4+user*2u+wide;
+    key^=(cr0&8)<<37 ^ (uint64_t)mxcsr_ctl<<41; // CR0.TS: the FPU is another program's
+    return (unsigned)(key*UINT64_C(0x9e3779b97f4a7c15)>>56);
+}
+_Static_assert(BANK_HINTS==256 && CACHE_BANKS<=256,"bank_hint gives eight bits, bank_hints holds eight");
+
 static unsigned run_blocks(X86DBT *c, X86Memory *mem, X86System *s, unsigned budget,
                            const uint8_t watch[65536],bool recovery)
 {
@@ -12269,18 +12289,21 @@ static unsigned run_blocks(X86DBT *c, X86Memory *mem, X86System *s, unsigned bud
             uint32_t mxcsr_ctl=s->mxcsr&0xffc0u;
             bool has_watch=watch!=NULL;
             bool split_region=has_watch && c->watch_regions;
-            CacheBank *hit=NULL, *empty=NULL, *oldest=&c->banks[0];
-            for (unsigned i=0;i<CACHE_BANKS;i++) {
-                CacheBank *bk=&c->banks[i];
-                if (!bk->valid) { if (!empty) empty=bk; continue; }
-                if (bk->lru<oldest->lru) oldest=bk;
-                if (bk->ram==mem->ram && bk->ram_size==mem->size &&
-                    bk->cr3==mem->cr3 && bk->user==user && bk->wide==!compat &&
-                    bk->cr0==s->cr0 && bk->cr4==s->cr4 && bk->efer==s->efer &&
-                    bk->mxcsr_ctl==mxcsr_ctl &&
-                    bk->has_watch==has_watch && (!split_region || bk->region32==slice_region32)) {
-                    hit=bk;
-                    break;
+            // Every system call and interrupt comes here twice. The banks are
+            // a megabyte apart, so that looking through them all misses the
+            // host's caches each time: try the one this key had last.
+            uint8_t *hint=&c->bank_hints[bank_hint(mem->cr3,s->cr0,mxcsr_ctl,user,!compat)];
+            CacheBank *hit=&c->banks[*hint], *empty=NULL, *oldest=&c->banks[0];
+            if (!bank_matches(hit,mem,s,user,!compat,mxcsr_ctl,has_watch,split_region,slice_region32)) {
+                hit=NULL;
+                for (unsigned i=0;i<CACHE_BANKS;i++) {
+                    CacheBank *bk=&c->banks[i];
+                    if (!bk->valid) { if (!empty) empty=bk; continue; }
+                    if (bk->lru<oldest->lru) oldest=bk;
+                    if (bank_matches(bk,mem,s,user,!compat,mxcsr_ctl,has_watch,split_region,slice_region32)) {
+                        hit=bk;
+                        break;
+                    }
                 }
             }
             if (hit) {
@@ -12324,6 +12347,7 @@ static unsigned run_blocks(X86DBT *c, X86Memory *mem, X86System *s, unsigned bud
                 bk->region32=slice_region32;
                 c->cur=bk;
             }
+            *hint=(uint8_t)(c->cur-c->banks);
         } else {
             flush_slice_caches(c);
             c->cur=&c->banks[0];
